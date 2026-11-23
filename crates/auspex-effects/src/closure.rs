@@ -75,7 +75,7 @@ pub fn local_argv(path: &StorePath) -> Vec<String> {
 }
 
 /// The exact argv (after the program) of the cache query, for the already validated
-/// `cache_url` ([`base_url`]'s output).
+/// `cache_url` (`base_url`'s output).
 #[must_use]
 pub fn cache_argv(cache_url: &str, path: &StorePath) -> Vec<String> {
     vec![

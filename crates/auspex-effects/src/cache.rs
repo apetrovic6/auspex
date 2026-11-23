@@ -36,7 +36,7 @@
 //! index (keyed), the worktree's bytes and owner exec bit (keyed), and four things more:
 //!
 //! - `core.fileMode`, `core.symlinks` and `core.ignorecase`, which change the answer for the
-//!   same bytes: keyed when they are not libgit2's defaults ([`STATUS_SETTINGS`]), read with
+//!   same bytes: keyed when they are not libgit2's defaults (`STATUS_SETTINGS`), read with
 //!   `git config` from the repository and the operator's global and system files. git is run
 //!   without `GIT_CONFIG_COUNT` and its `KEY_n`/`VALUE_n`, `GIT_CONFIG_PARAMETERS`,
 //!   `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_NOSYSTEM` (libgit2 ignores them,
@@ -44,7 +44,7 @@
 //!   configuration file that libgit2 searches and git does not;
 //! - the CRLF/`text` filter (review of PR #37, finding 1). libgit2 runs the worktree's bytes
 //!   through it before comparing them with the index, so the same bytes are clean or dirty
-//!   depending on `core.autocrlf`, `core.eol` and `core.safecrlf` ([`FILTER_SETTINGS`], keyed
+//!   depending on `core.autocrlf`, `core.eol` and `core.safecrlf` (`FILTER_SETTINGS`, keyed
 //!   as git prints them when they are not the defaults) and on the attributes that apply: the
 //!   tracked `.gitattributes` files (their bytes are in the key already), and the three that
 //!   are not in the tree, whose **bytes** are keyed: `info/attributes` in the common git
@@ -570,7 +570,7 @@ pub async fn key_for(
 ///
 /// It is the 64 lowercase hex digits of the worktree digest the cache key is made of (see the
 /// module documentation), with one difference: the index enters as each record's status letter,
-/// stage and path, **not** its mode and blob id ([`fingerprint_index`]). Every index path's
+/// stage and path, **not** its mode and blob id (`fingerprint_index`). Every index path's
 /// worktree state is in it as nix reads it for a dirty `git+file` flake: a regular file's bytes
 /// and owner exec bit, a symlink's target, or that it is missing. So `git add` of a file that is
 /// already edited, or a stash popped back, does not change it; an edit does, staged or not.

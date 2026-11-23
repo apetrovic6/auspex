@@ -129,6 +129,7 @@ const DERIVATION_GATES: &[(&str, &[&str])] = &[
             "i18n::check-data",
             "check-archetypes",
             "typos",
+            "doc",
         ],
     ),
     // Empty because the coverage claim comes from the workflow's loop instead, which runs

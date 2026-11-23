@@ -195,6 +195,13 @@ path = ["typos"]
 local = true
 ci = ["ci-pure"]
 
+# Rustdoc with warnings denied. Whole-workspace, `--no-deps`; a broken intra-doc link failed no
+# gate before AUS-49, and the same command runs locally (`doc`, in `just ci`) and as `ci-doc`.
+[[gate]]
+path = ["doc"]
+local = true
+ci = ["ci-pure"]
+
 # Advisories, licences, bans, sources. Split from `typos` above because the reason the two
 # shared was only ever true of this one: an advisory published overnight makes this fail with
 # nothing here changed, and it reads the network to find out. Both are reasons to report it on

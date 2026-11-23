@@ -78,7 +78,7 @@ dev: fmt check build test
 # network, and it can start failing without anything here changing, which is a reason to
 # report it on a schedule rather than to block the change under review (see the supply-chain
 # job's own comment). `gates.toml` records that split.
-ci: check-repo check build test typos cross-check
+ci: check-repo check build test typos doc cross-check
 
 # --------------------------------------------------------------------------
 # Repository health
@@ -233,6 +233,11 @@ version key:
 # recipe because `invocations` takes the first word after `just` and ignores the rest.
 deny *args:
     cargo xtask deny {{ args }}
+
+# rustdoc with warnings denied: a broken intra-doc link, or a public item linking a private one,
+# fails. `--no-deps` keeps it to this workspace; `ci-doc` runs the same command as a derivation.
+doc:
+    RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps
 
 # spell-check the tree
 typos:

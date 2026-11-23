@@ -11,7 +11,7 @@ Every command here runs inside `devenv shell` — `cargo` and `just` are not on 
 PATH. Prefix a one-off with `devenv shell -- `. See AGENTS.md.
 
 ```sh
-just ci          # check-repo, check, build, test — what CI runs
+just ci          # check-repo, check, build, test, typos, doc — what CI runs
 ```
 
 Inner loops, in increasing cost:
@@ -39,6 +39,10 @@ Scope anything to a path: `just apps/counter/shells/web/check`.
 - **`just check`** — workspace clippy, *then* each module's own: wasm32 clippy for the web
   shell, Gradle lint, swiftlint. The second pass exists because cargo alone does not reach
   those.
+- **`just doc`** — `RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps`; in `just ci`, and
+  `ci-doc` in `ci-pure`. A broken intra-doc link, or a public item linking a private one,
+  fails it. Fix by dropping the link (keep the name in backticks) or linking the public item;
+  never make something `pub` for a link.
 - **`just proto::check`** — regenerates and diffs. All plugins local since RT-50; no network needed for codegen.
 - **`just deny` / `just typos`** — supply chain and spelling. Not in `just ci`; CI runs them
   as their own job, and advisories also run on a schedule because a new advisory is a
