@@ -505,6 +505,9 @@ pub struct Real {
     /// cluster with.
     kubectl: OsString,
     kubeconfig: Result<PathBuf, String>,
+    /// How long one short `kubectl` call may take, when not [`KubeParams`]'s 30 s: set only by
+    /// [`Self::with_kube_timeout`], for tests.
+    kube_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for Real {
@@ -583,6 +586,7 @@ impl Real {
             clan_path: None,
             kubectl: program("AUSPEX_KUBECTL", OsString::from(kube::DEFAULT_KUBECTL)),
             kubeconfig: crate::config::resolve_kubeconfig(settings.kubeconfig.as_deref()),
+            kube_timeout: None,
         }
     }
 
@@ -645,6 +649,7 @@ impl Real {
             clan_path,
             kubectl: OsString::from(kube::DEFAULT_KUBECTL),
             kubeconfig: Err(off()),
+            kube_timeout: None,
         }
     }
 
@@ -670,6 +675,16 @@ impl Real {
     pub fn with_kubectl(mut self, kubectl: OsString, kubeconfig: PathBuf) -> Self {
         self.kubectl = kubectl;
         self.kubeconfig = Ok(kubeconfig);
+        self
+    }
+
+    /// These adapters with each short `kubectl` call allowed `timeout` instead of 30 s: for the
+    /// shell's own tests, whose fake `kubectl` hangs on purpose and must not be cut off by the
+    /// product's bound before the thing the test is about has happened (a loaded machine takes
+    /// longer than 30 s over an exit). The default is unchanged; nothing but a test calls this.
+    #[must_use]
+    pub const fn with_kube_timeout(mut self, timeout: Duration) -> Self {
+        self.kube_timeout = Some(timeout);
         self
     }
 
@@ -1176,6 +1191,9 @@ impl Real {
             Err(why) => return Ok(Err(format!("no kubeconfig: {why}"))),
         };
         let mut params = KubeParams::new(&self.kubectl, kubeconfig);
+        if let Some(timeout) = self.kube_timeout {
+            params.timeout = timeout;
+        }
         params.context = op.context.as_deref();
         Ok(match &op.op {
             KubeOp::Context => kube::cluster_id(&params, cancel)
