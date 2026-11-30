@@ -18,10 +18,11 @@
 //!
 //! # What reaches output
 //!
-//! Every reason goes through `reason_line` (sanitised, guarded, cut to 300 characters), and so does
-//! every text the forge sent that is shown (a runner's name, label, version): sanitised, then checked
-//! for the token whole, and only then cut (`ForgeRunner::new_guarded`); one that holds the token is
-//! replaced. No error quotes the forge's answer.
+//! Every reason goes through `crate::forge::reason_line` (sanitised, guarded, cut to 300
+//! characters), and so does every text the forge sent that is shown (a runner's name, label,
+//! version): sanitised, then checked for the token whole, and only then cut
+//! (`ForgeRunner::new_guarded`); one that holds the token is replaced. No error quotes the forge's
+//! answer.
 //!
 //! The runners and the jobs fail independently: a token that may list runners and not jobs still
 //! shows the runners, with the queue unknown.

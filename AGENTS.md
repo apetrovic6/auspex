@@ -17,7 +17,7 @@ checkout rather than a missing shell. Enter it once with `devenv shell`, or pref
 command with `devenv shell -- `.
 
 ```sh
-just ci        # what CI runs: check-repo, check, build, test, typos, doc
+just ci        # what CI runs: check-repo, check, build, test, typos, doc, cross-check
 ```
 
 If that passes, the change is structurally sound. If you change only Rust,

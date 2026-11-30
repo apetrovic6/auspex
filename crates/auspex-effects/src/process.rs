@@ -5,8 +5,8 @@
 //! and sets `kill_on_drop`. That gives three ways for it to be stopped, all of which reach
 //! its children too:
 //!
-//! - on a timeout or a cancellation, [`kill_and_reap`] sends `SIGKILL` to the whole group,
-//!   then waits for the leader, so the call returns only once it is gone;
+//! - on a timeout or a cancellation, [`kill_and_reap`](Spawned::kill_and_reap) sends `SIGKILL`
+//!   to the whole group, then waits for the leader, so the call returns only once it is gone;
 //! - when the future is dropped mid-run, the [`Group`] guard's `Drop` kills the group, and
 //!   only then does tokio reap the leader in the background (`kill_on_drop`): `Spawned`
 //!   declares `group` before `child`, so it is dropped first;

@@ -346,7 +346,8 @@ pub fn probe_argv(target: &Target, params: &ProbeParams<'_>) -> Result<Vec<Strin
 }
 
 /// What `s` runs: the program (resolved to an absolute path now, as every program here is) and
-/// the argv of `SshOperation::Interactive` for `target`.
+/// the argv of [`SshOperation::Interactive`](auspex_domain::fleet::SshOperation::Interactive)
+/// for `target`.
 ///
 /// This is the one ssh in the crate that is **not** run by the crate: the TUI hands it the
 /// terminal (a tty, the operator's environment with `SSH_ASKPASS` and the agent as they are,

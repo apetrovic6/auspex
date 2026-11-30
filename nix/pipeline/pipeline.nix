@@ -1036,15 +1036,16 @@ let
         doInstallCargoArtifacts = false;
       });
 
-  # rustdoc with warnings denied: a broken intra-doc link, or a public item linking a private
-  # one, fails here. `--no-deps` keeps it to this workspace's own crates.
+  # rustdoc with warnings denied: a broken intra-doc link fails here, private items and
+  # feature-gated ones included. `--no-deps` keeps it to this workspace's own crates. The
+  # Justfile `doc` recipe says how `just doc` differs (no `--locked`, no host exclusions).
   ciDoc =
     if !(enabled "ci-doc") then null
     else
       craneLib.mkCargoDerivation (hostArgs // {
         inherit cargoArtifacts;
         pnameSuffix = "-doc";
-        buildPhaseCargoCommand = "RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace${optionalString (disc.hostExcluded != [ ]) " ${hostExcludedArgs}"} --no-deps";
+        buildPhaseCargoCommand = "RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace${optionalString (disc.hostExcluded != [ ]) " ${hostExcludedArgs}"} --no-deps --document-private-items --all-features";
         installPhaseCommand = ''echo "doc passed" > $out'';
         doInstallCargoArtifacts = false;
       });

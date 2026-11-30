@@ -40,7 +40,7 @@
 //!   cordoned**: the machine may be broken, and workloads must not return to it unasked. That is
 //!   said in the log, the status bar, the action log and on stderr at exit, with the command.
 //! - **Quit asks, and stops cleanly.** `q` during a roll asks; on `y` nothing new starts, the
-//!   running `clan` processes are cancelled ([`ActionRequest`] is answered when the process
+//!   running `clan` processes are cancelled ([`ActionRequest`](crate::effects::ActionRequest) is answered when the process
 //!   group is gone), a drain in progress is cancelled and its node uncordoned, and
 //!   [`ViewModel::quit`](crate::ViewModel::quit) becomes true only when every machine has ended.
 //!   A second quit forces (the shell then uncordons what it still can, within a bound).
