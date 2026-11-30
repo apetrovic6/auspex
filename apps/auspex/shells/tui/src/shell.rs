@@ -1065,6 +1065,42 @@ impl Shell {
             .clone()
     }
 
+    /// At startup: closes, as interrupted, the rows an earlier auspex left open (it crashed, was
+    /// killed, or quit while a log write was still waiting), so they do not read as running for
+    /// ever to whatever reads the file without looking at processes. The log decides which
+    /// (`ActionLog::close_interrupted`): only rows whose writer is gone, never one of a live
+    /// auspex, this one or another. Only when the file exists: a run that does nothing creates
+    /// no log. A task of its own, like every log call; a failure is a warning.
+    pub fn close_interrupted_rows(self: &Arc<Self>) {
+        let Some(path) = lock(&self.action_log_params)
+            .as_ref()
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+        let shell = Arc::clone(self);
+        self.tasks.spawn(async move {
+            if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                return;
+            }
+            let Some(log) = shell.action_log().await else {
+                return;
+            };
+            if log.is_read_only() {
+                return;
+            }
+            match log.close_interrupted().await {
+                Ok(0) => {}
+                Ok(n) => shell.log.line(&format!(
+                    "action log: {n} row(s) an earlier auspex left open closed as interrupted"
+                )),
+                Err(e) => shell.warn(&format!(
+                    "action log: the rows an earlier auspex left open were not closed: {e}"
+                )),
+            }
+        });
+    }
+
     /// Starts the row for an action beside it, and returns where to send how it ended.
     ///
     /// **Off the action's path** (the rule in `deploylog`'s documentation): the row is

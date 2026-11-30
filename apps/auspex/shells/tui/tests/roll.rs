@@ -29,7 +29,10 @@ use auspex_tui::backend::{Backend, Real};
 use auspex_tui::demo::{self, Demo};
 use auspex_tui::log::Log;
 use auspex_tui::shell::Shell;
-use common::{PATIENT, Tools, alive, cleanup, still_alive_after_wait, tempdir, tools};
+use common::{
+    PATIENT, Tools, alive, cleanup, fill_the_disk, hold_write_lock, made_log,
+    still_alive_after_wait, stored, tempdir, tools,
+};
 
 struct World {
     dir: tempfile::TempDir,
@@ -571,6 +574,87 @@ async fn u_updates_the_group_one_at_a_time_beside_the_free_machine() {
         assert_eq!(r[0].kind, LoggedKind::Deploy);
         assert_eq!(r[0].result, Some(LoggedResult::Succeeded), "{m}");
     }
+}
+
+/// The log is never on a roll's path (AUS-34): its writes block (another connection holds the
+/// write lock, and the budgets are long enough that the log waits it out), and every machine is
+/// still updated, in order, with its own result, while not one row could be written. The rows
+/// land once the log is free.
+#[tokio::test]
+async fn a_log_that_blocks_does_not_hold_up_a_roll() {
+    let Some(t) = tools(&["sleep", "cat", "date"]) else {
+        return;
+    };
+    let w = world(
+        &t,
+        &clan_body("0"),
+        &kubectl_body(NODES_READY, 0),
+        kube_rule(false),
+        20,
+    );
+    let params = OpenParams::new(w.db.clone(), identity(), w.fleet.path().to_path_buf());
+    made_log(params.clone()).await;
+    w.shell.set_action_log(OpenParams {
+        busy_timeout: PATIENT,
+        call_timeout: PATIENT,
+        ..params
+    });
+    let (release, holder) = hold_write_lock(&w.db);
+    settled(&w.shell).await;
+    act_on(&w.shell);
+    roll(&w.shell).await;
+    until_over(&w.shell).await;
+    for m in ["luna", "sol", "cypramundi"] {
+        assert_eq!(state(&w.shell, m), RollState::Done, "{m}");
+    }
+    assert_eq!(stored(&w.db), 0, "every row is still waiting for the lock");
+    assert_eq!(w.shell.warning(), None, "and nothing has failed");
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    w.shell.shutdown().await;
+    for m in ["luna", "sol", "cypramundi"] {
+        let r = rows(&w.db, w.fleet.path(), m).await;
+        assert_eq!(r.len(), 1, "{m}: {r:?}");
+        assert_eq!(r[0].result, Some(LoggedResult::Succeeded), "{m}");
+    }
+}
+
+/// A log that fails every write (a full disk, simulated) neither stops nor fails a roll: every
+/// machine is done, and the log's error is a warning.
+#[tokio::test]
+async fn a_log_that_fails_neither_stops_nor_fails_a_roll() {
+    let Some(t) = tools(&["sleep", "cat", "date"]) else {
+        return;
+    };
+    let w = world(
+        &t,
+        &clan_body("0"),
+        &kubectl_body(NODES_READY, 0),
+        kube_rule(false),
+        20,
+    );
+    made_log(OpenParams::new(
+        w.db.clone(),
+        identity(),
+        w.fleet.path().to_path_buf(),
+    ))
+    .await;
+    fill_the_disk(&w.db, "INSERT");
+    settled(&w.shell).await;
+    act_on(&w.shell);
+    roll(&w.shell).await;
+    until_over(&w.shell).await;
+    w.shell.shutdown().await;
+    for m in ["luna", "sol", "cypramundi"] {
+        assert_eq!(state(&w.shell, m), RollState::Done, "{m}");
+    }
+    let warning = w.shell.warning().expect("a warning for the status bar");
+    assert!(
+        warning.contains("not logged") && warning.contains("disk is full"),
+        "{warning}"
+    );
+    assert_eq!(stored(&w.db), 0);
 }
 
 /// With `drain = true`, in the order the brief says, each call pinned to the context: read the

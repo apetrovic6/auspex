@@ -342,6 +342,7 @@ impl Run {
                     Identity::current(env!("CARGO_PKG_VERSION")),
                     std::path::PathBuf::from(&self.flake),
                 ));
+                shell.close_interrupted_rows();
             } else {
                 shell.log.line(
                     "no usable state directory (XDG_STATE_HOME or HOME), so actions are not logged",

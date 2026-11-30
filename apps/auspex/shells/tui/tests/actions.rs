@@ -29,7 +29,8 @@ use auspex_tui::log::Log;
 use auspex_tui::output::Stream;
 use auspex_tui::shell::Shell;
 use common::{
-    Tools, alive, cleanup, pid_exists, still_alive_after_wait, tempdir, tools, wait_for_pids,
+    PATIENT, Tools, alive, cleanup, fill_the_disk, hold_write_lock, pid_exists,
+    still_alive_after_wait, stored, tempdir, tools, wait_for_pids,
 };
 
 /// What a test sets up: scripts and the log in `dir`, the fleet in `fleet`.
@@ -505,6 +506,214 @@ async fn a_log_that_cannot_be_used_is_a_warning_and_the_update_still_succeeds() 
         !w.fleet.path().join("log.sqlite").exists(),
         "and nothing was written into the fleet"
     );
+}
+
+/// A log file of the current version, made and closed, for a test to slow down or break.
+async fn made_log(db: &Path, fleet: &Path) {
+    common::made_log(OpenParams::new(
+        db.to_path_buf(),
+        identity(),
+        fleet.to_path_buf(),
+    ))
+    .await;
+}
+
+/// A log whose writes block (a lock that is not let go, with budgets long enough that the log
+/// waits it out) does not hold up the update: it ends, with its own result, while the row is
+/// still waiting to be written; the row lands once the log is free.
+#[tokio::test]
+async fn a_log_that_blocks_does_not_hold_up_an_update() {
+    let Some(t) = tools(&[]) else { return };
+    let w = world(&t, "echo done\nexit 0", "exit 99");
+    made_log(&w.db, w.fleet.path()).await;
+    w.shell.set_action_log(OpenParams {
+        busy_timeout: PATIENT,
+        call_timeout: PATIENT,
+        ..OpenParams::new(w.db.clone(), identity(), w.fleet.path().to_path_buf())
+    });
+    let (release, holder) = hold_write_lock(&w.db);
+    ready(&w.shell).await;
+    act_on(&w.shell);
+    start_update(&w.shell).await;
+    let end = ended(&w.shell).await;
+    assert_eq!(end.result, ActionResult::Succeeded);
+    assert_eq!(end.exit_code, Some(0));
+    assert_eq!(stored(&w.db), 0, "the row is still waiting for the lock");
+    assert_eq!(w.shell.warning(), None, "and nothing has failed");
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    w.shell.shutdown().await;
+    let rows = rows(&w.db, w.fleet.path(), "alfrost").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].result, Some(LoggedResult::Succeeded));
+}
+
+/// The same blocked log at the product's own budgets: the log gives up at its deadline and says
+/// so as a warning; the update is the update's.
+#[tokio::test]
+async fn a_log_that_stays_blocked_past_its_deadline_is_a_warning_and_the_update_succeeds() {
+    let Some(t) = tools(&[]) else { return };
+    let w = world(&t, "echo done\nexit 0", "exit 99");
+    made_log(&w.db, w.fleet.path()).await;
+    let (release, holder) = hold_write_lock(&w.db);
+    ready(&w.shell).await;
+    act_on(&w.shell);
+    start_update(&w.shell).await;
+    let end = ended(&w.shell).await;
+    assert_eq!(end.result, ActionResult::Succeeded);
+    until(&w.shell, "the log to give up", |_| {
+        w.shell.warning().is_some()
+    })
+    .await;
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    w.shell.shutdown().await;
+    let warning = w.shell.warning().unwrap();
+    assert!(
+        warning.contains("not logged") && warning.contains("busy"),
+        "{warning}"
+    );
+    assert_eq!(stored(&w.db), 0);
+}
+
+/// A log file this user may only read: the update runs and succeeds, the log says why it
+/// cannot record it, as a warning.
+#[tokio::test]
+async fn a_read_only_log_file_is_a_warning_and_the_update_still_succeeds() {
+    let Some(t) = tools(&[]) else { return };
+    let w = world(&t, "echo done\nexit 0", "exit 99");
+    made_log(&w.db, w.fleet.path()).await;
+    fs::set_permissions(&w.db, std::os::unix::fs::PermissionsExt::from_mode(0o400)).unwrap();
+    ready(&w.shell).await;
+    act_on(&w.shell);
+    start_update(&w.shell).await;
+    let end = ended(&w.shell).await;
+    w.shell.shutdown().await;
+    assert_eq!(end.result, ActionResult::Succeeded);
+    assert_eq!(end.exit_code, Some(0));
+    let warning = w.shell.warning().expect("a warning for the status bar");
+    assert!(
+        warning.contains("action log") && warning.contains("Permission denied"),
+        "{warning}"
+    );
+    fs::set_permissions(&w.db, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    assert_eq!(stored(&w.db), 0);
+}
+
+/// The row cannot be started (a full disk, simulated): the update that failed keeps its own
+/// failure, exit code and explanation, and the log's error is a warning beside it.
+#[tokio::test]
+async fn a_log_that_cannot_start_a_row_leaves_a_failed_update_its_own_result() {
+    let Some(t) = tools(&[]) else { return };
+    let w = world(&t, "echo 'error: builder failed' >&2\nexit 2", "exit 99");
+    made_log(&w.db, w.fleet.path()).await;
+    fill_the_disk(&w.db, "INSERT");
+    ready(&w.shell).await;
+    act_on(&w.shell);
+    start_update(&w.shell).await;
+    let end = ended(&w.shell).await;
+    w.shell.shutdown().await;
+    assert_eq!(end.result, ActionResult::Failed);
+    assert_eq!(end.exit_code, Some(2));
+    let warning = w.shell.warning().expect("a warning for the status bar");
+    assert!(
+        warning.contains("not logged") && warning.contains("disk is full"),
+        "{warning}"
+    );
+    assert_eq!(stored(&w.db), 0);
+}
+
+/// The row is started but cannot be finished: the update succeeded, and says so; the warning
+/// says the result was not logged.
+#[tokio::test]
+async fn a_log_that_cannot_finish_a_row_leaves_the_update_succeeded() {
+    let Some(t) = tools(&[]) else { return };
+    let w = world(&t, "echo done\nexit 0", "exit 99");
+    made_log(&w.db, w.fleet.path()).await;
+    fill_the_disk(&w.db, "UPDATE");
+    ready(&w.shell).await;
+    act_on(&w.shell);
+    start_update(&w.shell).await;
+    let end = ended(&w.shell).await;
+    w.shell.shutdown().await;
+    assert_eq!(end.result, ActionResult::Succeeded);
+    assert_eq!(end.exit_code, Some(0));
+    let warning = w.shell.warning().expect("a warning for the status bar");
+    assert!(
+        warning.contains("result was not logged") && warning.contains("disk is full"),
+        "{warning}"
+    );
+    assert_eq!(stored(&w.db), 1, "started, never finished");
+}
+
+// ---------------------------------------------------------------------------------------
+// Rows an earlier auspex left open
+// ---------------------------------------------------------------------------------------
+
+/// At startup the rows an earlier auspex left open (it crashed, or was killed) are closed as
+/// interrupted; a row whose writer is alive (this test process: another auspex, as far as the
+/// shell can tell) is not, and without a log file nothing is created.
+#[tokio::test]
+async fn rows_an_earlier_auspex_left_open_are_closed_at_startup_and_live_ones_are_not() {
+    let Some(t) = tools(&[]) else { return };
+    let w = world(&t, "exit 0", "exit 99");
+    let log = ActionLog::open(OpenParams::new(
+        w.db.clone(),
+        identity(),
+        w.fleet.path().to_path_buf(),
+    ))
+    .await
+    .unwrap();
+    let new = |machine: &str| auspex_effects::deploylog::NewAction {
+        kind: LoggedKind::Deploy,
+        machine: machine.to_owned(),
+        fleet_commit: None,
+        fleet_dirty: None,
+    };
+    let dead = log.start(new("sol")).await.unwrap();
+    let live = log.start(new("luna")).await.unwrap();
+    rusqlite::Connection::open(&w.db)
+        .unwrap()
+        .execute(
+            "UPDATE actions SET pid_start = 'gone/1' WHERE id = ?1",
+            [dead.get()],
+        )
+        .unwrap();
+
+    w.shell.close_interrupted_rows();
+    w.shell.shutdown().await;
+    assert_eq!(w.shell.warning(), None);
+    let sol = rows(&w.db, w.fleet.path(), "sol").await.remove(0);
+    assert_eq!(sol.result, Some(LoggedResult::Interrupted), "{sol:?}");
+    assert!(sol.ended_at.is_some(), "{sol:?}");
+    assert_eq!(
+        sol.detail.as_deref(),
+        Some(auspex_effects::deploylog::INTERRUPTED_DETAIL)
+    );
+    let luna = rows(&w.db, w.fleet.path(), "luna").await.remove(0);
+    assert_eq!((luna.result, luna.ended_at), (None, None), "{luna:?}");
+    log.finish(
+        live,
+        auspex_effects::deploylog::Outcome {
+            result: LoggedResult::Succeeded,
+            exit_code: None,
+            detail: None,
+        },
+    )
+    .await
+    .expect("its own writer can still finish it");
+}
+
+#[tokio::test]
+async fn closing_left_rows_creates_no_log_where_there_is_none() {
+    let Some(t) = tools(&[]) else { return };
+    let w = world(&t, "exit 0", "exit 99");
+    w.shell.close_interrupted_rows();
+    w.shell.shutdown().await;
+    assert!(!w.db.exists());
+    assert!(!w.db.parent().unwrap().exists());
+    assert_eq!(w.shell.warning(), None);
 }
 
 // ---------------------------------------------------------------------------------------

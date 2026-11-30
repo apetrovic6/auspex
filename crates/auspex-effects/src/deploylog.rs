@@ -38,6 +38,21 @@
 //! - `Invalid` is a bug in the caller. `Corrupt` on a query: show the timeline as unavailable.
 //! - [`ActionLog::is_read_only`]: do not attempt writes, and hide the "logging" indicator.
 //! - `Unusable`, `NewerSchema`, `NotOurs` at open: run without a log, and show the reason once.
+//! - `Upgraded` on any call: a newer auspex upgraded the file while this one ran. Nothing was
+//!   written; say so (the text says to restart auspex). Later writes are refused the same way.
+//!
+//! # Versions while running
+//!
+//! The version is checked at open, and **again by every write**: `start`, `finish` and
+//! `close_interrupted` each run in one `BEGIN IMMEDIATE` transaction that reads `user_version`
+//! after it holds the write lock, and refuse with [`Error::Upgraded`] (writing nothing) when it
+//! is newer than [`SCHEMA_VERSION`]. A migration bumps the version in the transaction that
+//! changes the schema, under the same lock, so an older auspex that is still running can never
+//! add a row of the old shape after it. Reading goes on while the columns it reads exist; a query
+//! that fails on a newer file, with a SQL error ("no such column") or on a value this version
+//! does not know (which would be [`Error::Corrupt`]), says [`Error::Upgraded`] too. The rejected
+//! alternative, migrations that keep old-shape inserts valid, would have bound every future
+//! migration to what today's `INSERT` writes; one cheap header read per write binds none.
 //!
 //! The caller passes **summaries, never output**: `detail` is a short summary of the outcome,
 //! not clan's log. If it is longer than [`DETAIL_CAP`] bytes its **end** is kept (the cause of
@@ -61,7 +76,9 @@
 //! which does not work across hosts: two machines writing one log over NFS can corrupt it.
 //! **On Linux** the open refuses a directory that `statfs` reports as NFS, SMB/CIFS, FUSE or
 //! 9p (checked before anything is created; this includes local FUSE: bindfs, gocryptfs,
-//! ntfs-3g, virtiofs). Elsewhere (macOS) there is no such check: keep the log on a local disk.
+//! ntfs-3g, virtiofs). **On macOS** it refuses one whose `statfs` type name is `nfs`, `smbfs`,
+//! `afpfs`, `webdav` or macFUSE's (`macfuse`, `osxfuse`). Elsewhere there is no such check: keep
+//! the log on a local disk.
 //!
 //! On a read-only file system the log opens **read-only** when SQLite can read it: the history
 //! stays readable ([`ActionLog::is_read_only`]) and `start` and `finish` fail with
@@ -81,11 +98,22 @@
 //! left as running (`result` is `None`), never called dead. For a row that is ours to judge,
 //! the process that started it, recorded as its pid and its start time
 //! (`/proc/<pid>/stat` field 22 together with the boot id, so a recycled pid or a reboot is
-//! not mistaken for the writer), is gone or a zombie. Nothing is written back: this is a
+//! not mistaken for the writer), is gone or a zombie. A query writes nothing back: it is a
 //! judgement made at read time, so a live process's row is never touched, and
 //! [`ActionLog::finish`] itself only completes a row that this process started. Without
 //! `/proc` (not Linux) the start time is not recorded and a bare `kill(pid, 0)` decides; that
-//! can be fooled by a recycled pid, which is why Linux is the target.
+//! can be fooled by a recycled pid into calling a dead writer alive (a row left open, never a
+//! live one closed), which is why Linux is the target.
+//!
+//! **[`ActionLog::close_interrupted`] writes the judgement down.** The TUI calls it once at
+//! startup (when the file exists), so the rows a crashed or killed auspex left open, and a
+//! `start` whose statement had begun when its future was dropped, are stored as `interrupted`,
+//! with `detail` [`INTERRUPTED_DETAIL`] and `ended_at` the time they were found, and stop
+//! reading as running to whatever reads the file without looking at processes. It closes exactly
+//! the rows the queries would call interrupted, by the same rule, and so never a row of a live
+//! auspex (this one, or another, which may hold the fleet's update lock). The fleet lock itself
+//! is not consulted: it is per fleet while one log serves every fleet, and it is held for `u` and
+//! `U` only, not `b` or `f`, so it says less about a row than the row's own writer does.
 //!
 //! # Concurrency
 //!
@@ -110,9 +138,9 @@
 //! **Dropping a call's future** (a `select!`, a cancelled task) stops a call that has not
 //! begun its statement: it never starts, and writes nothing. A statement that has begun is
 //! one transaction and completes atomically; for [`ActionLog::start`] that leaves a row whose
-//! id the caller never saw, which reads as running until this process exits, and then as
-//! interrupted. That window runs from the call's last check, just before its statement, to the
-//! end of the statement.
+//! id the caller never saw, which reads as running until this process exits, then as
+//! interrupted, and is stored so by the next [`ActionLog::close_interrupted`]. That window runs
+//! from the call's last check, just before its statement, to the end of the statement.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -139,6 +167,9 @@ pub const NAME_CAP: usize = 255;
 
 /// The most rows [`ActionLog::recent`] returns, whatever the caller asks for.
 pub const RECENT_CAP: usize = 1000;
+
+/// The `detail` of a row [`ActionLog::close_interrupted`] closed.
+pub const INTERRUPTED_DETAIL: &str = "interrupted (auspex exited)";
 
 /// The file name inside the state directory.
 pub const FILE_NAME: &str = "log.sqlite";
@@ -248,8 +279,9 @@ pub enum ActionResult {
     Cancelled,
     /// It was stopped because it took too long.
     TimedOut,
-    /// auspex stopped before it knew (a handled signal), or the queries found no process
-    /// that could still finish it.
+    /// The result was not recorded: auspex stopped before it knew (a handled signal), or the
+    /// queries found no process that could still finish the row (a crash, or a `finish` that
+    /// could not be written before auspex exited).
     Interrupted,
 }
 
@@ -506,6 +538,13 @@ pub enum Error {
         /// The `user_version` it holds.
         found: i64,
     },
+    /// A newer auspex upgraded the file (to `user_version` `found`) after this one opened it.
+    /// This one no longer writes to it (its rows would have the old shape) and wrote nothing.
+    /// Reading goes on while the columns it reads are there.
+    Upgraded {
+        /// The `user_version` the file has now.
+        found: i64,
+    },
     /// The file is a database, but not this one (a non-zero `user_version` below ours, or
     /// tables with `user_version` 0). It was not changed.
     NotOurs(PathBuf),
@@ -540,6 +579,12 @@ impl fmt::Display for Error {
                 "the action log {} has schema version {found}, newer than the {SCHEMA_VERSION} \
                  this auspex understands; refusing to touch it (update auspex)",
                 path.display()
+            ),
+            Self::Upgraded { found } => write!(
+                f,
+                "a newer auspex upgraded the action log to schema version {found} while this one \
+                 was running (it knows {SCHEMA_VERSION}); nothing was written. Restart auspex to \
+                 keep logging"
             ),
             Self::NotOurs(path) => write!(
                 f,
@@ -793,13 +838,32 @@ impl ActionLog {
             .await
     }
 
+    /// Closes the rows that earlier auspex processes left open (they crashed, were killed, or a
+    /// `start` was dropped mid-statement): each unfinished row whose writer this process can
+    /// judge and finds gone (see "Interrupted actions") gets `result` `interrupted`, `detail`
+    /// [`INTERRUPTED_DETAIL`], and `ended_at` **now**, the time it was found, not the time its
+    /// writer died, which nobody knows. Returns how many rows it closed.
+    ///
+    /// A row of a live process is never touched (another auspex, this one included); a row whose
+    /// writer cannot be judged (another host, machine or pid namespace) is left too. Call it once
+    /// at startup, from a task of its own like every other call.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`], [`Error::Upgraded`], [`Error::Timeout`], [`Error::Sqlite`].
+    pub async fn close_interrupted(&self) -> Result<usize> {
+        self.blocking(move |i, call| i.close_interrupted(Timestamp::now(), call))
+            .await
+    }
+
     /// The last `limit` actions of `machine` (at most [`RECENT_CAP`]), newest first. The
     /// name is sanitised and capped the way it is on the way in, so the same text finds it.
     ///
     /// # Errors
     ///
-    /// [`Error::Sqlite`], [`Error::Timeout`], or [`Error::Corrupt`] for a row that violates
-    /// the schema.
+    /// [`Error::Sqlite`], [`Error::Timeout`], [`Error::Corrupt`] for a row that violates the
+    /// schema, or [`Error::Upgraded`] in place of `Sqlite` or `Corrupt` when a newer auspex has
+    /// upgraded the file.
     pub async fn recent(&self, machine: &str, limit: usize) -> Result<Vec<Action>> {
         let machine = clean_machine(machine);
         let limit = limit.min(RECENT_CAP);
@@ -811,7 +875,9 @@ impl ActionLog {
     ///
     /// # Errors
     ///
-    /// As [`ActionLog::recent`].
+    /// As [`ActionLog::recent`]: [`Error::Sqlite`], [`Error::Timeout`], [`Error::Corrupt`], or
+    /// [`Error::Upgraded`] in place of `Sqlite` or `Corrupt` when a newer auspex has upgraded
+    /// the file.
     pub async fn since(&self, time: Timestamp) -> Result<Vec<Action>> {
         self.blocking(move |i, call| i.since(time, call)).await
     }
@@ -1007,28 +1073,30 @@ impl Inner {
             Some(_) => return Err(Error::Invalid("the fleet commit is not 4 to 64 hex digits")),
         };
         let conn = self.lock_for(call)?;
-        conn.prepare(
-            "INSERT INTO actions (kind, machine, fleet_commit, fleet_dirty, started_at, \
-             who, host, auspex_version, pid, pid_start, machine_id, pid_ns) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )
-        .map_err(call_error)?
-        .execute(params![
-            a.kind.as_str(),
-            machine,
-            commit,
-            a.fleet_dirty,
-            at.to_string(),
-            self.identity.who,
-            self.identity.host,
-            self.identity.auspex_version,
-            self.pid,
-            self.pid_start,
-            self.space.machine_id,
-            self.space.pid_ns,
-        ])
-        .map_err(call_error)?;
-        Ok(ActionId(conn.last_insert_rowid()))
+        write(&conn, |tx| {
+            tx.prepare(
+                "INSERT INTO actions (kind, machine, fleet_commit, fleet_dirty, started_at, \
+                 who, host, auspex_version, pid, pid_start, machine_id, pid_ns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )
+            .map_err(call_error)?
+            .execute(params![
+                a.kind.as_str(),
+                machine,
+                commit,
+                a.fleet_dirty,
+                at.to_string(),
+                self.identity.who,
+                self.identity.host,
+                self.identity.auspex_version,
+                self.pid,
+                self.pid_start,
+                self.space.machine_id,
+                self.space.pid_ns,
+            ])
+            .map_err(call_error)?;
+            Ok(ActionId(tx.last_insert_rowid()))
+        })
     }
 
     fn finish(&self, id: ActionId, o: &Outcome, at: Timestamp, call: &Call) -> Result<()> {
@@ -1039,8 +1107,8 @@ impl Inner {
         let conn = self.lock_for(call)?;
         // Only a row this process started and nobody has finished: another process's row is
         // not ours to complete, whatever its id.
-        let changed = conn
-            .prepare(
+        let changed = write(&conn, |tx| {
+            tx.prepare(
                 "UPDATE actions SET ended_at = ?1, result = ?2, exit_code = ?3, detail = ?4 \
                  WHERE id = ?5 AND ended_at IS NULL AND pid = ?6 AND pid_start IS ?7 \
                  AND host = ?8",
@@ -1056,7 +1124,8 @@ impl Inner {
                 self.pid_start,
                 self.identity.host,
             ])
-            .map_err(call_error)?;
+            .map_err(call_error)
+        })?;
         drop(conn);
         if changed == 0 {
             return Err(Error::NotRunning(id));
@@ -1064,41 +1133,104 @@ impl Inner {
         Ok(())
     }
 
+    /// Closes, as interrupted, every unfinished row whose writer this process can judge (see
+    /// [`Inner::judge`]) and finds gone, with `at` as its end. Returns how many it closed.
+    fn close_interrupted(&self, at: Timestamp, call: &Call) -> Result<usize> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let conn = self.lock_for(call)?;
+        let open: Vec<(i64, i64, Option<String>, Space)> = conn
+            .prepare(
+                "SELECT id, pid, pid_start, machine_id, pid_ns FROM actions \
+                 WHERE ended_at IS NULL AND host = ?1",
+            )
+            .map_err(|e| read_error(&conn, e))?
+            .query_map(params![self.identity.host], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    Space {
+                        machine_id: r.get(3)?,
+                        pid_ns: r.get(4)?,
+                    },
+                ))
+            })
+            .map_err(|e| read_error(&conn, e))?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|e| read_error(&conn, e))?;
+        drop(conn);
+        // Judged with no lock held, neither the database's nor the connection's: it reads
+        // `/proc`, and this process's other calls need not wait for that. A writer found gone
+        // stays gone, so the gap before the update below changes nothing; a row finished
+        // meanwhile is not matched by `ended_at IS NULL`.
+        let dead: Vec<_> = open
+            .into_iter()
+            .filter(|(_, pid, pid_start, space)| {
+                *space == self.space && !writer_alive(*pid, pid_start.as_deref())
+            })
+            .collect();
+        if dead.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock_for(call)?;
+        let closed = write(&conn, |tx| {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE actions SET ended_at = ?1, result = 'interrupted', detail = ?2 \
+                     WHERE id = ?3 AND ended_at IS NULL AND pid = ?4 AND pid_start IS ?5 \
+                     AND host = ?6 AND machine_id IS ?7 AND pid_ns IS ?8",
+                )
+                .map_err(call_error)?;
+            let mut closed = 0;
+            for (id, pid, pid_start, space) in &dead {
+                closed += stmt
+                    .execute(params![
+                        at.to_string(),
+                        INTERRUPTED_DETAIL,
+                        id,
+                        pid,
+                        pid_start,
+                        self.identity.host,
+                        space.machine_id,
+                        space.pid_ns,
+                    ])
+                    .map_err(call_error)?;
+            }
+            Ok(closed)
+        });
+        drop(conn);
+        closed
+    }
+
     fn recent(&self, machine: &str, limit: usize, call: &Call) -> Result<Vec<Action>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.lock_for(call)?;
-        let mut stmt = conn
-            .prepare(&format!(
+        let rows = read_rows(
+            &conn,
+            &format!(
                 "SELECT {COLUMNS} FROM actions WHERE machine = ?1 \
                  ORDER BY started_at DESC, id DESC LIMIT ?2"
-            ))
-            .map_err(call_error)?;
-        let rows = stmt
-            .query_map(params![machine, limit], row_to_stored)
-            .map_err(call_error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(call_error)?;
-        drop(stmt);
+            ),
+            params![machine, limit],
+        );
         drop(conn);
-        rows.into_iter().map(|r| Ok(self.judge(r?))).collect()
+        Ok(rows?.into_iter().map(|s| self.judge(s)).collect())
     }
 
     fn since(&self, time: Timestamp, call: &Call) -> Result<Vec<Action>> {
         let conn = self.lock_for(call)?;
-        let mut stmt = conn
-            .prepare(&format!(
+        let rows = read_rows(
+            &conn,
+            &format!(
                 "SELECT {COLUMNS} FROM actions WHERE started_at >= ?1 \
                  ORDER BY started_at ASC, id ASC"
-            ))
-            .map_err(call_error)?;
-        let rows = stmt
-            .query_map(params![time.to_string()], row_to_stored)
-            .map_err(call_error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(call_error)?;
-        drop(stmt);
+            ),
+            params![time.to_string()],
+        );
         drop(conn);
-        rows.into_iter().map(|r| Ok(self.judge(r?))).collect()
+        Ok(rows?.into_iter().map(|s| self.judge(s)).collect())
     }
 
     /// Turns a stored row into an [`Action`], reading an unfinished row whose writer is gone
@@ -1119,6 +1251,56 @@ impl Inner {
         }
         action
     }
+}
+
+/// Runs `f`, one write, in a transaction that holds the write lock (`BEGIN IMMEDIATE`, waiting
+/// for it as long as the busy timeout armed for the call allows) and first reads the file's
+/// version. A newer auspex that upgraded the file while this one ran is refused here
+/// ([`Error::Upgraded`]), and nothing is written: a migration changes the version in the
+/// transaction that changes the schema, under the same lock, so no write of the old shape can
+/// slip in after it. Every write goes through here.
+fn write<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(call_error)?;
+    let found = user_version(&tx)?;
+    if found > SCHEMA_VERSION {
+        return Err(Error::Upgraded { found });
+    }
+    let out = f(&tx)?;
+    tx.commit().map_err(call_error)?;
+    Ok(out)
+}
+
+/// A query's SQLite failure: [`Error::Upgraded`] when a newer auspex has upgraded the file (a
+/// column this auspex reads may be gone), else as [`call_error`] says.
+fn read_error(conn: &Connection, e: rusqlite::Error) -> Error {
+    upgraded_or(conn, call_error(e))
+}
+
+/// A query's failure, of any kind but a busy lock: [`Error::Upgraded`] when a newer auspex has
+/// upgraded the file, else `e`. A newer file may lack a column this auspex reads (a SQL
+/// error) or hold a value it does not know ([`Error::Corrupt`]); either way the cause is the
+/// upgrade, and the remedy a restart.
+fn upgraded_or(conn: &Connection, e: Error) -> Error {
+    if !matches!(e, Error::Timeout)
+        && let Ok(found) = user_version(conn)
+        && found > SCHEMA_VERSION
+    {
+        return Error::Upgraded { found };
+    }
+    e
+}
+
+/// Runs one query of [`COLUMNS`] and reads its rows, failing as [`upgraded_or`] says.
+fn read_rows(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Stored>> {
+    conn.prepare(sql)
+        .and_then(|mut stmt| {
+            stmt.query_map(params, row_to_stored)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(call_error)
+        .and_then(|rows| rows.into_iter().collect())
+        .map_err(|e| upgraded_or(conn, e))
 }
 
 /// A call's SQLite failure, as the caller sees it: a lock that stayed busy for the whole
@@ -1261,7 +1443,7 @@ fn init_schema(conn: &Connection, path: &Path) -> Result<()> {
             tx.commit()?;
         }
     }
-    add_missing_columns(conn)?;
+    add_missing_columns(conn, path)?;
     Ok(())
 }
 
@@ -1285,12 +1467,15 @@ fn missing_columns(conn: &Connection) -> Result<Vec<(&'static str, &'static str)
 }
 
 /// Adds the missing columns under the write lock, re-reading once it is held: two processes
-/// opening one old file both see a column missing, and only the first may add it.
-fn add_missing_columns(conn: &Connection) -> Result<()> {
+/// opening one old file both see a column missing, and only the first may add it. The version
+/// is re-read there too, like every write's: a newer auspex may have migrated the file since
+/// [`init_schema`] read it, and a column of this version's shape must not be added to that.
+fn add_missing_columns(conn: &Connection, path: &Path) -> Result<()> {
     if missing_columns(conn)?.is_empty() {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    check_version(user_version(&tx)?, object_count(&tx)?, path)?;
     for (name, ty) in missing_columns(&tx)? {
         tx.execute_batch(&format!("ALTER TABLE actions ADD COLUMN {name} {ty}"))?;
     }
@@ -1437,6 +1622,7 @@ fn refuse_inside(dir: &Path, fleet: &Path, path: &Path) -> Result<()> {
 
 /// The kind of network or userspace file system SQLite's WAL cannot be trusted on, by the
 /// magic number `statfs` reports (`linux/magic.h`), or `None` for anything else.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
 const fn network_fs_name(f_type: i128) -> Option<&'static str> {
     match f_type & 0xFFFF_FFFF {
         0x6969 => Some("NFS"),
@@ -1482,9 +1668,49 @@ fn refuse_network_fs(dir: &Path, path: &Path) -> Result<()> {
             return Err(network_fs_error(path, name));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    // macOS names the file system in `statfs` itself (`f_fstypename`, as `mount` prints it):
+    // the same one `fstatfs` as above, and a comparison of a short string.
+    #[cfg(target_os = "macos")]
+    {
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| Error::Unusable(format!("cannot open {}: {e}", dir.display())))?;
+        let st = rustix::fs::fstatfs(&fd).map_err(|e| {
+            Error::Unusable(format!("cannot tell what {} is on: {e}", dir.display()))
+        })?;
+        // `c_char` is `i8` here, `u8` on other targets: `to_ne_bytes` is right for both.
+        let type_name: Vec<u8> = st
+            .f_fstypename
+            .iter()
+            .map(|c| c.to_ne_bytes()[0])
+            .take_while(|&b| b != 0)
+            .collect();
+        if let Some(name) = network_fs_type_name(&String::from_utf8_lossy(&type_name)) {
+            return Err(network_fs_error(path, name));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = dir;
     Ok(())
+}
+
+/// The kind of network or userspace file system SQLite's WAL cannot be trusted on, by the type
+/// name macOS's `statfs` reports in `f_fstypename`, or `None` for anything else (apfs, hfs,
+/// msdos, exfat). macFUSE reports `macfuse`, and `osxfuse` before version 4. A pure function of
+/// the name, so it is tested on every platform.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn network_fs_type_name(type_name: &str) -> Option<&'static str> {
+    match type_name {
+        "nfs" => Some("NFS"),
+        "smbfs" => Some("SMB"),
+        "afpfs" => Some("AFP"),
+        "webdav" => Some("WebDAV"),
+        "macfuse" | "osxfuse" => Some("FUSE"),
+        _ => None,
+    }
 }
 
 fn network_fs_error(path: &Path, name: &str) -> Error {

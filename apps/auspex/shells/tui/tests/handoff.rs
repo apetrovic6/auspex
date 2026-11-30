@@ -99,8 +99,19 @@ impl Run {
         ssh_session: &str,
         job_control: bool,
     ) -> Option<Self> {
+        Self::start_in(tempdir(), extra_config, inventory, ssh_session, job_control)
+    }
+
+    /// As [`Run::start_as`], in `dir`, which the test may have put state in first (`auspex`'s
+    /// `XDG_STATE_HOME` is `dir/state`).
+    fn start_in(
+        dir: tempfile::TempDir,
+        extra_config: &str,
+        inventory: &str,
+        ssh_session: &str,
+        job_control: bool,
+    ) -> Option<Self> {
         let t = tools(&["setsid", "sleep", "stty"])?;
-        let dir = tempdir();
         let nix = t.script(dir.path(), "nix", &format!("printf '%s\\n' '{inventory}'"));
         let eval = eval_ok(&t, dir.path());
         let ssh = ssh(&t, dir.path(), ssh_session);
@@ -525,6 +536,72 @@ fn the_demo_has_nothing_to_ssh_to_and_runs_nothing() {
     let raw = pty.raw();
     assert_eq!(state(&raw, ENTER_ALT, LEAVE_ALT), Some(true));
     assert!(pty.raw_mode());
+}
+
+// ---------------------------------------------------------------------------------------
+// The action log at startup (AUS-34)
+// ---------------------------------------------------------------------------------------
+
+/// The binary, started over a state directory whose action log holds a row an earlier auspex
+/// left open (its writer is gone: same host and pid namespace, a start time no process has),
+/// closes it as interrupted without an action being taken. It lives here because this is the
+/// one harness that runs the TUI itself, which is where the startup call is made.
+#[test]
+fn the_tui_closes_rows_an_earlier_auspex_left_open_at_startup() {
+    use auspex_effects::deploylog::{ActionKind, ActionLog, Identity, NewAction, OpenParams};
+    let dir = tempdir();
+    let db = dir.path().join("state").join("auspex").join("log.sqlite");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let log = ActionLog::open(OpenParams::new(
+            db.clone(),
+            Identity::current("0.0.0-earlier"),
+            dir.path().join("fleet"),
+        ))
+        .await
+        .unwrap();
+        log.start(NewAction {
+            kind: ActionKind::Deploy,
+            machine: "luna".to_owned(),
+            fleet_commit: None,
+            fleet_dirty: None,
+        })
+        .await
+        .unwrap();
+        log.close().await;
+    });
+    let row = |db: &Path| -> (Option<String>, Option<String>) {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row("SELECT result, detail FROM actions", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    };
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE actions SET pid_start = 'gone/1'", [])
+        .unwrap();
+    assert_eq!(row(&db), (None, None));
+
+    let Some(mut run) = Run::start_in(dir, "", INVENTORY, &exits_with(0), false) else {
+        return;
+    };
+    Pty::wait_until(&run.pty, "the left row to be closed", |_| {
+        row(&db).0.is_some()
+    });
+    assert_eq!(
+        row(&db),
+        (
+            Some("interrupted".to_owned()),
+            Some(auspex_effects::deploylog::INTERRUPTED_DETAIL.to_owned())
+        )
+    );
+    run.pty.send(b"q");
+    assert_eq!(run.pty.wait_exit().code(), Some(0));
 }
 
 // ---------------------------------------------------------------------------------------

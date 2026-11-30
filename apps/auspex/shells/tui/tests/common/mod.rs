@@ -472,3 +472,56 @@ pub async fn until_asked(shell: &Arc<Shell>, ui: &mut Ui, keymap: &Keymap) {
     // ... and a question counts only once it has been on screen for the dwell.
     elapse(auspex_tui::ui::QUESTION_DWELL);
 }
+
+// ---------------------------------------------------------------------------------------
+// An action log to slow down or break (AUS-34)
+// ---------------------------------------------------------------------------------------
+
+/// A log file of the current version at `params.path`, made and closed, for a test to slow
+/// down or break before the shell opens it.
+pub async fn made_log(params: auspex_effects::deploylog::OpenParams) {
+    auspex_effects::deploylog::ActionLog::open(params)
+        .await
+        .expect("the log opens")
+        .close()
+        .await;
+}
+
+/// How many rows the log file holds, read with a plain connection (in WAL, so while another
+/// holds the write lock too).
+pub fn stored(db: &Path) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM actions", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A write that blocks: another connection holds the log's write lock until `release` is sent
+/// (or dropped). Returns once the lock is held.
+pub fn hold_write_lock(db: &Path) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (held, is_held) = std::sync::mpsc::channel::<()>();
+    let db = db.to_path_buf();
+    let holder = std::thread::spawn(move || {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch("BEGIN IMMEDIATE").unwrap();
+        held.send(()).unwrap();
+        let _ = wait.recv();
+        c.execute_batch("ROLLBACK").unwrap();
+    });
+    is_held.recv().unwrap();
+    (release, holder)
+}
+
+/// Makes every `INSERT` (`on = "INSERT"`) or `UPDATE` of the log fail the way a full disk does:
+/// a trigger that raises SQLite's own words for it. The log sees a failed statement, as it
+/// would; the file stays usable for the test to read.
+pub fn fill_the_disk(db: &Path, on: &str) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER disk_full BEFORE {on} ON actions \
+             BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;"
+        ))
+        .unwrap();
+}

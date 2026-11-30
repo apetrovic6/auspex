@@ -1120,6 +1120,32 @@ fn child_command(mode: &str, dir: &Path, who: usize) -> Command {
     c
 }
 
+/// A child in `live` mode, which polls for `stop` in its work directory until [`PATIENT`] runs
+/// out. A test that fails before it writes `stop` would leave it polling that long; dropped,
+/// this writes `stop`, then kills and reaps the child if it is still there.
+struct Live(Child, PathBuf);
+
+impl Live {
+    fn spawn(mut command: Command, work: &Path) -> Self {
+        Self(command.spawn().unwrap(), work.join("stop"))
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            // `stop` first: under `unshare` the child is the namespace's process, not `self.0`.
+            let _ = std::fs::write(&self.1, "");
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 fn wait_for(path: &Path) {
     let end = Instant::now() + PATIENT;
     while !path.exists() {
@@ -1286,7 +1312,7 @@ async fn an_unfinished_row_of_a_dead_process_reads_as_interrupted() {
 async fn an_unfinished_row_of_a_live_process_is_running_until_it_dies() {
     let d = dir();
     let work = d.path();
-    let mut live = child_command("live", work, 0).spawn().unwrap();
+    let mut live = Live::spawn(child_command("live", work, 0), work);
     wait_for(&work.join("started"));
     let log = open_patient_in(work).await;
 
@@ -1837,7 +1863,7 @@ async fn a_live_writer_in_another_pid_namespace_stays_running() {
         .env(WHO, "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    let mut live = live.spawn().unwrap();
+    let mut live = Live::spawn(live, work);
     wait_for(&work.join("started"));
     let log = open_patient_in(work).await;
 
@@ -2609,4 +2635,335 @@ async fn an_old_file_on_a_read_only_file_system_cannot_be_upgraded_and_says_so()
         matches!(&e, Error::Unusable(m) if m.contains("predates columns")),
         "{e}"
     );
+}
+
+// ----- AUS-34: the action log's leftovers -----
+
+/// What a newer auspex does to the file while this one runs: its migration bumps
+/// `user_version`. Done here by hand, with the columns left as they are, so the only thing that
+/// can refuse is the version.
+fn upgrade_by_hand(path: &Path) {
+    raw(path)
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+}
+
+fn stored_rows(path: &Path) -> Vec<(i64, Option<String>, Option<String>)> {
+    raw(path)
+        .prepare("SELECT id, result, ended_at FROM actions ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// F7: an older auspex that is still running when a newer one upgrades the file stops writing
+/// rows of the old shape into it, and says why and what to do.
+#[tokio::test]
+async fn a_write_after_a_newer_auspex_upgraded_the_file_is_refused_and_writes_nothing() {
+    let d = dir();
+    let log = open_in(d.path()).await;
+    let running = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    // And a row whose writer is gone, for `close_interrupted` to have something to write.
+    let dead = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    raw(log.path())
+        .execute(
+            "UPDATE actions SET pid_start = 'gone/1' WHERE id = ?1",
+            [dead.get()],
+        )
+        .unwrap();
+    upgrade_by_hand(log.path());
+
+    let e = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::Upgraded { found } if found == SCHEMA_VERSION + 1),
+        "{e}"
+    );
+    let text = e.to_string();
+    assert!(
+        text.contains("newer auspex")
+            && text.contains("upgraded")
+            && text.contains("Restart auspex"),
+        "{text}"
+    );
+    let e = log
+        .finish(running, outcome(ActionResult::Succeeded))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Upgraded { .. }), "{e}");
+    let e = log.close_interrupted().await.unwrap_err();
+    assert!(matches!(e, Error::Upgraded { .. }), "{e}");
+
+    // Nothing was written: the two rows, still open, and the newer version kept.
+    assert_eq!(
+        stored_rows(log.path()),
+        [(running.get(), None, None), (dead.get(), None, None)]
+    );
+    let version: i64 = raw(log.path())
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION + 1);
+
+    // Reading goes on while the columns it reads are there.
+    let rows = log.recent("m", 10).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(log.since(ts(0)).await.unwrap().len(), 2);
+}
+
+/// The version is read inside the write's own transaction, after its write lock is taken: a
+/// newer auspex that upgrades the file while this one waits for the lock is seen.
+#[tokio::test]
+async fn an_upgrade_committed_while_a_write_waits_for_the_lock_is_seen() {
+    let d = dir();
+    let path = db_in(d.path());
+    let log = ActionLog::open(params_with(
+        path.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    ))
+    .await
+    .unwrap();
+    // The newer auspex takes the write lock, and upgrades once our `start` is waiting for it.
+    let mut newer = raw(&path);
+    let tx = newer
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let start = tokio::spawn({
+        let log = log.clone();
+        async move { log.start(new_action(ActionKind::Deploy, "m")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    tx.commit().unwrap();
+    let e = tokio::time::timeout(PATIENT, start)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(e, Error::Upgraded { .. }), "{e}");
+    assert_eq!(stored_rows(&path).len(), 0);
+}
+
+/// Reading a newer file whose columns changed fails with the same sentence, not with SQLite's
+/// "no such column".
+#[tokio::test]
+async fn a_read_of_a_newer_file_without_the_columns_it_needs_says_why() {
+    let d = dir();
+    let log = open_in(d.path()).await;
+    log.start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    raw(log.path())
+        .execute_batch(&format!(
+            "ALTER TABLE actions RENAME COLUMN detail TO summary; PRAGMA user_version = {};",
+            SCHEMA_VERSION + 1
+        ))
+        .unwrap();
+    let e = log.recent("m", 1).await.unwrap_err();
+    assert!(matches!(e, Error::Upgraded { .. }), "{e}");
+    let e = log.since(ts(0)).await.unwrap_err();
+    assert!(matches!(e, Error::Upgraded { .. }), "{e}");
+}
+
+/// Item 2: the rows a crashed run left open are closed, as interrupted, when the next auspex
+/// asks, with the time they were found; the rows of a live process are never touched.
+#[tokio::test]
+async fn rows_left_open_by_a_dead_auspex_are_closed_as_interrupted_and_live_ones_are_not() {
+    let d = dir();
+    let work = d.path();
+
+    // A process that dies without finishing its row.
+    let mut crashed = child_command("crash", work, 0).spawn().unwrap();
+    wait_for(&work.join("started"));
+    assert!(crashed.wait().unwrap().success());
+    std::fs::remove_file(work.join("started")).unwrap();
+    // One that is alive and in the middle of an action: another auspex, which would hold the
+    // fleet lock if it were updating.
+    let mut live = Live::spawn(child_command("live", work, 0), work);
+    wait_for(&work.join("started"));
+
+    let log = open_patient_in(work).await;
+    // This process's own running row, and a row whose pid is ours but whose start time is not
+    // (a recycled pid: its writer is gone).
+    let own = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    let recycled = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    raw(log.path())
+        .execute(
+            "UPDATE actions SET pid_start = 'gone/1' WHERE id = ?1",
+            [recycled.get()],
+        )
+        .unwrap();
+    // A row of a writer in another pid namespace, and one of another host: not ours to judge.
+    let elsewhere_ns = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    raw(log.path())
+        .execute(
+            "UPDATE actions SET pid_start = 'gone/1', pid_ns = 'pid:[1]' WHERE id = ?1",
+            [elsewhere_ns.get()],
+        )
+        .unwrap();
+    let elsewhere_host = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    raw(log.path())
+        .execute(
+            "UPDATE actions SET pid_start = 'gone/1', host = 'otherhost' WHERE id = ?1",
+            [elsewhere_host.get()],
+        )
+        .unwrap();
+    // And a finished one, which stays as it was.
+    let done = log.start(new_action(ActionKind::Build, "m")).await.unwrap();
+    log.finish(done, outcome(ActionResult::Succeeded))
+        .await
+        .unwrap();
+
+    let before = Timestamp::now();
+    assert_eq!(log.close_interrupted().await.unwrap(), 2);
+    let after = Timestamp::now();
+
+    let all = log.since(ts(0)).await.unwrap();
+    let row = |id: i64| all.iter().find(|a| a.id.get() == id).unwrap();
+    // The crashed child's row is the first; the live child's the second.
+    for id in [1, recycled.get()] {
+        let r = row(id);
+        assert_eq!(r.result, Some(ActionResult::Interrupted), "{r:?}");
+        let ended = r.ended_at.expect("closed with the time it was found");
+        assert!(before <= ended && ended <= after, "{r:?}");
+        assert_eq!(r.detail.as_deref(), Some(INTERRUPTED_DETAIL));
+        assert_eq!(r.exit_code, None);
+    }
+    for id in [2, own.get(), elsewhere_ns.get(), elsewhere_host.get()] {
+        assert_eq!(row(id).ended_at, None, "{:?}", row(id));
+    }
+    assert_eq!(row(2).result, None, "the live auspex's row is running");
+    assert_eq!(row(own.get()).result, None, "our own row is running");
+    assert_eq!(row(done.get()).result, Some(ActionResult::Succeeded));
+    assert_eq!(row(done.get()).detail, None);
+    // Stored, not only read so: a reader that cannot look at processes sees it too.
+    let stored = stored_rows(log.path());
+    assert_eq!(stored[0].1.as_deref(), Some("interrupted"));
+
+    // Our own row can still be finished by us; asked again, nothing more is closed.
+    log.finish(own, outcome(ActionResult::Succeeded))
+        .await
+        .unwrap();
+    assert_eq!(log.close_interrupted().await.unwrap(), 0);
+
+    // The live one exits and is reaped: now it is closed too.
+    std::fs::write(work.join("stop"), "").unwrap();
+    assert!(live.wait().unwrap().success());
+    assert_eq!(log.close_interrupted().await.unwrap(), 1);
+    assert_eq!(
+        log.since(ts(0)).await.unwrap()[1].result,
+        Some(ActionResult::Interrupted)
+    );
+}
+
+#[tokio::test]
+async fn a_read_only_log_closes_nothing() {
+    let d = dir();
+    let path = {
+        let log = dead_writer_row(d.path()).await;
+        let path = log.path().to_owned();
+        log.close().await;
+        path
+    };
+    tests_hook::pretend(&path, tests_hook::Pretend::ReadOnly);
+    let log = open_at(&path, HOST).await;
+    assert!(log.is_read_only());
+    let e = log.close_interrupted().await.unwrap_err();
+    assert!(matches!(e, Error::ReadOnly), "{e}");
+    assert_eq!(stored_rows(&path)[0].1, None);
+}
+
+/// Item 4: what `statfs` names a network or userspace file system on macOS (`f_fstypename`).
+#[test]
+fn network_file_systems_are_named_by_their_macos_type_name() {
+    for (name, said) in [
+        ("nfs", "NFS"),
+        ("smbfs", "SMB"),
+        ("afpfs", "AFP"),
+        ("webdav", "WebDAV"),
+        ("macfuse", "FUSE"),
+        ("osxfuse", "FUSE"),
+    ] {
+        assert_eq!(network_fs_type_name(name), Some(said), "{name}");
+    }
+    for local in ["apfs", "hfs", "msdos", "exfat", "devfs", "autofs", ""] {
+        assert_eq!(network_fs_type_name(local), None, "{local}");
+    }
+}
+
+// ----- PR #48 review, round 1 -----
+
+/// F1: the columns an open adds are a change to the file like any write. An open that read
+/// version 1, and then finds the file upgraded once it holds the write lock, adds nothing.
+#[test]
+fn an_open_that_finds_the_file_upgraded_once_it_holds_the_lock_adds_no_column() {
+    let d = dir();
+    let path = make_old_log(d.path());
+    let before = column_names(&path);
+    assert!(!before.contains(&"machine_id".to_owned()));
+    // The open has read version 1 and is about to add the columns; a newer auspex migrates first.
+    upgrade_by_hand(&path);
+    let e = add_missing_columns(&raw(&path), &path).unwrap_err();
+    assert!(
+        matches!(&e, Error::NewerSchema { found, .. } if *found == SCHEMA_VERSION + 1),
+        "{e}"
+    );
+    assert_eq!(column_names(&path), before);
+}
+
+/// F2: a newer file may change what a value means (a `result` this auspex does not know). A
+/// read of such a row says the file was upgraded, not that the row is invalid; on a file of
+/// this version the same row is invalid.
+#[tokio::test]
+async fn a_read_of_a_newer_file_with_a_value_this_auspex_does_not_know_says_why() {
+    let d = dir();
+    let log = open_in(d.path()).await;
+    let id = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    log.finish(id, outcome(ActionResult::Succeeded))
+        .await
+        .unwrap();
+    // A newer schema that changes the value set changes the CHECK with it; the pragma stands in
+    // for that.
+    raw(log.path())
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON; UPDATE actions SET result = 'skipped'",
+        )
+        .unwrap();
+    let e = log.recent("m", 1).await.unwrap_err();
+    assert!(matches!(e, Error::Corrupt(_)), "{e}");
+
+    upgrade_by_hand(log.path());
+    let e = log.recent("m", 1).await.unwrap_err();
+    assert!(
+        matches!(e, Error::Upgraded { found } if found == SCHEMA_VERSION + 1),
+        "{e}"
+    );
+    let e = log.since(ts(0)).await.unwrap_err();
+    assert!(matches!(e, Error::Upgraded { .. }), "{e}");
 }
