@@ -270,9 +270,13 @@ serially on one: `ci-pure` (the derivations), `ci-impure` (history and the advis
 
 Without `apps/*/platforms/android` (auspex today), `ci-android` logs a generation skip before it
 runs any `devenv` command, and its platform loops do no work; `just pipeline` omits
-`outputs.ci-android-generated` too. Adding `just add platform-android <app>` restores the
-Android gate entries and enables that stage. Adding a Crux app alone, including `--shells tui`,
-does not require Android.
+`outputs.ci-android-generated` too.
+
+The template CLI's half of that fix arrives with the next move of the template pin (to
+`5dd58a1` or later). `just add` runs the CLI at the pinned `9a40690`, where `just add crux-app`
+restores the `app-gates: generate-android` block in `gates.toml` even with no Android platform,
+and `cargo xtask check` then fails. Until the pin moves, empty that block by hand after `just add
+crux-app`, and put it back if the app later gets `just add platform-android`.
 
 Because a stage is a derivation, its cache is the binary cache every machine already
 substitutes from — `https://ncps.noosphere.uk` — rather than a directory on whichever runner
