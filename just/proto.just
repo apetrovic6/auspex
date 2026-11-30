@@ -62,30 +62,58 @@ check:
     fi
     echo '  ✓ generated code matches the .proto files'
 
-# check for wire-incompatible changes against a base ref (PR-time check)
+# Check compatibility, then allow only buf's incompatibility status to be acknowledged by
+# a nonempty Proto-Breaking: <reason> commit trailer in base..HEAD. Errors are never waived.
+# CI must supply its event base; locally master is the development baseline.
 [no-cd]
 [script('bash')]
-breaking base="master":
+breaking $base="master" $require_base="":
     set -euo pipefail
-    echo '{{ style("command") }}proto breaking (vs {{ base }}):{{ NORMAL }}'
+    echo "proto breaking (vs $base):"
     cd '{{ repo }}'
-    if ! git rev-parse --verify --quiet '{{ base }}' >/dev/null; then
-        # Not a failure: a fresh clone, a repository with no remote, or a shallow checkout
-        # legitimately has no base to compare against. It IS a gap, though — this recipe is
-        # the only thing standing between a careless edit and a broken wire contract — so it
-        # says so rather than printing something that reads like a pass.
-        echo "  {{ style("warning") }}! wire compatibility NOT checked{{ NORMAL }}: no ref '{{ base }}' in this clone" >&2
-        echo "    CI needs the base branch fetched (checkout with fetch-depth: 0), or pass one:" >&2
-        echo "    just proto::breaking origin/master" >&2
+    if [[ -n "$require_base" && "$require_base" != --require-base ]]; then
+        echo 'usage: just proto::breaking [base] [--require-base]' >&2
+        exit 1
+    fi
+    # The push event's zero SHA means branch creation, not a missing checkout ref.
+    if [[ "$base" == 0000000000000000000000000000000000000000 ]]; then
+        echo '  wire compatibility: first push, no previous contract baseline'
         exit 0
     fi
-    # The ref can exist and still have no contract — a base older than `proto/` itself,
-    # which is every base until the first release of it lands. buf reports that as
-    # "had no .proto files" and exits non-zero, which reads as a compatibility failure
-    # rather than as an absent baseline.
-    if ! git cat-file -e '{{ base }}:proto' 2>/dev/null; then
-        echo "  {{ style("warning") }}! wire compatibility NOT checked{{ NORMAL }}: '{{ base }}' has no proto/ yet" >&2
-        echo "    nothing to compare against until a commit with the contract is on that ref" >&2
+    if ! baseline=$(git rev-parse --verify --quiet "$base^{commit}"); then
+        echo "  ! wire compatibility NOT checked: no commit '$base' in this clone" >&2
+        echo '    fetch the base, or pass one: just proto::breaking origin/master' >&2
+        if [[ -n "${CI+x}${GITHUB_ACTIONS+x}${FORGEJO_ACTIONS+x}$require_base" ]]; then
+            echo '  ERROR: a compatibility baseline is required in CI' >&2
+            exit 1
+        fi
         exit 0
     fi
-    buf breaking proto --against ".git#ref={{ base }},subdir=proto"
+    # A first contract has no prior proto tree, even though the base commit exists.
+    if ! git cat-file -e "$baseline:proto" 2>/dev/null; then
+        echo "  wire compatibility: '$base' has no proto/ yet; first contract"
+        exit 0
+    fi
+    # buf also returns 100 for schema errors. Build both inputs first so an
+    # acknowledgement can never turn an invalid contract into a passing check.
+    mkdir -p target
+    scratch=$(mktemp -d target/proto-breaking.XXXXXX)
+    trap 'rm -r "$scratch"' EXIT
+    buf build proto -o "$scratch/current.binpb"
+    buf build ".git#ref=$baseline,subdir=proto" -o "$scratch/base.binpb"
+    status=0
+    buf breaking "$scratch/current.binpb" --against "$scratch/base.binpb" || status=$?
+    if [[ "$status" == 100 ]]; then
+        reasons=$(git log --format='%(trailers:key=Proto-Breaking,valueonly)' "$baseline..HEAD")
+        if [[ "$reasons" =~ [^[:space:]] ]]; then
+            echo '  WARNING: wire incompatibility ACKNOWLEDGED by Proto-Breaking in base..HEAD:'
+            printf '%s\n' "$reasons"
+            exit 0
+        fi
+    fi
+    exit "$status"
+
+# Exercise the real recipe and buf against isolated commit histories.
+[no-cd]
+breaking-test:
+    python3 '{{ repo }}/just/test_proto_breaking.py'

@@ -85,8 +85,32 @@ jobs:
       - name: developer shell evaluates
         run: devenv eval shell.drvPath
 
+      - name: proto breaking regression
+        run: devenv --profile ci-impure shell -- just proto::breaking-test
+
+      # The baseline is the event's, never a local `master` (the template's RT-82): a pull
+      # request compares against `origin/<base_ref>`, a push against the tip it replaced. A
+      # baseline that cannot be resolved fails (`--require-base`) rather than passing unchecked.
+      # A deliberate break passes with a `Proto-Breaking: <reason>` trailer in base..HEAD.
       - name: proto breaking
-        run: devenv --profile ci-impure shell -- just proto::breaking
+        env:
+          PROTO_EVENT: ${{ github.event_name }}
+          PROTO_BASE_REF: ${{ github.base_ref }}
+          PROTO_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$PROTO_EVENT" = pull_request ]; then
+            base="origin/$PROTO_BASE_REF"
+          else
+            base="$PROTO_BEFORE"
+            # A force push can orphan the old tip. Compare that exact contract, not a
+            # merge-base; fetch it explicitly if checkout's full history lacks it.
+            if [ "$base" != 0000000000000000000000000000000000000000 ] \
+                && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$base"
+            fi
+          fi
+          devenv --profile ci-impure shell -- just proto::breaking "$base" --require-base
 
       - name: deny
         run: devenv --profile ci-impure shell -- just deny

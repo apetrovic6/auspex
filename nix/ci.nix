@@ -128,8 +128,12 @@ in {
       # Already proved by entering this task's shell; kept so the list stays the workflow's.
       echo '== developer shell evaluates'
       devenv eval shell.drvPath
+      echo '== proto breaking regression'
+      in_profile ci-impure just proto::breaking-test
       echo '== proto breaking'
-      in_profile ci-impure just proto::breaking
+      # Local development compares the branch with origin/master, never a possibly absent
+      # local master. On master use PROTO_BASE=<previous-tip> to check a landed push.
+      in_profile ci-impure just proto::breaking "''${PROTO_BASE:-origin/master}" --require-base
       echo '== deny'
       in_profile ci-impure just deny
       echo '== cross check'
