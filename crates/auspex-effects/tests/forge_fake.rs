@@ -841,6 +841,12 @@ async fn an_origin_that_could_not_be_read_is_not_a_missing_one() {
     // only once the fake is at the remote command (the commands before it have to answer, or
     // the call fails for another reason), which no fixed short deadline can promise (it was
     // 700 ms, AUS-48); the fake blocks on a fifo nobody writes, and is killed by the deadline.
+    //
+    // A product that ignored that deadline would wait on the fifo forever, so the call has a
+    // bound of the test's own: `deadline + PATIENT` (the deadline is never above `PATIENT`, so
+    // an honoured one always ends the call first, however loaded the machine). Past it the
+    // future is dropped, which kills the fake with its process group, and the test says why
+    // (PR #46 review, B1).
     let origin = grown(Duration::from_millis(700), async |deadline| {
         let dir = tempdir();
         let hold = t.fifo(dir.path(), "hold");
@@ -856,14 +862,24 @@ async fn an_origin_that_could_not_be_read_is_not_a_missing_one() {
         );
         let mut params = git_params(&program);
         params.timeout = deadline;
-        let head = forge::head(
-            &params,
-            &local(dir.path()),
-            true,
-            None,
-            &CancellationToken::new(),
+        let bound = deadline + PATIENT;
+        let head = tokio::time::timeout(
+            bound,
+            forge::head(
+                &params,
+                &local(dir.path()),
+                true,
+                None,
+                &CancellationToken::new(),
+            ),
         )
-        .await;
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the origin command was not cut off at its deadline of {deadline:?}: still \
+                 waiting after {bound:?}"
+            )
+        });
         // Cut off before the remote command: not what is being asked.
         if !dir.path().join("at-remote").exists() {
             return None;

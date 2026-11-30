@@ -1920,10 +1920,26 @@ printf '{}'"#,
         params.approval_deadline = Duration::from_secs(seconds / 4);
         let target = Target::parse("root@h").unwrap();
         let cancel = CancellationToken::new();
-        let (a, b) = tokio::join!(
-            probe(&target, MachineClass::Nixos, &params, &cancel),
-            probe(&target, MachineClass::Nixos, &params, &cancel),
-        );
+        // The test's own bound: the wedged check holds on its fifo until the product cuts it
+        // off, and a product that did not would leave both probes waiting forever. `PATIENT`
+        // beyond the cut-off is more than any loaded machine needs for the rest (a connect that
+        // succeeds at once, two probes); past it the futures are dropped, which kills the fakes,
+        // and the test says why (PR #46 review, B2).
+        let bound = Duration::from_secs(seconds) + PATIENT;
+        let (a, b) = tokio::time::timeout(bound, async {
+            tokio::join!(
+                probe(&target, MachineClass::Nixos, &params, &cancel),
+                probe(&target, MachineClass::Nixos, &params, &cancel),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the owner's wedged `-O check` was not cut off at its ConnectTimeout of \
+                 {seconds} s (or the waiter was never let go): the two probes had not both \
+                 answered after {bound:?}"
+            )
+        });
         // The owner is the first one polled. If it did not succeed, its own approval window
         // ran out (a loaded machine started the fake late), which is not what is asked.
         matches!(a, Ok(ProbeOutcome::Observed(_))).then_some((a, b))

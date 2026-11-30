@@ -18,14 +18,29 @@
 //! bound ([`assert_within`], or one that measures a window and opens with
 //! [`too_slow_for_windows`]) therefore waves a **miss** through when the machine is busy
 //! ([`overloaded_now`]: more runnable threads than two per core, or a process start of 400 ms),
-//! and says so on the terminal, past the harness's capture, where it is seen on a passing test too.
+//! and says `SKIPPED: …` on stderr when it does.
 //!
-//! - **Never inside a Nix build** (`NIX_BUILD_TOP`): there every bound is enforced, and that
-//!   is where the build is authoritative. A skip there would be a false green.
-//! - `AUSPEX_TEST_WINDOWS_ALWAYS=1` enforces them anywhere, to see what a busy machine says.
-//! - The question is asked **after** a miss, never before: on a machine that is not busy
-//!   it is not asked at all, and a bound that is met is never doubted. What this lets through is
-//!   a late answer on a busy machine on a local run, not on CI; the test names it when it does.
+//! - **Never inside a Nix build** (`NIX_BUILD_TOP`) and **never on CI** (`CI` set, as Forgejo
+//!   Actions and every other runner set it): there every bound is enforced ([`enforced`]). A
+//!   skip there would be a false green.
+//! - `AUSPEX_TEST_WINDOWS_ALWAYS` set enforces them anywhere, to see what a busy machine says.
+//! - For [`assert_within`], the question is asked **after** a miss, never before: on a machine
+//!   that is not busy it is not asked at all, and a bound that is met is never doubted. A test
+//!   that measures a window asks [`too_slow_for_windows`] at its opening instead, since a window
+//!   missed half-way leaves nothing to compare. What this lets through is a late answer on a busy
+//!   machine on a local run, never in Nix or on CI; the test names it when it does.
+//!
+//! # Seeing a skip
+//!
+//! The `SKIPPED` line is written to the stderr handle directly, not through `eprintln!`, so
+//! **`cargo test`** shows it on a passing test too (libtest captures only what `eprint!` writes).
+//! **nextest** (`just rust-test`, `just ci`) runs each test as a process of its own and keeps the
+//! output of a passing one to itself, this line included. To see it there, ask for that output:
+//! `cargo nextest run --success-output immediate …`, or `NEXTEST_SUCCESS_OUTPUT=immediate just
+//! rust-test`. It is not switched on in `.config/nextest.toml`: these tests are spread over the
+//! test binaries of two crates and the effects library, so a filter naming them would drift, and
+//! one for those whole binaries would print every other passing test's output too, on CI as well,
+//! where a skip never happens.
 
 #![allow(dead_code, reason = "each user takes a different subset")]
 
@@ -34,6 +49,16 @@ use std::time::{Duration, Instant};
 /// Inside a Nix build (`ci-pure`), where a skip would be a false green.
 pub fn in_nix_build() -> bool {
     std::env::var_os("NIX_BUILD_TOP").is_some()
+}
+
+/// Whether every wall clock bound is enforced whatever the load: inside a Nix build
+/// ([`in_nix_build`]), on CI (`CI` set: Forgejo Actions and the other runners set it, so a run
+/// of the tests outside Nix there cannot wave a miss through either), or when
+/// `AUSPEX_TEST_WINDOWS_ALWAYS` is set.
+pub fn enforced() -> bool {
+    in_nix_build()
+        || std::env::var_os("CI").is_some()
+        || std::env::var_os("AUSPEX_TEST_WINDOWS_ALWAYS").is_some()
 }
 
 /// The largest [`scaled`] stretch. A test about a window that is stretched by this much and
@@ -97,9 +122,10 @@ pub fn overloaded_now() -> bool {
     crowded || load_factor() >= 4
 }
 
-/// Says `line` on the terminal's stderr, **not** through `eprintln!`: the harness captures that
-/// of a passing test and drops it, which made a skipped bound invisible (PR #44 re-review, N1).
-/// A direct write to the handle is not captured.
+/// Says `line` on stderr, **not** through `eprintln!`: libtest captures that of a passing test
+/// and drops it, which made a skipped bound invisible (PR #44 re-review, N1). A direct write to
+/// the handle is not captured by libtest; nextest captures it with the rest of the process's
+/// output (see "Seeing a skip" above).
 fn say(line: &str) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr().lock(), "{line}");
@@ -109,7 +135,8 @@ fn say(line: &str) {
 /// seconds from the start, an approval that must still fit in its window), asked at its opening:
 /// `true`, saying so, when the machine is too busy for the window to tell the product's clock from
 /// the scheduler's, so the test returns instead of failing; `false` on a machine where it can,
-/// and always `false` inside a Nix build or with `AUSPEX_TEST_WINDOWS_ALWAYS` set.
+/// and always `false` where bounds are [`enforced`] (a Nix build, CI, or
+/// `AUSPEX_TEST_WINDOWS_ALWAYS` set).
 ///
 /// A window of a few seconds is a claim about the product's clock. A process start that takes
 /// seconds (AUS-47: one core, twelve busy loops, the test at `nice 19`; or sixteen cores and a
@@ -119,10 +146,7 @@ fn say(line: &str) {
 /// window; the ones about what is killed, reaped, cancelled or ordered do not, and run at any
 /// load.
 pub fn too_slow_for_windows(test: &str) -> bool {
-    if in_nix_build()
-        || std::env::var_os("AUSPEX_TEST_WINDOWS_ALWAYS").is_some()
-        || !overloaded_now()
-    {
+    if enforced() || !overloaded_now() {
         return false;
     }
     say(&format!(
@@ -132,8 +156,8 @@ pub fn too_slow_for_windows(test: &str) -> bool {
 }
 
 /// Asserts that a call that took `took` took less than `bound`, unless the bound was missed on a
-/// machine that is too busy for that to mean anything ([`overloaded_now`]; never inside a Nix
-/// build), in which case it says `SKIPPED` on the terminal and returns.
+/// machine that is too busy for that to mean anything ([`overloaded_now`]; never where bounds are
+/// [`enforced`]), in which case it says `SKIPPED` on stderr and returns.
 ///
 /// This is the upper bound a test with a long deadline (`PATIENT`, or one that `grown` made
 /// long) cannot make by comparing with the deadline: `took < PATIENT` says only that the product
@@ -146,7 +170,7 @@ pub fn assert_within(took: Duration, bound: Duration, what: &str) {
         return;
     }
     assert!(
-        too_slow_for_windows(what),
+        !enforced() && overloaded_now(),
         "{what}: took {took:?}, which is not under {bound:?}"
     );
     say(&format!(

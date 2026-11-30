@@ -264,12 +264,13 @@ pub fn in_nix_build() -> bool {
 
 /// The busy-machine check, one file shared with `crates/auspex-effects`'s tests (see its
 /// documentation for why it is a module by path and not a crate, and for the rule: a missed
-/// bound is waved through on a busy machine locally, loudly, and never inside a Nix build).
+/// bound is waved through on a busy machine locally, with a `SKIPPED` line, and never inside a
+/// Nix build or on CI).
 #[path = "../../../../../../crates/auspex-effects/tests/common/busy.rs"]
 mod busy;
 
 #[allow(unused_imports, reason = "each test file uses a different subset")]
-pub use busy::assert_within;
+pub use busy::{assert_within, too_slow_for_windows};
 
 /// `sh` and the named tools, as absolute paths, or `None` after printing why the test is
 /// skipped. Inside a Nix build a missing tool fails the test instead.
