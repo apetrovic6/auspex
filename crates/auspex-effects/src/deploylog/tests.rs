@@ -1120,6 +1120,32 @@ fn child_command(mode: &str, dir: &Path, who: usize) -> Command {
     c
 }
 
+/// A child in `live` mode, which polls for `stop` in its work directory until [`PATIENT`] runs
+/// out. A test that fails before it writes `stop` would leave it polling that long; dropped,
+/// this writes `stop`, then kills and reaps the child if it is still there.
+struct Live(Child, PathBuf);
+
+impl Live {
+    fn spawn(mut command: Command, work: &Path) -> Self {
+        Self(command.spawn().unwrap(), work.join("stop"))
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            // `stop` first: under `unshare` the child is the namespace's process, not `self.0`.
+            let _ = std::fs::write(&self.1, "");
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 fn wait_for(path: &Path) {
     let end = Instant::now() + PATIENT;
     while !path.exists() {
@@ -1286,7 +1312,7 @@ async fn an_unfinished_row_of_a_dead_process_reads_as_interrupted() {
 async fn an_unfinished_row_of_a_live_process_is_running_until_it_dies() {
     let d = dir();
     let work = d.path();
-    let mut live = child_command("live", work, 0).spawn().unwrap();
+    let mut live = Live::spawn(child_command("live", work, 0), work);
     wait_for(&work.join("started"));
     let log = open_patient_in(work).await;
 
@@ -1837,7 +1863,7 @@ async fn a_live_writer_in_another_pid_namespace_stays_running() {
         .env(WHO, "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    let mut live = live.spawn().unwrap();
+    let mut live = Live::spawn(live, work);
     wait_for(&work.join("started"));
     let log = open_patient_in(work).await;
 
@@ -2764,7 +2790,7 @@ async fn rows_left_open_by_a_dead_auspex_are_closed_as_interrupted_and_live_ones
     std::fs::remove_file(work.join("started")).unwrap();
     // One that is alive and in the middle of an action: another auspex, which would hold the
     // fleet lock if it were updating.
-    let mut live = child_command("live", work, 0).spawn().unwrap();
+    let mut live = Live::spawn(child_command("live", work, 0), work);
     wait_for(&work.join("started"));
 
     let log = open_patient_in(work).await;
@@ -2886,4 +2912,58 @@ fn network_file_systems_are_named_by_their_macos_type_name() {
     for local in ["apfs", "hfs", "msdos", "exfat", "devfs", "autofs", ""] {
         assert_eq!(network_fs_type_name(local), None, "{local}");
     }
+}
+
+// ----- PR #48 review, round 1 -----
+
+/// F1: the columns an open adds are a change to the file like any write. An open that read
+/// version 1, and then finds the file upgraded once it holds the write lock, adds nothing.
+#[test]
+fn an_open_that_finds_the_file_upgraded_once_it_holds_the_lock_adds_no_column() {
+    let d = dir();
+    let path = make_old_log(d.path());
+    let before = column_names(&path);
+    assert!(!before.contains(&"machine_id".to_owned()));
+    // The open has read version 1 and is about to add the columns; a newer auspex migrates first.
+    upgrade_by_hand(&path);
+    let e = add_missing_columns(&raw(&path), &path).unwrap_err();
+    assert!(
+        matches!(&e, Error::NewerSchema { found, .. } if *found == SCHEMA_VERSION + 1),
+        "{e}"
+    );
+    assert_eq!(column_names(&path), before);
+}
+
+/// F2: a newer file may change what a value means (a `result` this auspex does not know). A
+/// read of such a row says the file was upgraded, not that the row is invalid; on a file of
+/// this version the same row is invalid.
+#[tokio::test]
+async fn a_read_of_a_newer_file_with_a_value_this_auspex_does_not_know_says_why() {
+    let d = dir();
+    let log = open_in(d.path()).await;
+    let id = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    log.finish(id, outcome(ActionResult::Succeeded))
+        .await
+        .unwrap();
+    // A newer schema that changes the value set changes the CHECK with it; the pragma stands in
+    // for that.
+    raw(log.path())
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON; UPDATE actions SET result = 'skipped'",
+        )
+        .unwrap();
+    let e = log.recent("m", 1).await.unwrap_err();
+    assert!(matches!(e, Error::Corrupt(_)), "{e}");
+
+    upgrade_by_hand(log.path());
+    let e = log.recent("m", 1).await.unwrap_err();
+    assert!(
+        matches!(e, Error::Upgraded { found } if found == SCHEMA_VERSION + 1),
+        "{e}"
+    );
+    let e = log.since(ts(0)).await.unwrap_err();
+    assert!(matches!(e, Error::Upgraded { .. }), "{e}");
 }

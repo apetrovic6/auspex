@@ -142,7 +142,11 @@ directory that `statfs` reports as NFS, SMB/CIFS, FUSE or 9p, before it creates 
 includes *local* FUSE (bindfs, gocryptfs, ntfs-3g, virtiofs): put the state directory on a
 plain local file system (`XDG_STATE_HOME`). **On macOS** it refuses a directory whose `statfs`
 type name (`f_fstypename`, what `mount` prints) is `nfs`, `smbfs`, `afpfs`, `webdav`, `macfuse` or
-`osxfuse`. Do not share the file between machines.
+`osxfuse`. Do not share the file between machines. Since auspex closes the rows it finds
+interrupted at startup (below), sharing it anyway can lose results, not only show them
+wrongly: a host that looks the same (cloned VMs with one `/etc/machine-id` and host name, two
+Macs with one host name) can take another's live writer for dead and close its row, and that
+writer's own result is then refused.
 On a read-only file system it opens read-only when SQLite can read it: history is shown,
 `start` and `finish` fail. SQLite reads a WAL database only with its `-shm` index, which it
 must find or create; where it cannot (a directory it cannot write, with no `-shm` in it), the
@@ -157,11 +161,12 @@ and a read-only open of such a file is refused); **anything
 else** (renaming, removing or retyping a column, changing a value set, a new `NOT NULL`
 column) bumps the version, and ships with a migration that runs on open. Rows are never
 deleted by auspex. **A migration bumps `user_version` in the same transaction that changes the
-schema.** Every write auspex makes (`start`, `finish`, closing interrupted rows) holds the write
-lock (`BEGIN IMMEDIATE`) and reads `user_version` first: an older auspex that is still running
+schema.** Every write auspex makes (`start`, `finish`, closing interrupted rows, the columns an
+open adds) holds the write lock (`BEGIN IMMEDIATE`) and reads `user_version` first (an open
+that finds it newer refuses the file as above): an older auspex that is still running
 when a newer one migrates the file refuses to write ("a newer auspex upgraded the action log
 …; restart auspex"), so no row of the old shape is added after a migration. It keeps reading
-while the columns it reads exist.
+while the columns it reads exist, and says the same when a read fails on a newer file.
 
 **Table `actions`**, one row per action:
 
@@ -174,7 +179,7 @@ while the columns it reads exist.
 | `fleet_dirty` | integer | 1 if the fleet tree had uncommitted changes, 0 if clean, NULL when unknown. |
 | `started_at` | text, not null | UTC RFC 3339 with milliseconds, fixed width: `2026-11-18T09:30:00.123Z`. Text order is time order. |
 | `ended_at` | text | Same form. NULL while running, and for a row nobody finished. |
-| `result` | text | `succeeded`, `failed`, `cancelled`, `timed_out` or `interrupted` (auspex stopped before it knew). NULL while running or unfinished. NULL exactly when `ended_at` is. |
+| `result` | text | `succeeded`, `failed`, `cancelled`, `timed_out` or `interrupted` (the result was not recorded: see below). NULL while running or unfinished. NULL exactly when `ended_at` is. |
 | `exit_code` | integer | The process's exit code, when there was one (never set before `ended_at`). |
 | `who` | text, not null | The operator (`$USER`). It records, it does not authenticate. |
 | `host` | text, not null | The host auspex ran on. |
@@ -186,8 +191,11 @@ while the columns it reads exist.
 finished*. auspex's own queries tell the two apart (a row whose writing process is gone is
 reported `interrupted`) and write nothing back. At startup the TUI **writes that judgement
 down**: each such row gets `result` `interrupted`, `detail` `interrupted (auspex exited)` and
-`ended_at` **the time it was found** (not when auspex died, which nobody knows). A row of a live
-auspex is never closed. Both judge only a row whose writer they can
+`ended_at` **the time it was found** (not when auspex died, which nobody knows). So
+`interrupted` means **the result was not recorded**, not always that the action was cut short:
+a crash or kill, but also an action that ended while its `finish` could not be written (disk
+full, the log busy past its deadline, the quit's grace running out, or a newer auspex having
+upgraded the file). A row of a live auspex is never closed. Both judge only a row whose writer they can
 see: same `host`, same `machine_id`, same `pid_ns`. A writer in a container (another pid
 namespace) or on another machine that shares the host name stays *running* for ever, never
 dead. SQL cannot look at processes, so **the digest reads a row with `result IS NULL` and

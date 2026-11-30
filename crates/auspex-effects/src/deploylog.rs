@@ -49,7 +49,8 @@
 //! is newer than [`SCHEMA_VERSION`]. A migration bumps the version in the transaction that
 //! changes the schema, under the same lock, so an older auspex that is still running can never
 //! add a row of the old shape after it. Reading goes on while the columns it reads exist; a query
-//! that fails on a newer file says [`Error::Upgraded`] too, not "no such column". The rejected
+//! that fails on a newer file, with a SQL error ("no such column") or on a value this version
+//! does not know (which would be [`Error::Corrupt`]), says [`Error::Upgraded`] too. The rejected
 //! alternative, migrations that keep old-shape inserts valid, would have bound every future
 //! migration to what today's `INSERT` writes; one cheap header read per write binds none.
 //!
@@ -278,8 +279,9 @@ pub enum ActionResult {
     Cancelled,
     /// It was stopped because it took too long.
     TimedOut,
-    /// auspex stopped before it knew (a handled signal), or the queries found no process
-    /// that could still finish it.
+    /// The result was not recorded: auspex stopped before it knew (a handled signal), or the
+    /// queries found no process that could still finish the row (a crash, or a `finish` that
+    /// could not be written before auspex exited).
     Interrupted,
 }
 
@@ -859,8 +861,9 @@ impl ActionLog {
     ///
     /// # Errors
     ///
-    /// [`Error::Sqlite`], [`Error::Timeout`], or [`Error::Corrupt`] for a row that violates
-    /// the schema.
+    /// [`Error::Sqlite`], [`Error::Timeout`], [`Error::Corrupt`] for a row that violates the
+    /// schema, or [`Error::Upgraded`] in place of `Sqlite` or `Corrupt` when a newer auspex has
+    /// upgraded the file.
     pub async fn recent(&self, machine: &str, limit: usize) -> Result<Vec<Action>> {
         let machine = clean_machine(machine);
         let limit = limit.min(RECENT_CAP);
@@ -872,7 +875,9 @@ impl ActionLog {
     ///
     /// # Errors
     ///
-    /// As [`ActionLog::recent`].
+    /// As [`ActionLog::recent`]: [`Error::Sqlite`], [`Error::Timeout`], [`Error::Corrupt`], or
+    /// [`Error::Upgraded`] in place of `Sqlite` or `Corrupt` when a newer auspex has upgraded
+    /// the file.
     pub async fn since(&self, time: Timestamp) -> Result<Vec<Action>> {
         self.blocking(move |i, call| i.since(time, call)).await
     }
@@ -1202,34 +1207,30 @@ impl Inner {
     fn recent(&self, machine: &str, limit: usize, call: &Call) -> Result<Vec<Action>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.lock_for(call)?;
-        let rows = conn
-            .prepare(&format!(
+        let rows = read_rows(
+            &conn,
+            &format!(
                 "SELECT {COLUMNS} FROM actions WHERE machine = ?1 \
                  ORDER BY started_at DESC, id DESC LIMIT ?2"
-            ))
-            .and_then(|mut stmt| {
-                stmt.query_map(params![machine, limit], row_to_stored)?
-                    .collect::<std::result::Result<Vec<_>, _>>()
-            })
-            .map_err(|e| read_error(&conn, e))?;
+            ),
+            params![machine, limit],
+        );
         drop(conn);
-        rows.into_iter().map(|r| Ok(self.judge(r?))).collect()
+        Ok(rows?.into_iter().map(|s| self.judge(s)).collect())
     }
 
     fn since(&self, time: Timestamp, call: &Call) -> Result<Vec<Action>> {
         let conn = self.lock_for(call)?;
-        let rows = conn
-            .prepare(&format!(
+        let rows = read_rows(
+            &conn,
+            &format!(
                 "SELECT {COLUMNS} FROM actions WHERE started_at >= ?1 \
                  ORDER BY started_at ASC, id ASC"
-            ))
-            .and_then(|mut stmt| {
-                stmt.query_map(params![time.to_string()], row_to_stored)?
-                    .collect::<std::result::Result<Vec<_>, _>>()
-            })
-            .map_err(|e| read_error(&conn, e))?;
+            ),
+            params![time.to_string()],
+        );
         drop(conn);
-        rows.into_iter().map(|r| Ok(self.judge(r?))).collect()
+        Ok(rows?.into_iter().map(|s| self.judge(s)).collect())
     }
 
     /// Turns a stored row into an [`Action`], reading an unfinished row whose writer is gone
@@ -1273,13 +1274,33 @@ fn write<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Resu
 /// A query's SQLite failure: [`Error::Upgraded`] when a newer auspex has upgraded the file (a
 /// column this auspex reads may be gone), else as [`call_error`] says.
 fn read_error(conn: &Connection, e: rusqlite::Error) -> Error {
-    if !is_busy(&e)
+    upgraded_or(conn, call_error(e))
+}
+
+/// A query's failure, of any kind but a busy lock: [`Error::Upgraded`] when a newer auspex has
+/// upgraded the file, else `e`. A newer file may lack a column this auspex reads (a SQL
+/// error) or hold a value it does not know ([`Error::Corrupt`]); either way the cause is the
+/// upgrade, and the remedy a restart.
+fn upgraded_or(conn: &Connection, e: Error) -> Error {
+    if !matches!(e, Error::Timeout)
         && let Ok(found) = user_version(conn)
         && found > SCHEMA_VERSION
     {
         return Error::Upgraded { found };
     }
-    call_error(e)
+    e
+}
+
+/// Runs one query of [`COLUMNS`] and reads its rows, failing as [`upgraded_or`] says.
+fn read_rows(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Stored>> {
+    conn.prepare(sql)
+        .and_then(|mut stmt| {
+            stmt.query_map(params, row_to_stored)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(call_error)
+        .and_then(|rows| rows.into_iter().collect())
+        .map_err(|e| upgraded_or(conn, e))
 }
 
 /// A call's SQLite failure, as the caller sees it: a lock that stayed busy for the whole
@@ -1422,7 +1443,7 @@ fn init_schema(conn: &Connection, path: &Path) -> Result<()> {
             tx.commit()?;
         }
     }
-    add_missing_columns(conn)?;
+    add_missing_columns(conn, path)?;
     Ok(())
 }
 
@@ -1446,12 +1467,15 @@ fn missing_columns(conn: &Connection) -> Result<Vec<(&'static str, &'static str)
 }
 
 /// Adds the missing columns under the write lock, re-reading once it is held: two processes
-/// opening one old file both see a column missing, and only the first may add it.
-fn add_missing_columns(conn: &Connection) -> Result<()> {
+/// opening one old file both see a column missing, and only the first may add it. The version
+/// is re-read there too, like every write's: a newer auspex may have migrated the file since
+/// [`init_schema`] read it, and a column of this version's shape must not be added to that.
+fn add_missing_columns(conn: &Connection, path: &Path) -> Result<()> {
     if missing_columns(conn)?.is_empty() {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    check_version(user_version(&tx)?, object_count(&tx)?, path)?;
     for (name, ty) in missing_columns(&tx)? {
         tx.execute_batch(&format!("ALTER TABLE actions ADD COLUMN {name} {ty}"))?;
     }
