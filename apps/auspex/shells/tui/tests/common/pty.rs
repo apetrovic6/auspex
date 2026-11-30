@@ -356,3 +356,32 @@ pub fn threads(pid: i32) -> String {
     }
     out
 }
+
+/// Whether every thread of `pid` is stopped (`SIGSTOP`, `SIGTSTP`): the state a stop reaches one
+/// thread at a time, so a leader that shows `T` alone is not yet a process that does nothing.
+/// `false` for a process that is gone or where `/proc` cannot be read.
+pub fn stopped(pid: i32) -> bool {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    let mut any = false;
+    for entry in dir.flatten() {
+        any = true;
+        if state_of(&entry.path().join("stat")) != Some('T') {
+            return false;
+        }
+    }
+    any
+}
+
+/// Whether `pid` has exited and not been reaped. `false` where `/proc` cannot be read.
+pub fn zombie(pid: i32) -> bool {
+    state_of(Path::new(&format!("/proc/{pid}/stat"))) == Some('Z')
+}
+
+/// The state letter of a `/proc/.../stat` file: the field after the command, which is in
+/// parentheses and may itself contain spaces and parentheses.
+fn state_of(stat: &Path) -> Option<char> {
+    let stat = std::fs::read_to_string(stat).ok()?;
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}

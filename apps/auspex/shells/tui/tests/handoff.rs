@@ -29,6 +29,9 @@ use common::pty::{
 use common::{Tools, alive, auspex, tempdir, tools, wait_for_pids};
 use rustix::process::Signal;
 
+/// Sessions in a row that the SIGINT race test makes (the order the runtime takes the two is its own).
+const ROUNDS: usize = 12;
+
 const INVENTORY: &str = r#"{"terra":{"deploy":{"targetHost":"root@192.0.2.10"}},"luna":{"deploy":{"targetHost":"root@192.0.2.11"}}}"#;
 
 fn store(name: &str) -> String {
@@ -531,33 +534,51 @@ fn the_demo_has_nothing_to_ssh_to_and_runs_nothing() {
 #[test]
 fn a_sigint_that_reaches_auspex_as_ssh_ends_does_not_quit_it() {
     // Ctrl-C reaches auspex and ssh together. When ssh is gone first, auspex's copy used to be
-    // read by the loop afterwards and quit it (one `s` in twenty, under load). The kernel's
-    // delivery cannot be delayed from a test, so ssh's background child sends auspex the SIGINT
-    // 30 ms after ssh has exited, which lands in the same place: after the wait is over and before
-    // the loop reads signals again. Eight sessions in a row, so a drain that only sometimes works
-    // is seen.
-    let session = "code=$(( $(cat '@dir@/rounds' 2>/dev/null || echo 0) + 1 ))\nparent=$PPID\n( @sleep@ 0.03; kill -INT $parent; : > \"@dir@/killed-$code\" ) &\nexit $code";
+    // read by the loop afterwards and quit it (one `s` in twenty, under load). What the product
+    // promises is about order and not about time: a SIGINT that is *already there* when auspex
+    // finds ssh gone is ssh's, and is dropped. So that is what each round makes, and not a signal
+    // sent "30 ms after ssh exits" by a child of ssh: under the AUS-45 load (twelve busy loops on
+    // the core) that child ran seconds late, measured at 7.6 s with timestamps, which is a Ctrl-C
+    // on the TUI long after ssh was over, and quitting on that is right (AUS-48). Here auspex is
+    // stopped (`SIGSTOP`), ssh is let go and is a zombie that nobody has reaped, the SIGINT is
+    // queued, and auspex is continued: it wakes to an ssh that has ended and a SIGINT that has
+    // arrived, in whichever order its runtime takes them, however busy the machine. Which of the
+    // two it handles first is the runtime's to say, and both must end with auspex running.
+    let session = "code=$(( $(cat '@dir@/rounds' 2>/dev/null || echo 0) + 1 ))\necho $$ > \"@dir@/ssh.pid-$code\"\ntouch \"@dir@/ssh.ready-$code\"\nread line\nexit $code";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
     run.act();
-    for round in 1..=8 {
+    let auspex = run.pty.pid;
+    for round in 1..=ROUNDS {
         std::fs::write(run.file("rounds"), (round - 1).to_string()).unwrap();
         run.pty.send(b"s");
-        run.pty
-            .wait_for_text(&format!("ssh to luna exited (code {round})"));
+        let ready = run.file(&format!("ssh.ready-{round}"));
+        common::pty::Pty::wait_until(&run.pty, "ssh to be running", |_| ready.exists());
+        let ssh: i32 = run
+            .read(&format!("ssh.pid-{round}"))
+            .trim()
+            .parse()
+            .unwrap();
+        run.pty.signal(Signal::STOP);
+        common::pty::Pty::wait_until(&run.pty, "auspex to be stopped", |_| {
+            common::pty::stopped(auspex)
+        });
+        // ssh reads its line and exits; nobody reaps it, so it stays where the waiter will find it.
+        run.pty.send(b"go\n");
+        common::pty::Pty::wait_until(&run.pty, "ssh to have exited", |_| common::pty::zombie(ssh));
+        run.pty.signal(Signal::INT);
+        run.pty.signal(Signal::CONT);
+        let notice = format!("ssh to luna exited (code {round})");
+        common::pty::Pty::wait_until(&run.pty, &format!("{notice:?}, or auspex to quit"), |raw| {
+            common::pty::screen(raw).contains(&notice) || common::pty::zombie(auspex)
+        });
         assert!(
             run.pty.running(),
-            "round {round}: auspex quit on the SIGINT"
+            "round {round}: auspex quit on the SIGINT:\n{}",
+            run.pty.text()
         );
-        // The signal is sent by a background child of the fake ssh, 30 ms after it has exited, and
-        // on a loaded machine that child runs when the scheduler gets to it: a round's signal sent
-        // during the next round's session is not the race this test makes (AUS-47). So the next
-        // round starts only once this round's signal has been sent.
-        common::pty::Pty::wait_until(&run.pty, "the round's SIGINT to be sent", |_| {
-            run.file(&format!("killed-{round}")).exists()
-        });
-        // Let any late signal be read, and then the next `s` is a fresh session.
+        // Let a late signal be read, and then the next `s` is a fresh session.
         std::thread::sleep(Duration::from_millis(250));
         assert!(
             run.pty.running(),
@@ -565,6 +586,78 @@ fn a_sigint_that_reaches_auspex_as_ssh_ends_does_not_quit_it() {
         );
         run.assert_tui_has_the_terminal(&format!("after round {round}"));
     }
+    // A quit by SIGINT that the checks above were too early to see ends the process with 130.
+    run.pty.send(b"q");
+    assert_eq!(
+        run.pty.wait_exit().code(),
+        Some(0),
+        "auspex quit on a SIGINT in one of the rounds"
+    );
+}
+
+#[test]
+fn a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle() {
+    // The other order, which the test above cannot make: ssh is gone and auspex has seen it go
+    // before its copy of the SIGINT has been delivered, so the signal is not yet there to be
+    // drained. That is what `SIGNAL_SETTLE` is for (the product waits that long after ssh ends,
+    // and then forgets the SIGINTs it has); without it the signal reaches the loop and quits
+    // auspex. So ssh's background child sends auspex the SIGINT 30 ms after ssh has exited, which
+    // is inside the settle only if that child runs within it.
+    //
+    // That makes this a test of a wall clock window, which a loaded machine cannot keep (AUS-48:
+    // twelve busy loops on the core ran that child 7.6 s late, a Ctrl-C long after ssh was over,
+    // on which quitting is right). So it asks at its opening whether the machine can read a
+    // window, and returns on a busy local machine; inside a Nix build and on CI it always runs.
+    // Eight sessions in a row, so a settle that only sometimes covers the signal is seen.
+    // (`SIGNAL_SETTLE` is 100 ms; with it 0, this fails in the first round.)
+    const AFTER_EXIT: Duration = Duration::from_millis(30);
+    if common::too_slow_for_windows(
+        "a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle",
+    ) {
+        return;
+    }
+    let session = format!(
+        "code=$(( $(cat '@dir@/rounds' 2>/dev/null || echo 0) + 1 ))\nparent=$PPID\n( @sleep@ {}; kill -INT $parent; : > \"@dir@/killed-$code\" ) &\nexit $code",
+        AFTER_EXIT.as_secs_f64()
+    );
+    let Some(mut run) = Run::start("", INVENTORY, &session) else {
+        return;
+    };
+    run.act();
+    let auspex = run.pty.pid;
+    for round in 1..=8 {
+        std::fs::write(run.file("rounds"), (round - 1).to_string()).unwrap();
+        run.pty.send(b"s");
+        let notice = format!("ssh to luna exited (code {round})");
+        common::pty::Pty::wait_until(&run.pty, &format!("{notice:?}, or auspex to quit"), |raw| {
+            common::pty::screen(raw).contains(&notice) || common::pty::zombie(auspex)
+        });
+        assert!(
+            run.pty.running(),
+            "round {round}: auspex quit on the SIGINT:\n{}",
+            run.pty.text()
+        );
+        // The next round starts only once this round's signal has been sent: one sent during the
+        // next round's session is not what this test is about.
+        common::pty::Pty::wait_until(&run.pty, "the round's SIGINT to be sent", |_| {
+            run.file(&format!("killed-{round}")).exists()
+        });
+        // Let a signal that the settle missed be read, and then the next `s` is a fresh session.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            run.pty.running(),
+            "round {round}: auspex quit on the SIGINT, late:\n{}",
+            run.pty.text()
+        );
+        run.assert_tui_has_the_terminal(&format!("after round {round}"));
+    }
+    // A quit by SIGINT that the checks above were too early to see ends the process with 130.
+    run.pty.send(b"q");
+    assert_eq!(
+        run.pty.wait_exit().code(),
+        Some(0),
+        "auspex quit on a SIGINT in one of the rounds"
+    );
 }
 
 // ---------------------------------------------------------------------------------------

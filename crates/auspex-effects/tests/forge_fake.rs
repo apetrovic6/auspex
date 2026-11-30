@@ -24,13 +24,19 @@ use auspex_effects::forge::{self, BODY_CAP, Token, combined_status, read_token_f
 use auspex_effects::http::HttpClient;
 use auspex_effects::nix::FlakeRef;
 use auspex_effects::{CancellationToken, Cancelled};
-use common::{Tools, find_on_path, in_nix_build, tempdir, tools};
+use common::{
+    OUTLIVES_PATIENT, PATIENT, Tools, assert_within, find_on_path, grown, in_nix_build, scaled,
+    slack, tempdir, tools,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const TOKEN: &str = "tkn-4f9a1c0de2b7";
-const T: Duration = Duration::from_secs(5);
+/// The deadline of every call that is not about a deadline. It was 5 s, and a core shared with
+/// twelve busy loops gave the loopback server no turn for 5 s: `forge: no answer within 5000 ms`
+/// (AUS-48). A call that answers returns the moment it does, so this costs nothing.
+const T: Duration = PATIENT;
 
 #[derive(Clone, Debug)]
 struct Seen {
@@ -52,7 +58,7 @@ impl Seen {
 #[derive(Clone)]
 enum Reply {
     Status(u16, String),
-    /// Answer after ten seconds: longer than any timeout here.
+    /// Never answers within [`OUTLIVES_PATIENT`] seconds: longer than any timeout here.
     Slow,
     /// Headers, then bytes for as long as the client reads.
     Endless,
@@ -138,7 +144,7 @@ async fn serve(route: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Option
                         let _ = sock.write_all(resp.as_bytes()).await;
                         let _ = sock.shutdown().await;
                     }
-                    Reply::Slow => tokio::time::sleep(Duration::from_secs(10)).await,
+                    Reply::Slow => tokio::time::sleep(Duration::from_secs(OUTLIVES_PATIENT)).await,
                     Reply::Endless => {
                         let _ = sock
                             .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
@@ -480,13 +486,16 @@ async fn a_slow_forge_times_out_with_a_reason() {
     let Some(server) = serve(|_| Reply::Slow).await else {
         return;
     };
+    // The forge would answer after `OUTLIVES_PATIENT` seconds, so a product that ignored its
+    // deadline returns after that (or with another reason) and not with this one; a loaded
+    // machine only makes the answer late, which the bound below allows for and no more.
+    let deadline = Duration::from_millis(300);
     let began = Instant::now();
-    let why = ask(&server, None, Duration::from_millis(300))
-        .await
-        .unwrap()
-        .unwrap_err();
+    let why = ask(&server, None, deadline).await.unwrap().unwrap_err();
+    let took = began.elapsed();
     assert!(why.contains("no answer within 300 ms"), "{why}");
-    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(took < PATIENT, "the call waited for the forge: {took:?}");
+    assert_within(took, deadline + slack(), "a forge that never answers");
 }
 
 #[tokio::test]
@@ -505,11 +514,12 @@ async fn a_huge_answer_is_refused_at_the_cap_and_an_endless_one_stops() {
     };
     let began = Instant::now();
     let why = ask(&endless, None, T).await.unwrap().unwrap_err();
+    // A read that went on to the call's deadline would say "no answer within", not this.
     assert!(why.contains("larger than"), "{why}");
-    assert!(
-        began.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        began.elapsed()
+    assert_within(
+        began.elapsed(),
+        scaled(Duration::from_secs(4)),
+        "an endless answer stops at the cap",
     );
 }
 
@@ -633,7 +643,8 @@ fn token_file_permission_refusals() {
 fn git_params(program: &Path) -> GitParams<'_> {
     let mut p = GitParams::new();
     p.program = program.as_os_str();
-    p.timeout = Duration::from_secs(10);
+    p.timeout = PATIENT;
+    p.read_timeout = PATIENT;
     p
 }
 
@@ -776,7 +787,7 @@ async fn a_missing_or_odd_origin_is_an_answer_not_a_failure() {
 /// timeout, too much output or any other failure says it could not be read, with git's reason.
 #[tokio::test]
 async fn an_origin_that_could_not_be_read_is_not_a_missing_one() {
-    let Some(t) = tools(&["cat", "sleep"]) else {
+    let Some(t) = tools(&["cat", "sleep", "mkfifo"]) else {
         return;
     };
     for (remote, want, not) in [
@@ -796,11 +807,6 @@ async fn an_origin_that_could_not_be_read_is_not_a_missing_one() {
             "no origin remote",
         ),
         (
-            "@sleep@ 30",
-            "could not read the origin remote",
-            "no origin remote",
-        ),
-        (
             // More than the 4 KiB read for one URL.
             "@cat@ /dev/zero",
             "could not read the origin remote",
@@ -815,10 +821,9 @@ async fn an_origin_that_could_not_be_read_is_not_a_missing_one() {
             "printf '## main\\0'",
             remote,
         );
-        let mut params = git_params(&program);
-        params.timeout = Duration::from_millis(700);
+        // Not about a deadline: patient, so that no loaded machine turns "exit 2" into a timeout.
         let head = forge::head(
-            &params,
+            &git_params(&program),
             &local(dir.path()),
             true,
             None,
@@ -831,6 +836,65 @@ async fn an_origin_that_could_not_be_read_is_not_a_missing_one() {
         assert!(origin.contains(want), "{remote}: {origin}");
         assert!(!origin.contains(not), "{remote}: {origin}");
     }
+
+    // A git that never answers about the remote: the subject is the deadline. It must expire
+    // only once the fake is at the remote command (the commands before it have to answer, or
+    // the call fails for another reason), which no fixed short deadline can promise (it was
+    // 700 ms, AUS-48); the fake blocks on a fifo nobody writes, and is killed by the deadline.
+    //
+    // A product that ignored that deadline would wait on the fifo forever, so the call has a
+    // bound of the test's own: `deadline + PATIENT` (the deadline is never above `PATIENT`, so
+    // an honoured one always ends the call first, however loaded the machine). Past it the
+    // future is dropped, which kills the fake with its process group, and the test says why
+    // (PR #46 review, B1).
+    let origin = grown(Duration::from_millis(700), async |deadline| {
+        let dir = tempdir();
+        let hold = t.fifo(dir.path(), "hold");
+        let program = fake_git(
+            &t,
+            dir.path(),
+            &format!("printf '{SHA}\\n'"),
+            "printf '## main\\0'",
+            &format!(
+                "touch '@dir@/at-remote'; read _ < '{}'; exit 0",
+                hold.display()
+            ),
+        );
+        let mut params = git_params(&program);
+        params.timeout = deadline;
+        let bound = deadline + PATIENT;
+        let head = tokio::time::timeout(
+            bound,
+            forge::head(
+                &params,
+                &local(dir.path()),
+                true,
+                None,
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the origin command was not cut off at its deadline of {deadline:?}: still \
+                 waiting after {bound:?}"
+            )
+        });
+        // Cut off before the remote command: not what is being asked.
+        if !dir.path().join("at-remote").exists() {
+            return None;
+        }
+        Some(head.unwrap().unwrap().origin.expect("asked").unwrap_err())
+    })
+    .await;
+    assert!(
+        origin.contains("could not read the origin remote"),
+        "a git that timed out: {origin}"
+    );
+    assert!(
+        !origin.contains("no origin remote"),
+        "a git that timed out: {origin}"
+    );
 }
 
 /// Hardening round, N1: git's own text in a reason is bounded, sanitised and kept from holding

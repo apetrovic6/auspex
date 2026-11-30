@@ -38,6 +38,11 @@ struct World {
     db: PathBuf,
 }
 
+/// How long the roll waits for a node to be Ready again, where the test is not about that deadline
+/// (the ones that are say 1 or 3): the product's 20 s was a bet on the machine too (AUS-48). A wait
+/// that ends when the node is Ready costs nothing when it is long.
+const READY: u64 = PATIENT.as_secs();
+
 /// The kubeconfig file name: a space and a single quote in it, so that every command the shell
 /// builds by hand must be quoted to be pasted.
 const KUBECONFIG: &str = "kube config's";
@@ -180,6 +185,37 @@ fn clan_body(sleep_seconds: &str) -> String {
     clan_body_to("@dir@/clan.log", sleep_seconds)
 }
 
+/// A named pipe `name` in `dir` (the tool list must name `mkfifo`): a fake blocks on it with
+/// `read _ < path` without spending the CPU it waits to be given.
+fn fifo(t: &Tools, dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    let made = std::process::Command::new(t.get("mkfifo"))
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo {}", path.display());
+    path
+}
+
+/// [`clan_body_to`], but `sol` is held until the test lets it go: it blocks on the fifo `gate`
+/// (no busy loop) unless the file `released` exists, which the test makes first so that a second
+/// roll of `sol` later is not held again. For a test that needs a roll to still be on `sol` when
+/// something else happens, which a `sleep 1` promises only on a machine that runs the something
+/// else within a second (AUS-48).
+fn clan_body_holding_sol(log: &str, gate: &Path, released: &Path) -> String {
+    format!(
+        "for a in \"$@\"; do m=$a; done\n\
+         printf '%s\\n' $$ >> '@dir@/clan.pids'\n\
+         printf 'start %s\\n' \"$m\" >> '{log}'\n\
+         echo \"deploying $m\"\n\
+         if [ \"$m\" = sol ] && [ ! -e '{released}' ]; then read _ < '{gate}'; else @sleep@ 1; fi\n\
+         printf 'end %s\\n' \"$m\" >> '{log}'\n\
+         echo \"done $m\"\n",
+        gate = gate.display(),
+        released = released.display(),
+    )
+}
+
 fn cat(json: &str) -> String {
     // `printf` of the text, not a here-document: the snippet may be followed by `; else`.
     format!("printf '%s\\n' '{json}'")
@@ -274,7 +310,8 @@ fn world_polling(
     let nix = t.script(dir.path(), "nix", "exit 0");
     let kubectl = t.script(dir.path(), "kubectl", kubectl);
     let real = Real::for_actions(nix.into_os_string(), Some(clan))
-        .with_kubectl(kubectl.into_os_string(), dir.path().join(KUBECONFIG));
+        .with_kubectl(kubectl.into_os_string(), dir.path().join(KUBECONFIG))
+        .with_kube_timeout(PATIENT);
     let backend = Backend::Demo(Demo {
         real_actions: Some(Box::new(real)),
         ..Demo::default()
@@ -462,7 +499,7 @@ async fn u_updates_the_group_one_at_a_time_beside_the_free_machine() {
         &clan_body("0.8"),
         &kubectl_body(NODES_READY, 0),
         kube_rule(false),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -550,7 +587,7 @@ async fn with_drain_kubectl_is_read_drain_wait_uncordon_for_each_machine_in_turn
         &clan_body("0.2"),
         &kubectl_body(NODES_READY, 0),
         kube_rule(true),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -609,7 +646,7 @@ async fn a_failed_drain_uncordons_and_never_runs_clan_for_that_machine() {
         &clan_body("0.1"),
         &kubectl_body(NODES_READY, 1),
         kube_rule(true),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -665,7 +702,7 @@ async fn a_notready_node_means_clan_is_never_run_for_the_cluster() {
         &clan_body("0.1"),
         &kubectl_body(NODES_SOL_DOWN, 0),
         kube_rule(false),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -696,7 +733,7 @@ async fn quitting_mid_update_kills_clan_starts_nothing_and_names_the_cordon() {
         &clan_body("30"),
         &kubectl_body(NODES_READY, 0),
         kube_rule(true),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -774,7 +811,7 @@ async fn a_signal_mid_update_stops_clan_and_names_the_cordon() {
         &clan_body("30"),
         &kubectl_body(NODES_READY, 0),
         kube_rule(true),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -816,7 +853,7 @@ async fn a_signal_during_a_drain_uncordons_the_node_before_exit() {
         "@sleep@ 1; echo 'node uncordoned (fake)'",
         &leases_alive(),
     );
-    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), 20);
+    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), READY);
     settled(&w.shell).await;
     act_on(&w.shell);
     roll(&w.shell).await;
@@ -875,7 +912,7 @@ async fn a_forced_quit_during_a_drain_still_uncordons_the_node() {
         "if [ -e '@dir@/unc1' ]; then echo 'node uncordoned (fake)'; else touch '@dir@/unc1'; @sleep@ 30; fi",
         &leases_alive(),
     );
-    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), 20);
+    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), READY);
     // The shell's own uncordon at the exit has the product's 15 s, which is right for a real
     // kubectl talking to a real API server; a fake that a loaded machine does not run for 15 s
     // fails it with "STILL CORDONED" and nothing wrong in the shell (AUS-47: three of three at
@@ -933,7 +970,7 @@ async fn an_uncordon_that_cannot_be_made_at_exit_is_said_with_the_command() {
         "echo 'forbidden' >&2; exit 1",
         &leases_alive(),
     );
-    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), 20);
+    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), READY);
     settled(&w.shell).await;
     act_on(&w.shell);
     roll(&w.shell).await;
@@ -976,7 +1013,7 @@ async fn a_second_signal_cuts_the_grace_short_and_a_hung_uncordon_is_killed_and_
         "exec @sleep@ 30",
         &leases_alive(),
     );
-    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), 20);
+    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), READY);
     w.shell.set_last_resort_bound(Duration::from_secs(1));
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -1037,12 +1074,33 @@ async fn a_row_closed_at_exit_names_only_the_nodes_really_left_cordoned() {
         "if [ -e '@dir@/unc1' ]; then echo 'node uncordoned (fake)'; else touch '@dir@/unc1'; exec @sleep@ 30; fi",
         &leases_alive(),
     );
-    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), 20);
+    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), READY);
+    // The shell's own uncordon at exit has the product's 15 s: a fake that a loaded machine does
+    // not run for 15 s is "STILL CORDONED", and the row would then say so (AUS-48; see the
+    // forced-quit test above).
+    w.shell.set_last_resort_bound(PATIENT);
     settled(&w.shell).await;
     act_on(&w.shell);
     roll(&w.shell).await;
     until_state(&w.shell, "luna", RollState::Draining).await;
-    let second_signal = tokio::time::sleep(Duration::from_secs(1));
+    // The second signal is "one second after the first" for an operator. Here it comes when the
+    // core's uncordon is really running (and hung): a second signal that came before it was asked
+    // for would cut nothing, and the shell's would be the first uncordon, the hung one.
+    let second_signal = async {
+        let began = std::time::Instant::now();
+        while !w
+            .kubectl_calls()
+            .iter()
+            .any(|c| c.ends_with("uncordon luna"))
+        {
+            assert!(
+                began.elapsed() < PATIENT,
+                "kubectl never ran the core's uncordon: {:?}",
+                w.kubectl_calls()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     w.shell.terminate_with(second_signal).await;
     assert_eq!(w.shell.exit_report(), Vec::<String>::new(), "luna is back");
     let uncordons = w
@@ -1080,7 +1138,7 @@ async fn a_cluster_that_got_sick_during_the_roll_stops_the_group_before_sol() {
         &clan_body("0.2"),
         &kubectl_degrading(2, NODES_SICK),
         kube_rule(true),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -1113,7 +1171,7 @@ async fn a_cluster_that_got_sick_during_the_roll_stops_the_group_before_sol() {
 /// out at once. When the first is over the second can run.
 #[tokio::test]
 async fn a_second_auspex_cannot_roll_the_fleet_while_the_first_does() {
-    let Some(t) = tools(&["sleep", "cat", "date"]) else {
+    let Some(t) = tools(&["sleep", "cat", "date", "mkfifo"]) else {
         return;
     };
     let shared = tempdir();
@@ -1121,13 +1179,18 @@ async fn a_second_auspex_cannot_roll_the_fleet_while_the_first_does() {
     let state_root = tempdir();
     // A directory that does not exist yet: auspex creates its state directory private (0700).
     let state = state_root.path().join("auspex");
-    let clan = clan_body_to(&clan_log.display().to_string(), "1");
+    // `sol` is held until the test lets it go, so that A is still on it (and holds the lock) however
+    // long B takes to ask: a `sleep 1` held it for a second, which a loaded machine spends before B
+    // has pressed a key (AUS-48).
+    let gate = fifo(&t, shared.path(), "gate");
+    let released = shared.path().join("released");
+    let clan = clan_body_holding_sol(&clan_log.display().to_string(), &gate, &released);
     let a = world_in(
         &t,
         &clan,
         &kubectl_body(NODES_READY, 0),
         kube_rule(false),
-        20,
+        READY,
         Some(&state),
     );
     let b = world_in(
@@ -1135,7 +1198,7 @@ async fn a_second_auspex_cannot_roll_the_fleet_while_the_first_does() {
         &clan,
         &kubectl_body(NODES_READY, 0),
         kube_rule(false),
-        20,
+        READY,
         Some(&state),
     );
     settled(&a.shell).await;
@@ -1175,18 +1238,14 @@ async fn a_second_auspex_cannot_roll_the_fleet_while_the_first_does() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
-    if tokio::time::timeout(Duration::from_secs(30), wait)
-        .await
-        .is_err()
-    {
-        panic!(
-            "A never reached sol: {:?} {:?} clan {:?} log {:?}",
-            a.shell.view().roll,
-            a.shell.view().notice,
-            lines(&clan_log),
-            a.shell.log.lines()
-        );
-    }
+    assert!(
+        tokio::time::timeout(PATIENT, wait).await.is_ok(),
+        "A never reached sol: {:?} {:?} clan {:?} log {:?}",
+        a.shell.view().roll,
+        a.shell.view().notice,
+        lines(&clan_log),
+        a.shell.log.lines()
+    );
     roll(&b.shell).await;
     until(&b.shell, "B's refusal", |v| {
         v.notice
@@ -1200,6 +1259,13 @@ async fn a_second_auspex_cannot_roll_the_fleet_while_the_first_does() {
         notice.contains("update all"),
         "it names what A is doing: {notice}"
     );
+    // B was refused while A was on sol. Now let sol go (and every later sol with it: B's roll below).
+    fs::write(&released, "").unwrap();
+    // Opening a fifo for writing waits for a reader, which is the held `sol`; a thread, so that a
+    // `sol` that never got here fails the waits below and not this line.
+    std::thread::spawn(move || {
+        let _ = fs::write(&gate, "go\n");
+    });
     until_over(&a.shell).await;
     let events = lines(&clan_log);
     assert_eq!(
@@ -1353,7 +1419,7 @@ async fn a_clan_that_cannot_be_started_refuses_the_machine_and_gives_the_node_ba
         "MISSING",
         &kubectl_body(NODES_READY, 0),
         kube_rule(true),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -1395,7 +1461,13 @@ async fn a_node_is_committed_when_clan_is_spawned_and_not_before() {
     let run = |clan: String| {
         let t = &t;
         async move {
-            let w = world(t, &clan, &kubectl_body(NODES_READY, 0), kube_rule(true), 20);
+            let w = world(
+                t,
+                &clan,
+                &kubectl_body(NODES_READY, 0),
+                kube_rule(true),
+                READY,
+            );
             settled(&w.shell).await;
             w.shell.cordons().register(
                 "luna",
@@ -1521,7 +1593,7 @@ async fn with_etcd_healthy_the_group_rolls_and_etcd_is_read_at_every_step() {
         &clan_body("0.1"),
         &kubectl_etcd(1000, &ok, &ok),
         etcd_rule(),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -1564,7 +1636,7 @@ async fn a_member_whose_etcd_went_down_during_the_roll_stops_the_group_before_it
         &clan_body("0.1"),
         &kubectl_etcd(2, &ok, &sol_down),
         etcd_rule(),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -1629,7 +1701,7 @@ async fn an_etcd_that_cannot_be_read_refuses_the_group_and_clan_never_runs_for_i
         &clan_body("0.1"),
         &kubectl_etcd(0, "{}", "ERROR"),
         etcd_rule(),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -1659,7 +1731,7 @@ async fn without_the_etcd_key_etcd_is_never_asked_about() {
         &clan_body("0.1"),
         &kubectl_etcd(1000, &down, &down),
         kube_rule(false),
-        20,
+        READY,
     );
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -1753,7 +1825,7 @@ async fn a_node_whose_kubelet_went_silent_refuses_the_group_at_the_plan() {
         "echo uncordoned",
         &leases(&["luna", "mars", "sol", "terra"], &[("mars", 30)], 0),
     );
-    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), 20);
+    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), READY);
     settled(&w.shell).await;
     act_on(&w.shell);
     plan(&w.shell).await;
@@ -1791,7 +1863,7 @@ async fn a_kubelet_that_went_silent_after_the_plan_stops_the_group_before_the_ne
         "echo uncordoned",
         &leases(&["luna", "mars", "sol", "terra"], &[("mars", 30)], 1),
     );
-    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), 20);
+    let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), READY);
     settled(&w.shell).await;
     act_on(&w.shell);
     roll(&w.shell).await;
@@ -2011,7 +2083,8 @@ fn world_whose_head_moves_after_the_plan(t: &Tools, rule: RollRule) -> World {
     let kubectl = t.script(dir.path(), "kubectl", &kubectl_body(NODES_READY, 0));
     let real = Real::for_actions(nix.into_os_string(), Some(clan))
         .with_git_and_cache(git.into_os_string(), None)
-        .with_kubectl(kubectl.into_os_string(), dir.path().join(KUBECONFIG));
+        .with_kubectl(kubectl.into_os_string(), dir.path().join(KUBECONFIG))
+        .with_kube_timeout(PATIENT);
     let backend = Backend::Demo(Demo {
         real_actions: Some(Box::new(real)),
         real_preflight: true,
@@ -2029,7 +2102,11 @@ fn world_whose_head_moves_after_the_plan(t: &Tools, rule: RollRule) -> World {
     config.public_machines.clear();
     config.rolling.rules = [("k8s-server".to_owned(), rule)].into();
     config.rolling.parallel = 2;
-    config.rolling.ready_timeout_seconds = 20;
+    config.rolling.ready_timeout_seconds = READY;
+    // The checks before each update (and the plan's look) have `timeouts.diff`, 5 s by default: a
+    // fake `git` that a loaded machine does not run for 5 s answers "git config timed out after 5s",
+    // the plan says it could not check, and the rest of the test is about something else (AUS-48).
+    config.preflight_timeout_seconds = PATIENT.as_secs();
     shell.send(Event::Start(config));
     World {
         dir,

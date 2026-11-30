@@ -1872,47 +1872,79 @@ printf '{}'"#,
 
 #[tokio::test]
 async fn a_waiter_does_not_time_out_before_an_owner_that_succeeds() {
-    if common::too_slow_for_windows("a_waiter_does_not_time_out_before_an_owner_that_succeeds") {
-        return;
-    }
-    let Some(t) = tools(&["sleep"]) else { return };
-    let dir = tempdir();
-    // Every time here is scaled together by how loaded the machine is: the check's cut-off (1 s,
-    // ssh's `ConnectTimeout` is whole seconds), the approval (3.5 s) and the window (4 s).
-    let load = u32::try_from(scaled(Duration::from_secs(1)).as_secs()).unwrap();
-    let connect = scaled(Duration::from_millis(3500)).as_secs_f64();
-    // A wedged master: the check hangs until ConnectTimeout cuts it off. The approval then
-    // takes 3.5 s of its 4 s window. The owner holds the destination for 4.5 s in all,
-    // longer than the waiter's own approval window.
-    let program = t.script(
-        dir.path(),
-        "ssh-slow-check",
-        &format!(
-            r#"mode=probe
+    // What is asserted: a caller queued behind the one that holds the destination has no timer
+    // of its own for the wait (a timer on the wait cut off waiters whose holder went on to
+    // succeed). So the owner holds the destination for longer than the approval window `w` a
+    // waiter's own timer would have, and succeeds, and the waiter must be told so.
+    //
+    // The owner's hold is not a sleep the fake does but the product's own cut-off of the
+    // *check*: the wedged master's `-O check` blocks on a fifo nobody writes, until the product
+    // cuts it off at `ConnectTimeout` = `d` seconds, and only then does the connect phase run
+    // and succeed at once. So the owner holds the destination for `d` > `w` whatever the
+    // machine does, and the test depends on no fake being fast: it used to scale a 3.5 s
+    // approval inside a 4 s window, 0.5 s of margin that a process start of seconds eats, and
+    // failed 0 of 3 even scaled by ten (AUS-47, AUS-48).
+    //
+    // What load can still do is make the owner's own approval (a process start inside a window
+    // of `w` from the phase's start) late, and then the owner times out, which is not the subject:
+    // that attempt says nothing, and the next one has all of its numbers four times longer.
+    let Some(t) = tools(&["mkfifo"]) else { return };
+    let (a, b) = grown(Duration::from_secs(8), async |d| {
+        let dir = tempdir();
+        let wedged = t.fifo(dir.path(), "wedged");
+        let program = t.script(
+            dir.path(),
+            "ssh-slow-check",
+            &format!(
+                r#"mode=probe
 for arg; do
   [ "$arg" = -O ] && mode=check
   [ "$arg" = true ] && mode=connect
 done
 case "$mode" in
-  check) [ -f '@dir@/master' ] && exit 0; @sleep@ 30;;
-  connect) @sleep@ {connect}; : > '@dir@/master'; exit 0;;
+  check) [ -f '@dir@/master' ] && exit 0; read _ < '{}'; exit 1;;
+  connect) : > '@dir@/master'; exit 0;;
 esac
 [ -f '@dir@/master' ] || exit 255
 printf '{}'"#,
-            probe_output()
-        ),
-    );
-    let cd = control(dir.path());
-    let mut params = patient_params(&cd);
-    params.ssh_program = program.as_os_str();
-    params.connect_timeout = ConnectTimeout::new(u64::from(load)).unwrap();
-    params.approval_deadline = scaled(Duration::from_secs(4));
-    let target = Target::parse("root@h").unwrap();
-    let cancel = CancellationToken::new();
-    let (a, b) = tokio::join!(
-        probe(&target, MachineClass::Nixos, &params, &cancel),
-        probe(&target, MachineClass::Nixos, &params, &cancel),
-    );
+                wedged.display(),
+                probe_output()
+            ),
+        );
+        let cd = control(dir.path());
+        let mut params = patient_params(&cd);
+        params.ssh_program = program.as_os_str();
+        // Whole seconds, at most 60: the longest `d` is 60 and a window is a quarter of it.
+        let seconds = d.as_secs().min(ConnectTimeout::MAX_SECONDS);
+        params.connect_timeout = ConnectTimeout::new(seconds).unwrap();
+        params.approval_deadline = Duration::from_secs(seconds / 4);
+        let target = Target::parse("root@h").unwrap();
+        let cancel = CancellationToken::new();
+        // The test's own bound: the wedged check holds on its fifo until the product cuts it
+        // off, and a product that did not would leave both probes waiting forever. `PATIENT`
+        // beyond the cut-off is more than any loaded machine needs for the rest (a connect that
+        // succeeds at once, two probes); past it the futures are dropped, which kills the fakes,
+        // and the test says why (PR #46 review, B2).
+        let bound = Duration::from_secs(seconds) + PATIENT;
+        let (a, b) = tokio::time::timeout(bound, async {
+            tokio::join!(
+                probe(&target, MachineClass::Nixos, &params, &cancel),
+                probe(&target, MachineClass::Nixos, &params, &cancel),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the owner's wedged `-O check` was not cut off at its ConnectTimeout of \
+                 {seconds} s (or the waiter was never let go): the two probes had not both \
+                 answered after {bound:?}"
+            )
+        });
+        // The owner is the first one polled. If it did not succeed, its own approval window
+        // ran out (a loaded machine started the fake late), which is not what is asked.
+        matches!(a, Ok(ProbeOutcome::Observed(_))).then_some((a, b))
+    })
+    .await;
     assert!(matches!(a, Ok(ProbeOutcome::Observed(_))), "{a:?}");
     assert!(
         matches!(b, Ok(ProbeOutcome::Observed(_))),

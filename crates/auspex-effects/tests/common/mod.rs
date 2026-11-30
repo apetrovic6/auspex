@@ -13,6 +13,13 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod busy;
+
+#[allow(unused_imports, reason = "each test file uses a different subset")]
+pub use busy::{
+    assert_within, in_nix_build, load_factor, overloaded_now, scaled, slack, too_slow_for_windows,
+};
+
 /// How long a test waits for something that must happen, and the budget it gives a product
 /// deadline whose length is not what the test is about.
 ///
@@ -38,11 +45,6 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(name))
         .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-}
-
-/// Inside a Nix build (`ci-pure`), where a skip would be a false green.
-pub fn in_nix_build() -> bool {
-    std::env::var_os("NIX_BUILD_TOP").is_some()
 }
 
 /// `sh` and the named tools, as absolute paths, or `None` after printing why the test is
@@ -255,122 +257,6 @@ pub async fn grown<T>(first: Duration, mut attempt: impl AsyncFnMut(Duration) ->
         );
         deadline = (deadline * 4).min(PATIENT);
     }
-}
-
-/// How many times slower than an idle machine this one starts a process right now, from 1 to
-/// 10, measured once per test thread (the first call): the worst of three spawns of `sh -c :`,
-/// per 100 ms. An idle machine, and one running the whole suite at once, answers 1.
-fn measure_load_factor() -> u32 {
-    let Some(sh) = find_on_path("sh") else {
-        return 1;
-    };
-    let worst = (0..3)
-        .map(|_| {
-            let began = Instant::now();
-            let _ = std::process::Command::new(&sh).args(["-c", ":"]).status();
-            began.elapsed()
-        })
-        .max()
-        .unwrap_or_default();
-    u32::try_from(worst.as_millis() / 100)
-        .unwrap_or(MAX_LOAD_FACTOR)
-        .clamp(1, MAX_LOAD_FACTOR)
-}
-
-/// The largest [`scaled`] stretch. A test about a window that is stretched by this much and
-/// still has the machine running behind it needs more time than a test is given.
-const MAX_LOAD_FACTOR: u32 = 10;
-
-fn load_factor() -> u32 {
-    thread_local! {
-        static FACTOR: u32 = measure_load_factor();
-    }
-    FACTOR.with(|f| *f)
-}
-
-/// `d` stretched by how loaded the machine is ([`measure_load_factor`]): for the windows of a
-/// test that is *about* a window (an approval that must still fit at 2 s, a timeout that must
-/// not fire at 1.5 s), where the margin that separates "right" from "wrong" is a few seconds
-/// of scheduling and a load of seconds per process start eats it. Everything in such a test
-/// that is a time (the product's windows, the fake's delays, the bounds) is scaled together, so
-/// the ratios the test checks stay the same and only the time the run takes grows. On an
-/// idle machine it is `d`.
-pub fn scaled(d: Duration) -> Duration {
-    d * load_factor()
-}
-
-/// Whether the machine is oversubscribed right now: more runnable threads than two per core
-/// (`/proc/loadavg`, Linux only, for the other agents' builds and the CI neighbours that
-/// [`measure_load_factor`]'s three process starts do not see), or a process start that takes
-/// over 400 ms.
-fn overloaded_now() -> bool {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let queued = fs::read_to_string("/proc/loadavg").ok().and_then(|s| {
-        s.split_whitespace()
-            .next()
-            .and_then(|n| n.parse::<f64>().ok())
-    });
-    // Casting a core count to f64 is exact for any real machine.
-    #[expect(clippy::cast_precision_loss, reason = "a core count")]
-    let crowded = queued.is_some_and(|q| q > 2.0 * cores as f64);
-    crowded || measure_load_factor() >= 4
-}
-
-/// For a test that is *about* a wall clock window (a timeout that must fire between two and four
-/// seconds from the start, an approval that must still fit in its window): `true`, with a
-/// message, when the machine is too busy for the window to tell the product's clock from the
-/// scheduler's, so the test returns instead of failing; `false` on a machine where it can, and
-/// always `false` inside a Nix build, where a skip would be a false green.
-///
-/// A window of a few seconds is a claim about the product's clock. A process start that takes
-/// seconds (AUS-47: one core, twelve busy loops, the test at `nice 19`; or sixteen cores and a
-/// load average of 160 from everybody's builds) is not a machine on which that claim can be
-/// told from scheduling, however the numbers are stretched: they would have to be stretched by a
-/// hundred and the test would take an hour. The tests that ask this are the ones that measure a
-/// window; the ones about what is killed, reaped, cancelled or ordered do not, and run at any
-/// load.
-///
-/// Asked in two places and no others: at the opening of each test that measures a window (so
-/// that it does not spend minutes on a window it cannot read), and by [`assert_within`] when an
-/// upper bound on how long a call took has been missed, so that a machine that is overloaded now
-/// does not turn a late answer into a failure. Never from anywhere else: a skip decided after the
-/// fact would turn a regression into a green. Inside a Nix build it is always `false`, so CI
-/// enforces every one of them.
-pub fn too_slow_for_windows(test: &str) -> bool {
-    // `AUSPEX_TEST_WINDOWS_ALWAYS=1` runs them anyway, to see what they say on a busy machine.
-    if in_nix_build()
-        || std::env::var_os("AUSPEX_TEST_WINDOWS_ALWAYS").is_some()
-        || !overloaded_now()
-    {
-        return false;
-    }
-    eprintln!(
-        "SKIPPED: {test} measures a wall clock window, and this machine is too busy to read it"
-    );
-    true
-}
-
-/// The slack an upper bound on a product's own deadline gets: 2 s, [`scaled`]. Not for the
-/// deadline itself (the deadline is the product's and passes exactly), but for the time a loaded
-/// machine takes to schedule the product's wake-up, the kill and the reap that follow it.
-pub fn slack() -> Duration {
-    scaled(Duration::from_secs(2))
-}
-
-/// Asserts that a call that took `took` took less than `bound`, unless the machine is too busy
-/// for that to mean anything ([`too_slow_for_windows`], never inside a Nix build).
-///
-/// This is the upper bound a test with a long deadline (`PATIENT`, or one that [`grown`] made
-/// long) cannot make by comparing with the deadline: `took < PATIENT` says only that the
-/// product did not wait for what the fake would do if the deadline were ignored, and a probe
-/// that ran twenty times its deadline, or a pipe grace of thirty seconds, passes it. The bound
-/// here is what the deadline, grace or cancel says (`deadline + slack()`, `slack()`), so a
-/// product that is merely late fails, not only one that waits for the fake's child.
-pub fn assert_within(took: Duration, bound: Duration, what: &str) {
-    assert!(
-        took < bound || too_slow_for_windows(what),
-        "{what}: took {took:?}, which is not under {bound:?}"
-    );
 }
 
 /// The cache's git with [`PATIENT`] for each command and for the worktree read, for the tests
