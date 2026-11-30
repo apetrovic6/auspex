@@ -488,7 +488,7 @@ fn validate(table: &Table, fallback: &str) -> Result<Vec<Entry>, Error> {
     Ok(build_entries(table, fallback))
 }
 
-/// The catalog entries `table` should emit, under every rule [`validate`] checks.
+/// The catalog entries `table` should emit, under every rule `validate` checks.
 ///
 /// This is what the resource emitters enumerate, and — in
 /// [`catalog_entries`] — what the `Key` enum is generated from, so the two cannot
@@ -508,7 +508,7 @@ pub fn entries(
 
 /// The same entries as [`entries`], with nothing refused.
 ///
-/// The `Key` enum path. It cannot adopt [`validate`]'s hard rules: a locale defining a
+/// The `Key` enum path. It cannot adopt `validate`'s hard rules: a locale defining a
 /// key the fallback lacks is [`Drift::Warn`] territory there (the fallback's keys are the
 /// ones that exist; the extra one is a warning, and naming it stays a compile error until
 /// the translation lands), while the resource emitters must refuse it because a resource

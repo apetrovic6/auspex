@@ -1,11 +1,9 @@
 //! A Connect RPC client transport for the browser.
 //!
 //! connectrpc's stock transport is hyper, which needs sockets; a wasm bundle has `fetch`.
-//! The generated clients do not care — they are written against the [`ClientTransport`]
+//! The generated clients do not care — they are written against the `ClientTransport`
 //! trait, which is compiled unconditionally — so a web shell needs exactly this one impl
 //! and then uses the same generated client every other shell does.
-//!
-//! [`ClientTransport`]: connectrpc::client::ClientTransport
 //!
 //! # The `Send` problem, and why there is no `unsafe` here
 //!

@@ -78,7 +78,7 @@ dev: fmt check build test
 # network, and it can start failing without anything here changing, which is a reason to
 # report it on a schedule rather than to block the change under review (see the supply-chain
 # job's own comment). `gates.toml` records that split.
-ci: check-repo check build test typos cross-check
+ci: check-repo check build test typos doc cross-check
 
 # --------------------------------------------------------------------------
 # Repository health
@@ -233,6 +233,21 @@ version key:
 # recipe because `invocations` takes the first word after `just` and ignores the rest.
 deny *args:
     cargo xtask deny {{ args }}
+
+# rustdoc with warnings denied: a broken intra-doc link fails. `--document-private-items` makes it
+# check the docs of private modules and items too (most of this repository's prose lives there),
+# and `--features` turns on every feature that gates items on the host (`i18n`'s `format` and
+# `detect`, `auspex-core`'s `fault-injection`, `telemetry`'s `server`) so their docs are checked too.
+# Not `--all-features`: that adds `i18n/leptos`, whose leptos stack no other stage builds, and made
+# `ci-doc` about 6x slower for one reactive `tr`. A new feature that gates items belongs here.
+# `--no-deps` keeps it to this workspace.
+# `ci-doc` (ci-pure) runs the same flags as a derivation, plus `--locked` and an `--exclude` for
+# every `host = false` member; there are none today, so the two agree, but once one is added
+# `just doc` will try to document it on the host and can fail where `ci-doc` passes.
+# Not covered: wasm-only code (`connect-web` is `cfg(target_arch = "wasm32")`, so on the host only
+# its crate-level prose is documented, never `FetchTransport`).
+doc:
+    RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --document-private-items --features i18n/format,i18n/detect,auspex-core/fault-injection,telemetry/server
 
 # spell-check the tree
 typos:

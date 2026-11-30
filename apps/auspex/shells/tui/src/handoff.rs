@@ -3,7 +3,7 @@
 //! This is the one place auspex gives a child a terminal on purpose. Everything else it starts
 //! runs in a session of its own with no controlling terminal and stdin, stdout and stderr
 //! piped, so nothing can prompt on the screen the TUI is drawing on. Here the operator is the
-//! one typing, so the TUI steps aside completely: [`Shell::open_shell`] sends a [`Handoff`] to
+//! one typing, so the TUI steps aside completely: `Shell::open_shell` sends a [`Handoff`] to
 //! the TUI loop, and the loop calls, in this order,
 //!
 //! 1. [`TerminalEvents::stop`]: the loop's reader thread is stopped and joined, because a reader
@@ -43,10 +43,10 @@
 //! # What ssh leaves behind
 //!
 //! - **The terminal's modes.** ssh puts the tty in raw mode and restores it only on a clean exit.
-//!   [`run`] saves them before ssh starts and puts them back the moment it has ended ([`Modes`]),
+//!   [`run`] saves them before ssh starts and puts them back the moment it has ended (`Modes`),
 //!   on every path, before the TUI takes the terminal again, so what crossterm later saves as
 //!   "before raw mode" is the operator's, not ssh's.
-//! - **A pid that is no longer ssh's.** Signals go through [`signal_ssh`], which refuses once the
+//! - **A pid that is no longer ssh's.** Signals go through `signal_ssh`, which refuses once the
 //!   waiter has marked ssh reaped, and the waiter marks it before it reaps.
 //! - **A panic while the terminal is lent** must not write escape sequences into ssh's session.
 //!   [`leave_terminal`] tells the panic hook ([`Hooks::lend`]) and
@@ -193,7 +193,7 @@ impl TerminalEvents {
 }
 
 impl Drop for TerminalEvents {
-    /// The loop ends: the reader notices within [`READER_TICK`] and exits with the process.
+    /// The loop ends: the reader notices within `READER_TICK` and exits with the process.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
     }
@@ -304,7 +304,7 @@ fn signal_ssh(pid: Pid, reaped: &Reaped, signal: Signal) {
 /// stdin, stdout and stderr are auspex's own, the environment is auspex's own (so
 /// `SSH_AUTH_SOCK` and `SSH_ASKPASS` are the operator's), and nothing is wrapped around it: no
 /// shell, no new session, no timeout. The terminal's modes are saved before ssh starts and put
-/// back the moment it has ended ([`Modes`]), whichever way. See the module documentation for the
+/// back the moment it has ended (`Modes`), whichever way. See the module documentation for the
 /// signals.
 pub async fn run(program: &Path, args: &[String], term: &mut Termination) -> Session {
     let not_started = |reason: String| Session {

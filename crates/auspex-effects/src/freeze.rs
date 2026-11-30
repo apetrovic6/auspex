@@ -29,7 +29,7 @@
 //!
 //! [`default_path`]: `$XDG_STATE_HOME/auspex/state.toml`, else `~/.local/state/auspex/state.toml`
 //! (a relative `XDG_STATE_HOME` is ignored: the same rule as the action log and the GC roots).
-//! The directory is private (0700, ours, not a symlink: [`crate::ssh::prepare_private_dir`], the
+//! The directory is private (0700, ours, not a symlink: `crate::ssh::prepare_private_dir`, the
 //! crate's one rule for a directory it keeps state in) and the file is 0600, a regular file of
 //! this user with one name, never followed through a symlink. Tests always pass a path under a
 //! temporary directory; a test build refuses the real one.

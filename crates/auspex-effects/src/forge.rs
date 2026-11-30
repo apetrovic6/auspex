@@ -2,7 +2,7 @@
 //! for it.
 //!
 //! - [`head`]: three read-only git commands in the fleet directory, run as every other git here
-//!   is (the hardened [`crate::cache::git`]): `HEAD`'s commit id, where it stands against its
+//!   is (the hardened `crate::cache::git`): `HEAD`'s commit id, where it stands against its
 //!   upstream (the update checks' own `git status`, [`crate::preflight::fleet_tree`]), and, only
 //!   when `forge.repo` is not configured, the `origin` remote, parsed at once by
 //!   [`auspex_domain::ci::parse_remote`] so that a password in it never leaves this function.
@@ -325,7 +325,7 @@ pub(crate) fn is_loopback(url: &Url) -> bool {
 ///
 /// A body that is not JSON, is not what Forgejo sends, is longer than [`BODY_CAP`] or holds more
 /// than [`MAX_STATUSES`] statuses is an error. **No error quotes the answer**, and every reason,
-/// the transport's included (a TLS error names the certificate's names), goes through [`guard`]:
+/// the transport's included (a TLS error names the certificate's names), goes through `guard`:
 /// one that holds the token is replaced.
 ///
 /// # Errors
@@ -537,8 +537,8 @@ pub(crate) fn parse(body: &[u8], token: Option<&Token>) -> Result<CiStatus, Stri
 ///
 /// [`Cancelled`] when `cancel` fired (the process group is killed and reaped). Anything else is
 /// the inner `Err`, one line: not a repository, no commit yet, git failed, or `git status` did.
-/// What git said is sanitised, cut to [`MAX_REASON_CHARS`] and, when a `token` is given, replaced
-/// if it holds it ([`guard`]): a repository's own config can put anything in git's stderr.
+/// What git said is sanitised, cut to `MAX_REASON_CHARS` and, when a `token` is given, replaced
+/// if it holds it (`guard`): a repository's own config can put anything in git's stderr.
 /// A missing or unreadable `origin` is not an error here: it is [`HeadFacts::origin`], because
 /// it only matters when `forge.repo` is not set.
 pub async fn head(

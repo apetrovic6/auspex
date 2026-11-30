@@ -31,8 +31,8 @@
 //! refused name spawns nothing.
 //!
 //! **A drain is not a cordon that is undone by its own failure.** `kubectl drain` cordons the
-//! node first and leaves it cordoned when it fails or times out; the core calls
-//! [`uncordon`] itself, which is why this module never does it behind the caller's back.
+//! node first and leaves it cordoned when it fails or times out; the core asks for the uncordon
+//! itself ([`set_cordon`]), which is why this module never does it behind the caller's back.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;

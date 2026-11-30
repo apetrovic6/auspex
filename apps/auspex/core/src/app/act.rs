@@ -6,7 +6,7 @@
 //! # What the core guarantees
 //!
 //! - **Observe is the default and nothing persists it.** [`Model::act`] starts `false`, is
-//!   never read from a config, and can only become `true` when [`Config::allow_act`] is set:
+//!   never read from a config, and can only become `true` when [`Config::allow_act`](crate::config::Config::allow_act) is set:
 //!   headless runs do not set it, so they cannot be put in act mode.
 //! - **An update is checked, then asked about, by name.** `u` first asks the shell for what
 //!   the checks need (the fleet repository's state, the pending closure's size:
@@ -34,7 +34,7 @@
 //!   machine) but is refused for a machine whose evaluated system is not this machine's. It
 //!   runs none of the checks above: they are about what an update does to a machine.
 //! - **Quitting waits for the process.** With an action running, `q` asks; `y` cancels it
-//!   through [`Effect::Cancel`](crate::Effect::Cancel), and [`ViewModel::quit`] only becomes
+//!   through [`Effect::Cancel`], and [`ViewModel::quit`] only becomes
 //!   true when the shell has answered that the process group is killed and reaped. A second
 //!   quit while it is stopping forces.
 //!
@@ -1262,7 +1262,7 @@ pub(super) fn refresh_machine(model: &mut Model, name: &str) -> Vec<Command<Effe
 }
 
 /// The events that are the operator's or the shell's word about acting and quitting, routed
-/// here from [`super::Auspex::update`].
+/// here from the `update` of [`Auspex`](super::Auspex).
 pub(super) fn event(model: &mut Model, event: Event) -> Command<Effect, Event> {
     match event {
         Event::Quit => quit(model),

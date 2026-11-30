@@ -11,7 +11,7 @@ Every command here runs inside `devenv shell` — `cargo` and `just` are not on 
 PATH. Prefix a one-off with `devenv shell -- `. See AGENTS.md.
 
 ```sh
-just ci          # check-repo, check, build, test — what CI runs
+just ci          # check-repo, check, build, test, typos, doc, cross-check — what CI runs
 ```
 
 Inner loops, in increasing cost:
@@ -39,9 +39,19 @@ Scope anything to a path: `just apps/counter/shells/web/check`.
 - **`just check`** — workspace clippy, *then* each module's own: wasm32 clippy for the web
   shell, Gradle lint, swiftlint. The second pass exists because cargo alone does not reach
   those.
+- **`just doc`** — `RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps
+  --document-private-items --features …`; in `just ci`, and `ci-doc` in `ci-pure` (which adds
+  `--locked` and excludes `host = false` members). A broken intra-doc link fails it, in private
+  items and in items gated by the named features (`i18n/format`, `i18n/detect`,
+  `auspex-core/fault-injection`, `telemetry/server`) too. Fix the link, or drop it and keep the
+  name in backticks; never make something `pub` for a link. It does not see `i18n`'s `leptos`
+  items (left out for cost, see the Justfile) or wasm-only code (`connect-web`'s
+  `FetchTransport`): on the host that crate is only its crate-level prose. A new feature that
+  gates items goes into the `--features` list of both `doc` and `ci-doc`.
 - **`just proto::check`** — regenerates and diffs. All plugins local since RT-50; no network needed for codegen.
-- **`just deny` / `just typos`** — supply chain and spelling. Not in `just ci`; CI runs them
-  as their own job, and advisories also run on a schedule because a new advisory is a
+- **`just deny` / `just typos`** — supply chain and spelling. `just typos` is in `just ci`;
+  `just deny` is not. In CI, typos runs inside `ci-pure` as the `ci-typos` stage and deny is a
+  step of the `ci-impure` job; advisories also run on a schedule because a new advisory is a
   function of the date rather than of the commit.
 
 ## What `just ci` does NOT cover

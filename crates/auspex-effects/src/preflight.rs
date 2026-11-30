@@ -196,7 +196,7 @@ pub fn local_size_argv(path: &StorePath) -> Vec<String> {
 }
 
 /// The exact argv (after the program) of the cache size query, for the already validated
-/// `cache_url` ([`base_url`]'s output).
+/// `cache_url` (`base_url`'s output).
 #[must_use]
 pub fn cache_size_argv(cache_url: &str, path: &StorePath) -> Vec<String> {
     vec![

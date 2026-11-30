@@ -1,6 +1,6 @@
 //! What answers each effect: the real adapters in `auspex-effects`, or the `--demo` script.
 //!
-//! [`crate::shell::Shell::fulfil`] decides *that* an effect is answered and carries the
+//! `crate::shell::Shell::fulfil` decides *that* an effect is answered and carries the
 //! request; this module decides *how*. Every method returns the operation's output, or
 //! `Err(Cancelled)` when its token fired.
 

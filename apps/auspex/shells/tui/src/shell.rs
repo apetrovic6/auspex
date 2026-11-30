@@ -1,6 +1,6 @@
 //! Fulfilling the core's effects: the one place every `Effect` meets its adapter.
 //!
-//! [`Shell::fulfil`] matches every variant, exhaustively, so a variant added to the core is
+//! `Shell::fulfil` matches every variant, exhaustively, so a variant added to the core is
 //! a compile error here and never a request dropped on the floor. For each request it:
 //!
 //! - opens a [`CancellationToken`] for the request id, a child of the shell's root token;
@@ -21,7 +21,7 @@
 //!
 //! The package preview's two closure queries are the exception: the core leaves them
 //! running past that deadline, and the shell bounds each by `timeouts.diff` instead
-//! ([`within`]): ssh's approval phase and the query itself count, not the wait for a slot,
+//! (`within`): ssh's approval phase and the query itself count, not the wait for a slot,
 //! and when it passes the adapter kills and reaps what it started and the request is answered
 //! as a failure, which the core turns into a `failed` preview.
 
@@ -854,7 +854,7 @@ impl Shell {
 
     /// Turns on the previews' backstop deadline: `timeouts.settle + grace` after a refresh
     /// starts the core fails any preview still out. `grace` is `timeouts.diff`. Call before
-    /// the first refresh; without it the previews are bounded by [`within`] alone.
+    /// the first refresh; without it the previews are bounded by `within` alone.
     pub fn set_preview_grace(&self, grace: Duration) {
         *lock(&self.preview_grace) = Some(grace);
     }
@@ -1351,7 +1351,7 @@ impl Shell {
         self.start_action(op, move |shell, end| shell.resolve(&mut request, end));
     }
 
-    /// Runs `op` and hands its end to `answer`: [`Shell::run_action`] without the core's
+    /// Runs `op` and hands its end to `answer`: `Shell::run_action` without the core's
     /// request, so a test can ask for an update directly, as a core that is behind the file
     /// would.
     pub fn start_action(

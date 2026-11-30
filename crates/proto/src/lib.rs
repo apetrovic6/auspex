@@ -1,6 +1,6 @@
 //! The wire contract, generated from `proto/`.
 //!
-//! Nothing in [`r#gen`] is written by hand — `just proto::generate` produces it and
+//! Nothing in [`r#gen`](crate::gen) is written by hand — `just proto::generate` produces it and
 //! `just proto::check` fails if the committed copy has drifted from the `.proto` files.
 //! The output is committed so that a plain `cargo build` needs no buf, no protoc and no
 //! network.

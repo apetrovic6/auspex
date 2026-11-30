@@ -877,6 +877,7 @@ let
     "ci-build" = true;
     "ci-test" = true;
     "ci-typos" = true;
+    "ci-doc" = true;
     "ci-xtask-check" = true;
     "ci-proto-check" = lib.pathExists (r + "/proto/buf.yaml");
     "ci-i18n-data" = lib.pathExists (r + "/crates/i18n");
@@ -1035,6 +1036,21 @@ let
         doInstallCargoArtifacts = false;
       });
 
+  # rustdoc with warnings denied: a broken intra-doc link fails here, private items and those
+  # gated by the named features included. `--no-deps` keeps it to this workspace's own crates.
+  # The Justfile `doc` recipe says why the features are named rather than `--all-features`, and
+  # how `just doc` differs (no `--locked`, no host exclusions).
+  ciDoc =
+    if !(enabled "ci-doc") then null
+    else
+      craneLib.mkCargoDerivation (hostArgs // {
+        inherit cargoArtifacts;
+        pnameSuffix = "-doc";
+        buildPhaseCargoCommand = "RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace${optionalString (disc.hostExcluded != [ ]) " ${hostExcludedArgs}"} --no-deps --document-private-items --features i18n/format,i18n/detect,auspex-core/fault-injection,telemetry/server";
+        installPhaseCommand = ''echo "doc passed" > $out'';
+        doInstallCargoArtifacts = false;
+      });
+
   ciXtaskCheck =
     if !(enabled "ci-xtask-check") then null
     else
@@ -1143,6 +1159,7 @@ let
     (optionalAttrs (enabled "ci-build") { "ci-build" = ciBuild; })
     (optionalAttrs (enabled "ci-test") { "ci-test" = ciTest; })
     (optionalAttrs (enabled "ci-typos") { "ci-typos" = ciTypos; })
+    (optionalAttrs (enabled "ci-doc") { "ci-doc" = ciDoc; })
     (optionalAttrs (enabled "ci-xtask-check") { "ci-xtask-check" = ciXtaskCheck; })
     (optionalAttrs (enabled "ci-proto-check") { "ci-proto-check" = ciProtoCheck; })
     (optionalAttrs (enabled "ci-i18n-data") { "ci-i18n-data" = ciI18nData; })

@@ -179,7 +179,7 @@ pub struct Principal {
 pub enum Identity {
     /// No credential, an unusable one, or one the verifier reached a verdict about and
     /// rejected. All three are the same value on purpose — see [`Unauthenticated`] for why the
-    /// distinction never reaches the wire, and [`resolve`] for where each is logged.
+    /// distinction never reaches the wire, and `resolve` for where each is logged.
     ///
     /// What is deliberately **not** here is the fourth case. A verifier that never reached a
     /// verdict says nothing about this caller's credential, so folding it in here would be a
@@ -194,7 +194,7 @@ pub enum Identity {
     /// The state has to travel in the request's extensions like the other two, because the
     /// code is produced later and elsewhere: [`IdentityContext::principal`] runs in the
     /// handler, and by then the verifier that failed is not in scope. A state that only existed
-    /// inside [`resolve`] could only be reported as something else.
+    /// inside `resolve` could only be reported as something else.
     Indeterminate,
 }
 
