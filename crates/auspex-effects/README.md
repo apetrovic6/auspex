@@ -140,8 +140,9 @@ write to it, and never `VACUUM` or change its journal mode.
 hosts: two machines writing one log over NFS can corrupt it. **On Linux** auspex refuses a
 directory that `statfs` reports as NFS, SMB/CIFS, FUSE or 9p, before it creates anything. That
 includes *local* FUSE (bindfs, gocryptfs, ntfs-3g, virtiofs): put the state directory on a
-plain local file system (`XDG_STATE_HOME`). **On macOS there is no such check**: an SMB or NFS
-home is not detected, so keep the log on a local disk. Do not share the file between machines.
+plain local file system (`XDG_STATE_HOME`). **On macOS** it refuses a directory whose `statfs`
+type name (`f_fstypename`, what `mount` prints) is `nfs`, `smbfs`, `afpfs`, `webdav`, `macfuse` or
+`osxfuse`. Do not share the file between machines.
 On a read-only file system it opens read-only when SQLite can read it: history is shown,
 `start` and `finish` fail. SQLite reads a WAL database only with its `-shm` index, which it
 must find or create; where it cannot (a directory it cannot write, with no `-shm` in it), the
@@ -155,11 +156,12 @@ column a file lacks with `ALTER TABLE ... ADD COLUMN` under the write lock when 
 and a read-only open of such a file is refused); **anything
 else** (renaming, removing or retyping a column, changing a value set, a new `NOT NULL`
 column) bumps the version, and ships with a migration that runs on open. Rows are never
-deleted by auspex. *Known gap:* the version is checked when a process opens the file, not on
-every write, so an older auspex that is still running when a newer one migrates the file keeps
-inserting rows in the old shape. Before the first migration exists, writes must check the
-version (or the migration must keep old-shape inserts valid); until then, stop every auspex
-before upgrading one.
+deleted by auspex. **A migration bumps `user_version` in the same transaction that changes the
+schema.** Every write auspex makes (`start`, `finish`, closing interrupted rows) holds the write
+lock (`BEGIN IMMEDIATE`) and reads `user_version` first: an older auspex that is still running
+when a newer one migrates the file refuses to write ("a newer auspex upgraded the action log
+…; restart auspex"), so no row of the old shape is added after a migration. It keeps reading
+while the columns it reads exist.
 
 **Table `actions`**, one row per action:
 
@@ -182,7 +184,10 @@ before upgrading one.
 
 **An unfinished row.** `result IS NULL` means *running*, or *auspex died before it
 finished*. auspex's own queries tell the two apart (a row whose writing process is gone is
-reported `interrupted`) and write nothing back. They judge only a row whose writer they can
+reported `interrupted`) and write nothing back. At startup the TUI **writes that judgement
+down**: each such row gets `result` `interrupted`, `detail` `interrupted (auspex exited)` and
+`ended_at` **the time it was found** (not when auspex died, which nobody knows). A row of a live
+auspex is never closed. Both judge only a row whose writer they can
 see: same `host`, same `machine_id`, same `pid_ns`. A writer in a container (another pid
 namespace) or on another machine that shares the host name stays *running* for ever, never
 dead. SQL cannot look at processes, so **the digest reads a row with `result IS NULL` and

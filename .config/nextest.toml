@@ -39,6 +39,7 @@ package(auspex-effects) & (
     test(deploylog::tests::an_unfinished_row_of_a_dead_process_reads_as_interrupted)
     | test(deploylog::tests::an_unfinished_row_of_a_live_process_is_running_until_it_dies)
     | test(deploylog::tests::a_live_writer_in_another_pid_namespace_stays_running)
+    | test(deploylog::tests::rows_left_open_by_a_dead_auspex_are_closed_as_interrupted_and_live_ones_are_not)
 )
 '''
 slow-timeout = { period = "60s", terminate-after = 10 }
