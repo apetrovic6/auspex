@@ -6,6 +6,10 @@
 # it contributes. Adding a concern is adding a file and a line; dropping one (a product with
 # no Android app, no desktop shell) is deleting the same two.
 #
+# nix/profiles.nix is the exception to "dropping one is deleting the same two": it declares the
+# switches the other modules sit behind and the CI profiles that turn them off, and it stays when
+# a concern goes.
+#
 # nix/versions.nix is deliberately absent from this list: it is a parsed versions.toml
 # rather than a module, and the modules that need a pin import it directly.
 {pkgs, ...}: {
@@ -22,6 +26,7 @@
     ./nix/services.nix
     ./nix/observability.nix
     ./nix/ci.nix
+    ./nix/profiles.nix
   ];
 
   # https://devenv.sh/basics/
