@@ -23,8 +23,9 @@
 //!
 //! ## How CI is read
 //!
-//! Out of the two workflow files, and in two kinds. A `devenv shell -- just <recipe>` step is
-//! an invocation like any other and goes through the same lexer. A `devenv build
+//! Out of the two workflow files, and in two kinds. A `devenv --profile <job> shell -- just
+//! <recipe>` step is an invocation like any other and goes through the same lexer, which finds
+//! the `just` wherever it is on the line. A `devenv build
 //! outputs.ci-<stage>` step invokes nothing at all — the stage runs cargo, or buf, or trunk —
 //! so `DERIVATION_GATES` is what connects it to the recipes it stands in for, and a stage with
 //! no entry there is a gate nobody runs. ADR 0022 records the manifest; [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) records why
@@ -1401,7 +1402,8 @@ fn platform_skip_still_declared(
 
 /// The `just` recipe invocations and derivation stages in the Nix workflow.
 ///
-/// `just_recipes`: every `devenv shell -- just <recipe>` line, keyed by the job name.
+/// `just_recipes`: every `devenv [--profile <job>] shell -- just <recipe>` line, keyed by the
+/// job name.
 /// `derivations`: every `outputs.ci-<stage>` name from `devenv build` lines, under the job
 /// that builds it. Per job rather than per file because the manifest's `ci` list names jobs,
 /// and a stage moved from one job to another is a change in where a gate runs.
@@ -1456,7 +1458,7 @@ fn job_header(line: &str) -> Option<String> {
 /// A step is one of two shapes, and both count as CI coverage:
 ///
 ///   `run: devenv build outputs.ci-<stage>`  — a derivation stage
-///   `run: devenv shell -- just <recipe>`    — a direct `just` invocation
+///   `run: devenv --profile <job> shell -- just <recipe>` — a direct `just` invocation
 ///
 /// The recipe extraction goes through the same [`tokenize`] and [`invocations`] the Justfile
 /// bodies are read with, rather than a split on `"just "`: the nightly runs `just deny --fix`
@@ -1581,8 +1583,8 @@ fn nix_workflow(root: &Path, workflow_path: &str, problems: &mut Vec<String>) ->
 /// The workflows are the only CI entry point. A job's coverage is the closure of two kinds of
 /// seed:
 ///
-/// - every `devenv shell -- just <recipe>` line it runs, which is a recipe invocation in the
-///   same sense a Justfile body's is, and
+/// - every `devenv [--profile <job>] shell -- just <recipe>` line it runs, which is a recipe
+///   invocation in the same sense a Justfile body's is, and
 /// - the recipes each derivation stage it builds stands in for, from [`DERIVATION_GATES`].
 ///
 /// The second kind is what makes a derivation a claim rather than an opaque build. `ci-clippy`

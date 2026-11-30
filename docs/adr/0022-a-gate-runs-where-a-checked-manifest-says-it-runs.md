@@ -465,3 +465,12 @@ claims that step runs nothing; and arguments after a recipe name, because the ni
 `deny --fix` — a name that resolves to nothing, reported as a rename that never happened. Both
 were found by the check failing on a real workflow rather than by reading the parser, which is
 the argument for having it.
+
+## Amendment, 2026-11-30: host steps name a profile (AUS-50)
+
+The amendments above describe a host step as `devenv shell -- just <recipe>`, which was its
+shape when each was written. Since AUS-50 (the template's RT-105, ported), a host step in
+`ci.yaml` and in `advisories.yaml` is `devenv --profile ci-impure shell -- just <recipe>`. The
+profile is defined in `nix/profiles.nix`, and `cargo xtask check` refuses a bare `devenv shell`
+in either workflow. The manifest's rule doesn't change: the lexer finds `just` wherever it is on
+the line, so every such step is still an invocation, and `gates.toml` still has to claim it.
