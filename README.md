@@ -248,6 +248,12 @@ Three jobs, split by what they need so they run in parallel on different runners
 serially on one: `ci-pure` (the derivations), `ci-impure` (history and the advisory database),
 `ci-android` (Gradle). Every runner carries the `nix` label, so no stage depends on one host.
 
+Without `apps/*/platforms/android` (auspex today), `ci-android` logs a generation skip before it
+runs any `devenv` command, and its platform loops do no work; `just pipeline` omits
+`outputs.ci-android-generated` too. Adding `just add platform-android <app>` restores the
+Android gate entries and enables that stage. Adding a Crux app alone, including `--shells tui`,
+does not require Android.
+
 Because a stage is a derivation, its cache is the binary cache every machine already
 substitutes from — `https://ncps.noosphere.uk` — rather than a directory on whichever runner
 happened to build it last. A stage built once for a commit is a store hit everywhere else, and
