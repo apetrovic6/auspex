@@ -1036,16 +1036,17 @@ let
         doInstallCargoArtifacts = false;
       });
 
-  # rustdoc with warnings denied: a broken intra-doc link fails here, private items and
-  # feature-gated ones included. `--no-deps` keeps it to this workspace's own crates. The
-  # Justfile `doc` recipe says how `just doc` differs (no `--locked`, no host exclusions).
+  # rustdoc with warnings denied: a broken intra-doc link fails here, private items and those
+  # gated by the named features included. `--no-deps` keeps it to this workspace's own crates.
+  # The Justfile `doc` recipe says why the features are named rather than `--all-features`, and
+  # how `just doc` differs (no `--locked`, no host exclusions).
   ciDoc =
     if !(enabled "ci-doc") then null
     else
       craneLib.mkCargoDerivation (hostArgs // {
         inherit cargoArtifacts;
         pnameSuffix = "-doc";
-        buildPhaseCargoCommand = "RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace${optionalString (disc.hostExcluded != [ ]) " ${hostExcludedArgs}"} --no-deps --document-private-items --all-features";
+        buildPhaseCargoCommand = "RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace${optionalString (disc.hostExcluded != [ ]) " ${hostExcludedArgs}"} --no-deps --document-private-items --features i18n/format,i18n/detect,auspex-core/fault-injection,telemetry/server";
         installPhaseCommand = ''echo "doc passed" > $out'';
         doInstallCargoArtifacts = false;
       });
