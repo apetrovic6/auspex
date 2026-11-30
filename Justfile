@@ -115,6 +115,94 @@ add-shell app shell:
 pipeline:
     devenv tasks run --show-output ci:run
 
+# compare two plain `devenv shell` derivations — `just compare-shells <before.drv> <after.drv>`
+# Their paths are not the test (RT-106). `DEVENV_TASK_FILE` names the tasks' tasks.json, which an
+# edit to `ci:run`'s body changes, and the path moves with it. This compares the rest:
+# - the shell: the input derivations and sources by name, the system, builder and its arguments,
+#   and every environment variable by value, except `DEVENV_TASK_FILE` and the variables naming
+#   the derivation's own outputs (`out`), whose hash covers everything else, tasks.json included.
+#   A package that changed keeps its name but changes the store paths in the variables that carry
+#   it (`nativeBuildInputs`, the profile in `shellHook`), so the values still show it;
+# - the tasks: every entry of tasks.json but `ci:run`, by value, store paths included. tasks.json
+#   is more than the pipeline: `devenv:enterShell`, `devenv:files` and every
+#   `devenv:processes:*` are in it, and a change to one of those is a change to the shell a
+#   developer gets. It is read from the tasks.json derivation (devenv 2.4 builds it with
+#   structured attributes, the list under `value`), so nothing has to be built; a layout this
+#   does not know fails the recipe rather than passing it.
+# So "same" means the same packages, environment and tasks, `ci:run` aside. It fails on any
+# other difference and prints it. Take both paths from `devenv eval shell.drvPath` in the same
+# checkout, switching commits between them: the derivation embeds the checkout's directory, so
+# two worktrees never compare equal (AGENTS.md).
+[script('bash')]
+compare-shells before after:
+    set -euo pipefail
+    # `nix derivation show` has printed two layouts: the derivation by path at the top level with
+    # `inputDrvs`/`inputSrcs` (structured attributes as the `__json` variable), and (newer Nix)
+    # under `.derivations` with `inputs.drvs`/`inputs.srcs`, `structuredAttrs` and paths without
+    # the /nix/store/ prefix. Both are read.
+    drv() { nix derivation show "$1" | jq '(.derivations // .) | to_entries[0].value'; }
+    # The tasks of a shell derivation, as a JSON list, after checking that the tasks.json
+    # derivation found among its inputs is the one `DEVENV_TASK_FILE` names.
+    tasks() {
+        local shell=$1 file tasks_drv
+        file=$(jq -r '.env.DEVENV_TASK_FILE // ""' <<< "$shell")
+        tasks_drv=$(jq -r '(.inputs.drvs // .inputDrvs) | keys[] | select(test("-tasks\\.json\\.drv$"))
+          | if startswith("/") then . else "/nix/store/" + . end' <<< "$shell")
+        if [ -z "$file" ] || [ "$(printf '%s\n' "$tasks_drv" | grep -c .)" != 1 ]; then
+            echo "compare-shells: no DEVENV_TASK_FILE, or not exactly one tasks.json input" >&2
+            return 1
+        fi
+        drv "$tasks_drv" | jq -c --arg file "$file" '
+          (.outputs.out.path | if startswith("/") then . else "/nix/store/" + . end) as $out
+          | (.structuredAttrs.value // (.env.__json // "{}" | fromjson | .value)) as $tasks
+          | if $out != $file then error("\($out) is not DEVENV_TASK_FILE \($file)")
+            elif ($tasks | type) != "array" or ($tasks | length) == 0
+              or ($tasks | any(.name | type != "string")) then
+              error("tasks.json has no task list where devenv 2.4 put it (structuredAttrs.value)")
+            else $tasks end'
+    }
+    # One line per fact. `exact` is what is compared: each value whole, so order counts. `words`
+    # is what a difference is shown as, since one value can be thousands of characters long.
+    facts() {
+        jq -r --arg mode "$2" --argjson tasks "$3" '
+          def name: sub("^(/nix/store/)?[0-9a-z]{32}-"; "");
+          . as $d
+          | ($d.env | del(.DEVENV_TASK_FILE) | delpaths([$d.outputs | keys[] | [.]])) as $env
+          | ((($d.inputs.drvs // $d.inputDrvs) | keys[] | "input " + name),
+             (($d.inputs.srcs // $d.inputSrcs)[] | "source " + name),
+             "system \($d.system)", "builder \($d.builder)", "args \($d.args | @json)",
+             ($env | to_entries[]
+               | if $mode == "exact" then "env \(.key)=\(.value | @json)"
+                 else .key as $k | .value | splits("\\s+") | select(. != "") | "env \($k): \(.)"
+                 end),
+             ($tasks[] | select(.name != "ci:run")
+               | if $mode == "exact" then "task \(.name)=\(tojson)"
+                 else .name as $n | to_entries[] | "task \($n): \(.key)=\(.value | tojson)"
+                 end))' <<< "$1" | sort -u
+    }
+    before=$(drv {{ quote(before) }})
+    after=$(drv {{ quote(after) }})
+    before_tasks=$(tasks "$before")
+    after_tasks=$(tasks "$after")
+    if [ "$(facts "$before" exact "$before_tasks")" != "$(facts "$after" exact "$after_tasks")" ]; then
+        echo "compare-shells: the shells differ in more than DEVENV_TASK_FILE and ci:run:" >&2
+        words=$(diff <(facts "$before" words "$before_tasks") <(facts "$after" words "$after_tasks") \
+            | cut -c1-300 || true)
+        if [ -n "$words" ]; then
+            printf '%s\n' "$words" >&2
+        else
+            echo "(the same words, in another order or spacing:)" >&2
+            diff <(facts "$before" exact "$before_tasks") <(facts "$after" exact "$after_tasks") \
+                | cut -c1-200 >&2 || true
+        fi
+        exit 1
+    fi
+    if [ "$(jq -r '.env.DEVENV_TASK_FILE' <<< "$before")" = "$(jq -r '.env.DEVENV_TASK_FILE' <<< "$after")" ]; then
+        echo "compare-shells: same packages, environment and tasks, and the same tasks.json"
+    else
+        echo "compare-shells: same packages, environment and tasks; only ci:run differs"
+    fi
+
 # verify layout invariants, version single-sourcing, the template's own checks, the
 # generated wire contract and the generated CLDR slice
 check-repo:

@@ -33,8 +33,8 @@
 #   terminal — stop at it. What runs inside belongs to another workspace, so following its
 #              edges would claim coverage this repository does not have.
 #
-# A job reaches a recipe either by running it — a `devenv shell -- just <recipe>` step — or by
-# building a derivation that stands in for it, which is what `DERIVATION_GATES` in
+# A job reaches a recipe either by running it — a `devenv --profile <job> shell -- just <recipe>`
+# step — or by building a derivation that stands in for it, which is what `DERIVATION_GATES` in
 # `tools/xtask/src/gates.rs` records. The second kind is why an entry below can name a job that
 # never types `just`: `ci-pure` covers `rust::clippy` through `outputs.ci-clippy`.
 #

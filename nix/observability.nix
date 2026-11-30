@@ -19,6 +19,10 @@
 # whose 7300 MiB closure would otherwise sit permanently in the CI toolchain layer (against
 # the core collector's 189 MiB), pull a container image on first start, and need a VM on
 # macOS. Default-off keeps all of that out of CI; one toggle buys the UI back.
+#
+# The collector itself is behind `toolset.processes` (nix/profiles.nix), with the services it
+# serves: devenv realises a process's closure at shell entry, and that is 184 MiB of otelcol in
+# a CI shell that starts nothing.
 {
   pkgs,
   lib,
@@ -61,7 +65,7 @@ in {
   config = lib.mkMerge [
     {
       services.opentelemetry-collector = {
-        enable = true;
+        enable = config.toolset.processes;
 
         # Core distribution, not the module's contrib default: `otelcol components` confirms
         # core carries everything used here (otlpreceiver, debugexporter, otlpexporter,
@@ -107,7 +111,7 @@ in {
       };
     }
 
-    (lib.mkIf cfg.jaeger.enable {
+    (lib.mkIf (cfg.jaeger.enable && config.toolset.processes) {
       # The module supplies its own podman rather than trusting host state, matching how
       # every other nix module here packages its tools. Kept inside the mkIf so the 7300
       # MiB closure is realised only when the toggle is on — never in CI, where it is off.

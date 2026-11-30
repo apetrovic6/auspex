@@ -222,7 +222,13 @@ it is build output, regenerated on demand.
 A stage is a derivation unless it cannot be. `nix/ci.nix` declares one `outputs.ci-<stage>` per
 gate, and `.forgejo/workflows/ci.yaml` builds them — one step each, so the run page says which
 failed and how long it took. What cannot be a derivation runs on the host as
-`devenv shell -- just <recipe>`, so the recipe stays the only definition of the check.
+`devenv --profile ci-impure shell -- just <recipe>`, so the recipe stays the only definition of
+the check. The profile (`nix/profiles.nix`) is the developer's shell minus what no host step
+runs: no Android Studio, emulator, system image, SDK or NDK, and no desktop, web or `devenv up`
+stack. That makes it 5.8 GiB, against 18.8 GiB for plain `devenv shell`. The profile leaves
+plain `devenv shell`'s packages, environment and devenv tasks as they were. Its derivation path
+still moves whenever `ci:run` changes, because `DEVENV_TASK_FILE` names the tasks' tasks.json,
+so `just compare-shells` compares the two derivations, and every task but `ci:run`, without it.
 
 The line between them is one question: does the stage need something a sandbox cannot have?
 Three things qualify — `.git` history (`proto::breaking` compares against a base ref), today's

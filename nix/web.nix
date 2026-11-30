@@ -3,9 +3,13 @@
 # The trunk processes are DISCOVERED, not listed — the same discovery the pipeline uses
 # (amendment F). A crate carrying `[package.metadata.app] trunk = true` is a trunk web
 # shell, and this module runs one `devenv up` process per such crate.
+#
+# Behind `toolset.web` (nix/profiles.nix), and the processes also behind `toolset.processes`: no
+# CI host step runs trunk (ci-pure's trunk build is a derivation with its own inputs).
 {
   pkgs,
   lib,
+  config,
   ...
 }: let
   discovery = import ./pipeline/discovery.nix { inherit lib; } ../.;
@@ -25,19 +29,21 @@
         value = trunkProcess crate;
       }) discovery.trunkCrates);
 in {
-  packages = with pkgs; [
-    cargo-leptos
-    trunk
-    tailwindcss_4
-    # Trunk downloads wasm-bindgen when a binary of the right version is not on PATH —
-    # the version it wants is the one Cargo.lock pins for the `wasm-bindgen` library
-    # (0.2.126 today; nixpkgs' default is newer). Pinning it here means a local
-    # `trunk build` uses this binary instead of fetching an unpinned one from GitHub.
-    # The versioned alias must move with Cargo.lock: `cargo update -p wasm-bindgen`
-    # requires changing it here (and in nix/pipeline/pipeline.nix) or trunk starts
-    # downloading again.
-    wasm-bindgen-cli_0_2_126
-  ];
+  config = lib.mkIf config.toolset.web {
+    packages = with pkgs; [
+      cargo-leptos
+      trunk
+      tailwindcss_4
+      # Trunk downloads wasm-bindgen when a binary of the right version is not on PATH —
+      # the version it wants is the one Cargo.lock pins for the `wasm-bindgen` library
+      # (0.2.126 today; nixpkgs' default is newer). Pinning it here means a local
+      # `trunk build` uses this binary instead of fetching an unpinned one from GitHub.
+      # The versioned alias must move with Cargo.lock: `cargo update -p wasm-bindgen`
+      # requires changing it here (and in nix/pipeline/pipeline.nix) or trunk starts
+      # downloading again.
+      wasm-bindgen-cli_0_2_126
+    ];
 
-  processes = webProcesses;
+    processes = lib.mkIf config.toolset.processes webProcesses;
+  };
 }

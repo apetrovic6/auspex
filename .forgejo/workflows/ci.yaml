@@ -4,9 +4,16 @@
 #
 #   ci-pure    — derivation stages (`devenv build outputs.ci-<stage>`), which share one
 #                evaluation of devenv and one set of cargo artifacts.
-#   ci-impure  — host steps (`devenv shell -- just <recipe>`) for wire compatibility, the
-#                advisory database and the template round trips. Each needs `.git` history or
-#                the network.
+#   ci-impure  — host steps (`devenv --profile ci-impure shell -- just <recipe>`) for wire
+#                compatibility, the advisory database and the cross check. Each needs `.git`
+#                history or the network.
+#
+# Each host step names the ci-impure profile (nix/profiles.nix), never the bare `devenv shell`.
+# The bare shell is the developer's: 18.8 GiB with Android Studio, the emulator and its system
+# image, the SDK and NDK, and the desktop, web and `devenv up` stacks, none of which auspex's
+# steps run. The profile is 5.8 GiB of it (measured in AUS-50). `cargo xtask check` refuses a
+# bare `devenv shell` step here or in advisories.yaml, or one naming a profile nix/profiles.nix
+# doesn't define.
 #
 # Runner prerequisites, all provided via hostPackages on the NixOS runners:
 # `nix`, `devenv`, `git`, `bash`, coreutils, `cargo`/`rustc`, `cacert`. Four runners
@@ -62,17 +69,29 @@ jobs:
           # `buf breaking` compares against a base ref in git history.
           fetch-depth: 0
 
+      # The developer's shell, evaluated. Every other host step enters a profile, and ci-pure
+      # builds only `outputs`, so without this step no push job would evaluate plain
+      # `devenv shell`. What the profile switches off (Android Studio, the emulator and its
+      # system image, the language servers, the desktop, web and `devenv up` stacks) would then
+      # break only on developers' machines, the morning after the merge. It catches evaluation
+      # breaks only: a renamed or dropped package, a missing system image for a bumped API, a
+      # typo in a module. It downloads nothing and takes seconds. A substitution or fetch failure
+      # in what the profile leaves out surfaces only where the plain shell is realised, which no
+      # CI job does any more (advisories.yaml enters the profile too): on a developer's machine.
+      - name: developer shell evaluates
+        run: devenv eval shell.drvPath
+
       - name: proto breaking
-        run: devenv shell -- just proto::breaking
+        run: devenv --profile ci-impure shell -- just proto::breaking
 
       - name: deny
-        run: devenv shell -- just deny
+        run: devenv --profile ci-impure shell -- just deny
 
       # The flake builds auspex for aarch64-linux and both darwins; ci-pure builds x86_64-linux.
       # This type-checks the shipped code for the other three without building their
       # derivations (the cost: no cache, the crates of those targets are fetched here).
       - name: cross check
-        run: devenv shell -- just cross::check
+        run: devenv --profile ci-impure shell -- just cross::check
 
       # Publishing (decision 5). The template never pushes its own images: every push proves the
       # archive parses and carries its contract, which ci-pure does as `<svc>-image-validate`.
@@ -86,4 +105,4 @@ jobs:
         env:
           HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
-        run: devenv shell -- just publish::push
+        run: devenv --profile ci-impure shell -- just publish::push

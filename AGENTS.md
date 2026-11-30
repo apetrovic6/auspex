@@ -125,6 +125,38 @@ variables, `buf` and its plugins, `trunk` and `boltffi` are configured as well; 
 the ones that fail *confusingly* rather than obviously, which is why this entry used to
 name only them.
 
+**CI enters a profile of the shell, not the shell, so a new tool has to be placed.** Plain
+`devenv shell` is the developer's environment, and the profiles don't change it. Each CI host
+step, the nightly's included, runs `devenv --profile ci-impure shell`, which turns off switches
+that `nix/profiles.nix` declares and each `nix/` module gates its own contribution on (Android,
+desktop, web, `devenv up`, the proto plugins, the language servers: 13 GiB nobody's step uses).
+`cargo xtask check` refuses a bare `devenv shell` step in `ci.yaml` or `advisories.yaml`. How to
+decide where a new tool goes:
+- **A CI job that enters the shell runs it:** put it in the base, behind no switch. Trace the
+  recipe the step runs before you decide it doesn't. If it's missing from the profile, the step
+  fails with `command not found` on the runner, and locally everything passes.
+- **Only a person at a keyboard uses it** (an IDE, an emulator, a language server, a debugger):
+  put it behind `toolset.interactive`.
+- **It belongs to one platform or to `devenv up`:** put it behind that concern's switch
+  (`android`, `desktop`, `web`, `processes`, `protoPlugins`) in that concern's module. Add a
+  switch only for a concern a CI job can do without.
+
+**Keep the profiles in sync with what the steps run.** A new host step, or a recipe a step
+reaches that calls a new tool, is checked against `ci-impure` by running it there: `devenv
+--profile ci-impure shell -- just <recipe>`, from a terminal outside the dev shell (a profile
+entered from inside it inherits the dev shell's PATH, and finds what it lacks). `just pipeline`
+does that for every host step. A profile can't remove a list entry, only override an option, so
+"leave it out of CI" means gating it on a switch, never `lib.mkForce` on `packages`. After a
+change to `nix/`, check that plain `devenv shell` kept its packages, environment and devenv
+tasks: take `devenv eval shell.drvPath` before and after, in the same checkout (switch commits,
+don't compare two worktrees, because the derivation embeds the checkout's directory), and run
+`just compare-shells <before.drv> <after.drv>`. Equal paths are not the test: `DEVENV_TASK_FILE`
+names the tasks' tasks.json, which an edit to `ci:run` changes, and the path moves with it. The
+recipe compares everything else, every task but `ci:run` included. The profiles are only allowed
+to change the CI shells. The template keeps the same files (`nix/profiles.nix` and the gated
+modules); when a template sync touches them, keep auspex's single `ci-impure` profile and the
+nightly's place in it.
+
 **`just proto::generate` runs offline.** The five shell-language plugins that used to
  be remote (and hence rate-limited CI) are now local, built by the dev shell (RT-50).
 

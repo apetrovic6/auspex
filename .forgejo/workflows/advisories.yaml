@@ -1,9 +1,10 @@
 # The checks that need a clock rather than a push.
 #
 # Three acts: the gate with its fix, the pull request the fix allows, and the generated product
-# compiled. Each is a `devenv shell` step on a `nix` runner, and none of them is a derivation —
-# the first two read today's advisory database and the third fetches the CLI from the forge,
-# which are exactly the things a sandbox cannot have.
+# compiled. Each is a `devenv --profile ci-impure shell` step on a `nix` runner (ci.yaml's header
+# says why the profile), and none of them is a derivation — the first two read today's advisory
+# database and the third fetches the CLI from the forge, which are exactly the things a sandbox
+# cannot have.
 #
 # Why a clock at all is the reason this file exists separately from `ci.yaml`: `cargo deny check`
 # on a pull request catches a *new* dependency with a bad licence or a known-vulnerable version.
@@ -76,11 +77,11 @@ jobs:
       #
       # Nothing here needs a cache-busting stamp, and that is a property of the shape rather than
       # luck: a gate whose whole reason for existing is that *the date* moved must never be
-      # answered from a cache. A `devenv shell` step has no cache to answer from — it always runs.
+      # answered from a cache. A shell step has no cache to answer from — it always runs.
       # (A step that ever became a derivation would need one, or it would report the advisories of
       # the first night it ever ran, forever.)
       - name: Advisories, and the bump they allow
-        run: devenv shell -- just deny --fix
+        run: devenv --profile ci-impure shell -- just deny --fix
 
       # The bump becomes a branch and a pull request. The only credential in this file, on the one
       # step that needs it, mapped into `env:` rather than interpolated at the call. An empty
@@ -95,5 +96,5 @@ jobs:
       - name: Open the advisory pull request
         env:
           ADVISORY_PR_TOKEN: ${{ secrets.ADVISORY_PR_TOKEN }}
-        run: devenv shell -- cargo xtask advisory-pr
+        run: devenv --profile ci-impure shell -- cargo xtask advisory-pr
 

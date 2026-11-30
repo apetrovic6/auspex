@@ -208,6 +208,7 @@ pub fn check() -> Result<Report> {
     step!(telemetry_guards_are_bound);
     step!(the_scheduled_checkout_persists_no_credentials);
     step!(the_publish_step_receives_its_secrets);
+    step!(ci_shell_steps_name_a_profile);
     step!(swift_keywords::facet_names_are_legal_swift_identifiers);
     step!(readmes_start_with_a_title);
 
@@ -2798,6 +2799,270 @@ fn the_publish_step_receives_its_secrets(
     }
 }
 
+/// The workflows whose host steps enter a profile, and the file the profiles are defined in.
+/// `ADVISORIES_PATH` is the nightly's, declared above for its checkout check.
+const CI_WORKFLOW_PATH: &str = ".forgejo/workflows/ci.yaml";
+const PROFILES_PATH: &str = "nix/profiles.nix";
+
+/// Every `devenv shell` in the CI workflows names a profile, and `nix/profiles.nix` defines it.
+///
+/// A bare `devenv shell` is the developer's shell, all 18.8 GiB of it: Android Studio, the
+/// emulator and its system image, the SDK and NDK, and the desktop, web and `devenv up` stacks.
+/// auspex has no Android, desktop or web shell, and a runner capped at 2 CPUs and 3–4 GiB would
+/// realise all of it for a step that runs `buf` (AUS-50, porting the template's RT-105). A step
+/// written that way still passes: the shell has everything, so nothing in CI can tell that it
+/// shouldn't have. Only this check can. A profile the file doesn't define fails at the step's
+/// first line, but only on the runner, after the job has queued.
+///
+/// The nightly (`advisories.yaml`) is checked too, unlike the template's: its steps are `deny
+/// --fix` and `advisory-pr`, which the ci-impure profile has every tool for, where the template's
+/// nightly also compiles a generated product (`check-template yes`) that needs the desktop, web
+/// and proto tools the profiles leave out.
+///
+/// The workflow is read by indentation and words rather than parsed as YAML, the way
+/// `step_block` does, because the one thing this needs is each command's `devenv … shell` words.
+/// A command continued with a trailing `\` is joined first, and reported at its first line.
+fn ci_shell_steps_name_a_profile(root: &Path, checked: &mut usize, problems: &mut Vec<String>) {
+    let defined = std::fs::read_to_string(root.join(PROFILES_PATH))
+        .map(|text| defined_profiles(&text))
+        .unwrap_or_default();
+    for path in [CI_WORKFLOW_PATH, ADVISORIES_PATH] {
+        if let Ok(workflow) = std::fs::read_to_string(root.join(path)) {
+            workflow_shell_steps_name_a_profile(path, &workflow, &defined, checked, problems);
+        }
+    }
+}
+
+/// [`ci_shell_steps_name_a_profile`] for one workflow, `path` being where its text came from.
+fn workflow_shell_steps_name_a_profile(
+    path: &str,
+    workflow: &str,
+    defined: &BTreeSet<String>,
+    checked: &mut usize,
+    problems: &mut Vec<String>,
+) {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut number = 0;
+    while number < lines.len() {
+        let first = number;
+        let mut command = lines[number].trim().to_owned();
+        number += 1;
+        if command.starts_with('#') {
+            continue;
+        }
+        // `devenv \` on one line and `shell -- …` on the next is one command.
+        while let Some(head) = command.strip_suffix('\\') {
+            command = head.to_owned();
+            if let Some(next) = lines.get(number) {
+                command.push(' ');
+                command.push_str(next.trim());
+                number += 1;
+            } else {
+                break;
+            }
+        }
+        let at = format!("{path}:{}", first + 1);
+        for entry in devenv_shell_entries(&command) {
+            *checked += 1;
+            let subcommand = entry.subcommand;
+            if entry.profiles.is_empty() {
+                problems.push(format!(
+                    "{at}: `devenv {subcommand}` without a profile realises the developer's \
+                     whole shell (Android Studio, the emulator, the SDK and NDK, the desktop and \
+                     web stacks, ≈18.8 GiB) on a 2-CPU runner. Name the job's profile: \
+                     `devenv --profile <name> {subcommand} …`, with <name> one of \
+                     {PROFILES_PATH}'s ({})",
+                    listed(defined)
+                ));
+            }
+            for profile in entry.profiles {
+                if !defined.contains(&profile) {
+                    problems.push(format!(
+                        "{at}: `--profile {profile}` names a profile {PROFILES_PATH} does not \
+                         define (it defines {}), so the step fails on the runner before its \
+                         first command",
+                        listed(defined)
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The profiles a `profiles.nix` defines: every `profiles.<name>.…` or `profiles.<name> =`.
+///
+/// `profiles.hostname` and `profiles.user` are devenv's automatic tiers, not names `--profile`
+/// takes, so they aren't counted.
+fn defined_profiles(text: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("profiles.") {
+            // An option path starts a word. `nix/profiles.nix.` in a description does not.
+            let starts_word = rest[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_')));
+            let after = &rest[at + "profiles.".len()..];
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect();
+            let follows = after[name.len()..].trim_start();
+            if starts_word
+                && !name.is_empty()
+                && !matches!(name.as_str(), "hostname" | "user")
+                && (follows.starts_with('.') || follows.starts_with('='))
+            {
+                names.insert(name.clone());
+            }
+            rest = &after[name.len()..];
+        }
+    }
+    names
+}
+
+/// One devenv invocation that realises the shell: its subcommand and the profiles it names.
+struct ShellEntry {
+    subcommand: String,
+    profiles: Vec<String>,
+}
+
+/// The devenv subcommands that build and enter the shell, so realise every package in it.
+/// `tasks` runs each task inside the shell's environment, `test` runs `enterTest` there, and
+/// `up` and `processes` start `devenv up`'s processes from it. `build`, `eval` and the rest
+/// evaluate or build what they are given and are not shell steps.
+const SHELL_SUBCOMMANDS: &[&str] = &["shell", "test", "tasks", "up", "processes"];
+
+/// Every other devenv 2.4 subcommand: reaching one ends the invocation, and it isn't checked.
+const OTHER_SUBCOMMANDS: &[&str] = &[
+    "user-config",
+    "init",
+    "generate",
+    "update",
+    "search",
+    "info",
+    "down",
+    "container",
+    "inputs",
+    "machines",
+    "changelogs",
+    "repl",
+    "gc",
+    "build",
+    "eval",
+    "direnvrc",
+    "version",
+    "mcp",
+    "lsp",
+    "hook",
+    "allow",
+    "revoke",
+    "help",
+];
+
+/// Every devenv invocation in one command that realises the shell, with the profiles it names.
+///
+/// Each `devenv` word is a separate invocation, so `devenv build … && devenv shell -- …` yields
+/// the second. A word counts when it is `devenv` after any leading `$(`, backtick or quote, so
+/// `X="$(devenv shell -- …)"` counts too. devenv takes `--profile <name>`, `--profile=<name>`
+/// and `-P <name>` anywhere before the subcommand, and more than one of them. The values of the
+/// other global options are skipped by arity (`-O`/`--option`, `-o`/`--override-input` and
+/// `--nix-option` take two), so a value spelled like a subcommand is not read as one. A word
+/// that is neither a known option, its value nor a known subcommand is skipped too, which errs
+/// towards finding the subcommand. A shell separator (`&&`, `||`, `;`, `|`, `)`) ends the
+/// invocation, so `command -v devenv && …` names no subcommand and is not a shell.
+fn devenv_shell_entries(command: &str) -> Vec<ShellEntry> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let mut entries = Vec::new();
+    for (start, word) in words.iter().enumerate() {
+        let bare = word.rsplit(['(', '`']).next().unwrap_or(word);
+        if bare.trim_matches(['\'', '"']) != "devenv" {
+            continue;
+        }
+        if let Some(entry) = devenv_shell_entry(&words[start + 1..]) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+/// The words after one `devenv`, read up to its subcommand.
+fn devenv_shell_entry(words: &[&str]) -> Option<ShellEntry> {
+    let unquote = |word: &str| word.trim_matches(['\'', '"']).to_owned();
+    let mut profiles = Vec::new();
+    let mut at = 0;
+    while at < words.len() {
+        let word = words[at].trim_matches(['\'', '"']);
+        if matches!(word, "&&" | "||" | ";" | "|" | ")") || word.ends_with([';', ')']) {
+            return None;
+        }
+        if SHELL_SUBCOMMANDS.contains(&word) {
+            return Some(ShellEntry {
+                subcommand: word.to_owned(),
+                profiles,
+            });
+        }
+        if OTHER_SUBCOMMANDS.contains(&word) {
+            return None;
+        }
+        at += match word {
+            "--profile" | "-P" => {
+                if let Some(name) = words.get(at + 1) {
+                    profiles.push(unquote(name));
+                }
+                2
+            }
+            "-O" | "--option" | "-o" | "--override-input" | "--nix-option" => 3,
+            "-j"
+            | "--max-jobs"
+            | "-u"
+            | "--cores"
+            | "-s"
+            | "--system"
+            | "--from"
+            | "--shell"
+            | "--user-config"
+            | "--secretspec-provider"
+            | "--secretspec-profile" => 2,
+            // `--clean` takes an optional comma-separated list.
+            "-c" | "--clean" => match words.get(at + 1) {
+                Some(next)
+                    if !next.starts_with('-')
+                        && !SHELL_SUBCOMMANDS.contains(next)
+                        && !OTHER_SUBCOMMANDS.contains(next) =>
+                {
+                    2
+                }
+                _ => 1,
+            },
+            _ => {
+                if let Some(name) = word.strip_prefix("--profile=") {
+                    profiles.push(unquote(name));
+                }
+                1
+            }
+        };
+    }
+    None
+}
+
+fn listed(names: &BTreeSet<String>) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// One `- name: <name>` step, from its line up to the next sibling step.
 ///
 /// Indentation, not a YAML parser: a step's keys and its `env:` block are indented further than
@@ -4087,5 +4352,187 @@ mod reserved_suffix_tests {
         // turn that into a finding about a reserved suffix.
         let unrenderable = tree(&[("demo.toml", "[application]\nport = __port__\n")]);
         assert_eq!(problems(unrenderable.path()), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod ci_profile_tests {
+    use super::*;
+
+    const PROFILES: &str = "{lib, ...}: {\n  options.toolset.web = lib.mkOption {description = \"see nix/profiles.nix.\";};\n  # profiles.commented.module = {};\n  config.profiles.ci-impure.module.toolset = {};\n  config.profiles.ci-android = {module = {};};\n  config.profiles.hostname.box.module = {};\n}\n";
+
+    fn problems(workflow: &str, profiles: Option<&str>) -> (usize, Vec<String>) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::create_dir_all(dir.path().join(".forgejo/workflows")).expect("workflows dir");
+        std::fs::write(dir.path().join(CI_WORKFLOW_PATH), workflow).expect("write ci.yaml");
+        if let Some(profiles) = profiles {
+            std::fs::create_dir_all(dir.path().join("nix")).expect("nix dir");
+            std::fs::write(dir.path().join(PROFILES_PATH), profiles).expect("write profiles.nix");
+        }
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        ci_shell_steps_name_a_profile(dir.path(), &mut checked, &mut problems);
+        (checked, problems)
+    }
+
+    #[test]
+    fn the_profiles_nix_defines_are_read_and_nothing_else() {
+        let names: Vec<String> = defined_profiles(PROFILES).into_iter().collect();
+        assert_eq!(names, ["ci-android", "ci-impure"]);
+    }
+
+    #[test]
+    fn steps_that_name_a_defined_profile_pass() {
+        let workflow = "jobs:\n  ci-impure:\n    steps:\n      - run: devenv --profile ci-impure shell -- just deny\n      - run: X=1 devenv -P ci-android shell -- just a\n      - run: |\n          set -e\n          devenv --profile=ci-impure shell -- just b\n";
+        let (checked, problems) = problems(workflow, Some(PROFILES));
+        assert_eq!(checked, 3, "every shell step is counted");
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn a_bare_shell_step_is_refused_with_the_line() {
+        let workflow = "jobs:\n  ci-impure:\n    steps:\n      - run: devenv shell -- just deny\n";
+        let (_, problems) = problems(workflow, Some(PROFILES));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with(".forgejo/workflows/ci.yaml:4:"),
+            "{}",
+            problems[0]
+        );
+        assert!(
+            problems[0].contains("ci-android, ci-impure"),
+            "{}",
+            problems[0]
+        );
+    }
+
+    #[test]
+    fn a_profile_the_file_does_not_define_is_refused() {
+        let workflow = "      - run: devenv --profile ci-typo shell -- just deny\n";
+        let (_, found) = problems(workflow, Some(PROFILES));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`--profile ci-typo`"), "{}", found[0]);
+
+        // With no profiles.nix at all, every named profile is undefined.
+        let (_, found) = problems(workflow, None);
+        assert!(found[0].contains("it defines none"), "{}", found[0]);
+    }
+
+    #[test]
+    fn builds_evals_and_comments_are_not_shell_steps() {
+        let workflow = "# devenv shell -- just deny\n      - run: devenv build outputs.ci-pure\n      - run: GEN=\"$(devenv build outputs.x | jq -r .)\"\n      - run: devenv eval shell.drvPath\n      - run: command -v devenv && echo ok\n";
+        let (checked, problems) = problems(workflow, Some(PROFILES));
+        assert_eq!((checked, problems.len()), (0, 0), "{problems:?}");
+    }
+
+    #[test]
+    fn every_devenv_on_a_line_is_read() {
+        let workflow = "      - run: devenv build outputs.x && devenv shell -- just deny\n";
+        let (checked, found) = problems(workflow, Some(PROFILES));
+        assert_eq!((checked, found.len()), (1, 1), "{found:?}");
+        assert!(
+            found[0].contains("`devenv shell` without a profile"),
+            "{}",
+            found[0]
+        );
+
+        // Two shells on one line are two checks, and only the bare one is refused.
+        let workflow = "      - run: devenv -P ci-impure shell -- a; X=\"$(devenv shell -- b)\"\n";
+        let (checked, found) = problems(workflow, Some(PROFILES));
+        assert_eq!((checked, found.len()), (2, 1), "{found:?}");
+    }
+
+    #[test]
+    fn a_continued_command_is_joined_and_reported_at_its_first_line() {
+        let bare = "      - run: |\n          set -e\n          devenv \\\n            shell -- just deny\n";
+        let (checked, found) = problems(bare, Some(PROFILES));
+        assert_eq!((checked, found.len()), (1, 1), "{found:?}");
+        assert!(
+            found[0].starts_with(".forgejo/workflows/ci.yaml:3:"),
+            "{}",
+            found[0]
+        );
+
+        let named = "      - run: |\n          devenv --profile \\\n            ci-impure \\\n            shell -- just deny\n";
+        let (checked, found) = problems(named, Some(PROFILES));
+        assert_eq!((checked, found.len()), (1, 0), "{found:?}");
+    }
+
+    #[test]
+    fn the_two_values_of_an_option_are_skipped() {
+        // `-O` takes `<OPTION:TYPE> <VALUE>`; `true` was once read as the subcommand.
+        let bare = "      - run: devenv -O languages.rust.enable:bool true shell -- just deny\n";
+        let (checked, found) = problems(bare, Some(PROFILES));
+        assert_eq!((checked, found.len()), (1, 1), "{found:?}");
+
+        // A value spelled like a subcommand is still a value.
+        let named =
+            "      - run: devenv --option x:string shell --profile ci-impure shell -- just deny\n";
+        let (checked, found) = problems(named, Some(PROFILES));
+        assert_eq!((checked, found.len()), (1, 0), "{found:?}");
+        let named =
+            "      - run: devenv --nix-option cores 2 -P ci-impure --clean HOME,PATH shell -- a\n";
+        let (checked, found) = problems(named, Some(PROFILES));
+        assert_eq!((checked, found.len()), (1, 0), "{found:?}");
+    }
+
+    #[test]
+    fn test_tasks_up_and_processes_enter_the_shell() {
+        for subcommand in ["test", "tasks run ci:run", "up", "processes up"] {
+            let bare = format!("      - run: devenv {subcommand}\n");
+            let (checked, found) = problems(&bare, Some(PROFILES));
+            assert_eq!((checked, found.len()), (1, 1), "{subcommand}: {found:?}");
+            let name = subcommand.split(' ').next().unwrap_or_default();
+            assert!(
+                found[0].contains(&format!("`devenv {name}` without")),
+                "{}",
+                found[0]
+            );
+
+            let named = format!("      - run: devenv --profile ci-impure {subcommand}\n");
+            let (checked, found) = problems(&named, Some(PROFILES));
+            assert_eq!((checked, found.len()), (1, 0), "{subcommand}: {found:?}");
+        }
+    }
+
+    /// The nightly's steps are read the same way, and reported under their own file (AUS-50).
+    #[test]
+    fn the_nightly_is_checked_too() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::create_dir_all(dir.path().join(".forgejo/workflows")).expect("workflows dir");
+        std::fs::create_dir_all(dir.path().join("nix")).expect("nix dir");
+        std::fs::write(dir.path().join(PROFILES_PATH), PROFILES).expect("write profiles.nix");
+        std::fs::write(
+            dir.path().join(CI_WORKFLOW_PATH),
+            "      - run: devenv --profile ci-impure shell -- just deny\n",
+        )
+        .expect("write ci.yaml");
+        std::fs::write(
+            dir.path().join(ADVISORIES_PATH),
+            "jobs:\n      - run: devenv shell -- cargo xtask advisory-pr\n",
+        )
+        .expect("write advisories.yaml");
+        let mut checked = 0;
+        let mut found = Vec::new();
+        ci_shell_steps_name_a_profile(dir.path(), &mut checked, &mut found);
+        assert_eq!((checked, found.len()), (2, 1), "{found:?}");
+        assert!(
+            found[0].starts_with(".forgejo/workflows/advisories.yaml:2:"),
+            "{}",
+            found[0]
+        );
+    }
+
+    /// And the real files, so the workflows this repository runs are the ones described.
+    #[test]
+    fn the_workflows_in_this_repository_name_a_defined_profile() {
+        let mut checked = 0;
+        let mut found = Vec::new();
+        ci_shell_steps_name_a_profile(&crate::repo::root(), &mut checked, &mut found);
+        assert!(found.is_empty(), "{found:?}");
+        assert!(
+            checked >= 6,
+            "ci.yaml's four host steps and the nightly's two: {checked}"
+        );
     }
 }

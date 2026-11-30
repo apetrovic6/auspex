@@ -5,6 +5,10 @@
 # `services/<name>/config/<name>.local.toml` names the development database, role and port
 # (the base `<name>.toml` carries the pool size only, so a deployment can supply a URL), and
 # each service under `services/` becomes a `devenv up` process.
+#
+# Behind `toolset.processes` (nix/profiles.nix). Nothing here starts outside `devenv up`, but
+# devenv realises every process's closure at shell entry, so a CI shell would carry postgres
+# for nothing.
 {
   pkgs,
   lib,
@@ -41,7 +45,7 @@
 in {
   # https://devenv.sh/services/
   services.postgres = {
-    enable = dbServices != [ ];
+    enable = config.toolset.processes && dbServices != [ ];
     package = pkgs.postgresql_17;
     # TCP rather than the unix socket devenv defaults to: it is what the deployed service
     # will use, so local and production differ in the host, not in the transport.
@@ -50,8 +54,8 @@ in {
     inherit initialDatabases initialScript;
   };
 
-  processes = lib.listToAttrs (map (s: {
+  processes = lib.mkIf config.toolset.processes (lib.listToAttrs (map (s: {
     name = s.name;
     value = serviceProcess s;
-  }) discovery.services);
+  }) discovery.services));
 }
