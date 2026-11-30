@@ -72,8 +72,13 @@ devenv build outputs.ci-test               # or one stage; nix/ci.nix is the lis
 ```
 
 `just pipeline` runs `devenv tasks run ci:run`, which is what `.forgejo/workflows/ci.yaml`
-runs: every derivation stage in one `devenv build`, then the host steps. So a green
-`just pipeline` and a green push mean the same thing.
+runs: every derivation stage in one `devenv build`, then the host steps, each inside the
+profile its CI job enters (`ci-impure`; `nix/profiles.nix`). So a green `just pipeline` and a
+green push mean the same thing, including for a tool the profile leaves out. To rerun one host
+step the way CI does, run `devenv --profile ci-impure shell -- just <recipe>` from a terminal
+outside the dev shell. Entered from inside it, the profile inherits the dev shell's PATH, and a
+tool the profile lacks is still found. After a change to `nix/`, `just compare-shells
+<before.drv> <after.drv>` says whether plain `devenv shell` changed (AGENTS.md says how).
 
 A stage is a derivation unless it needs something a sandbox cannot have — `.git` history,
 today's advisory database, or a network install at run time. Derivations are cached in the
