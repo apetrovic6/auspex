@@ -185,6 +185,13 @@ local = false
 ci = ["ci-impure"]
 reason = "it compares against a base ref in history, which `just ci` has no opinion about"
 
+# Behavioral recipe tests need git history and buf, like the compatibility check itself.
+[[gate]]
+path = ["proto::breaking-test"]
+local = false
+ci = ["ci-impure"]
+reason = "isolated history regression tests run beside proto::breaking in the impure pipeline"
+
 
 # Spelling. Whole-tree rather than per-crate, and it was in the supply-chain job alone until a
 # misspelling in a doc comment reached CI for the second time: `just ci` did not run it, so a

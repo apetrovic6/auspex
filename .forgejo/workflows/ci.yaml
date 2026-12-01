@@ -1,14 +1,18 @@
-# The CI pipeline, split into two jobs so the derivation stages and the impure host steps
-# run on different runners. auspex is a terminal app with no Android or Apple platform
-# project, so the template's ci-android job was removed (add it back with a platform).
+# The CI pipeline, split into three jobs so the derivation stages, the impure host steps
+# and the heavy Android build run on different runners.
 #
 #   ci-pure    — derivation stages (`devenv build outputs.ci-<stage>`), which share one
 #                evaluation of devenv and one set of cargo artifacts.
 #   ci-impure  — host steps (`devenv --profile ci-impure shell -- just <recipe>`) for wire
 #                compatibility, the advisory database and the cross check. Each needs `.git`
 #                history or the network.
+#   ci-android — Android native libraries and Gradle lint/build/test. The generated tree is a
+#                derivation (`outputs.ci-android-generated`); Gradle runs on the host inside
+#                `devenv --profile ci-android shell` for the SDK and Java. auspex is a terminal
+#                app with no `apps/*/platforms/android`, so today the job logs a skip before it
+#                runs devenv at all, and its platform loops find nothing (the template's RT-75).
 #
-# Each host step names the ci-impure profile (nix/profiles.nix), never the bare `devenv shell`.
+# Each host step names its job's profile (nix/profiles.nix), never the bare `devenv shell`.
 # The bare shell is the developer's: 18.8 GiB with Android Studio, the emulator and its system
 # image, the SDK and NDK, and the desktop, web and `devenv up` stacks, none of which auspex's
 # steps run. The profile is 5.8 GiB of it (measured in AUS-50). `cargo xtask check` refuses a
@@ -71,18 +75,42 @@ jobs:
 
       # The developer's shell, evaluated. Every other host step enters a profile, and ci-pure
       # builds only `outputs`, so without this step no push job would evaluate plain
-      # `devenv shell`. What the profile switches off (Android Studio, the emulator and its
+      # `devenv shell`. What the profiles switch off (Android Studio, the emulator and its
       # system image, the language servers, the desktop, web and `devenv up` stacks) would then
       # break only on developers' machines, the morning after the merge. It catches evaluation
       # breaks only: a renamed or dropped package, a missing system image for a bumped API, a
       # typo in a module. It downloads nothing and takes seconds. A substitution or fetch failure
-      # in what the profile leaves out surfaces only where the plain shell is realised, which no
+      # in what the profiles leave out surfaces only where the plain shell is realised, which no
       # CI job does any more (advisories.yaml enters the profile too): on a developer's machine.
       - name: developer shell evaluates
         run: devenv eval shell.drvPath
 
+      - name: proto breaking regression
+        run: devenv --profile ci-impure shell -- just proto::breaking-test
+
+      # The baseline is the event's, never a local `master` (the template's RT-82): a pull
+      # request compares against `origin/<base_ref>`, a push against the tip it replaced. A
+      # baseline that cannot be resolved fails (`--require-base`) rather than passing unchecked.
+      # A deliberate break passes with a `Proto-Breaking: <reason>` trailer in base..HEAD.
       - name: proto breaking
-        run: devenv --profile ci-impure shell -- just proto::breaking
+        env:
+          PROTO_EVENT: ${{ github.event_name }}
+          PROTO_BASE_REF: ${{ github.base_ref }}
+          PROTO_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$PROTO_EVENT" = pull_request ]; then
+            base="origin/$PROTO_BASE_REF"
+          else
+            base="$PROTO_BEFORE"
+            # A force push can orphan the old tip. Compare that exact contract, not a
+            # merge-base; fetch it explicitly if checkout's full history lacks it.
+            if [ "$base" != 0000000000000000000000000000000000000000 ] \
+                && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$base"
+            fi
+          fi
+          devenv --profile ci-impure shell -- just proto::breaking "$base" --require-base
 
       - name: deny
         run: devenv --profile ci-impure shell -- just deny
@@ -106,3 +134,90 @@ jobs:
           HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
         run: devenv --profile ci-impure shell -- just publish::push
+
+  # Android: the generated tree Gradle compiles against, then Gradle's lint, build and unit
+  # tests. Each Gradle step is its own recipe so a failure names the stage. They run inside
+  # `devenv --profile ci-android shell` for the Android SDK, the NDK and Java: the build
+  # toolchain, without Android Studio, the emulator or a system image.
+  #
+  # With no Android platform project (auspex today) the job realises nothing: the generate step
+  # decides to skip in plain bash, before any `devenv` command, and the three loops after it
+  # match no directory, so no step evaluates or enters a shell. The job fetches the checkout and
+  # nothing else.
+  #
+  # Gradle is configured with `-Xmx2048m` (JVM heap). Measured on the template's runners rather
+  # than estimated: on the tightest cap, 3 GiB, the job's CI slice peaked at 2.69 GB with no OOM
+  # kill. It stays on the generic `nix` label.
+  ci-android:
+    runs-on: nix
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # The generated tree — Kotlin bindings, the four ABIs' native libraries, the C header,
+      # the localized resources — built as a derivation and copied in, rather than generated on
+      # the host. Cross-compiling four ABIs is the most expensive thing this pipeline does
+      # outside a Gradle build, and on a host step it is cold every time because the checkout
+      # dies with the task; as a derivation it is built once per commit and substituted from
+      # the binary cache everywhere else.
+      #
+      # Every app with an Android project, discovered rather than listed, because `gates.toml`
+      # claims these gates for `apps/*`, not for one app. `gates.rs` reads `$app` as a wildcard,
+      # so the loop is what makes the claim checkable.
+      - name: android generate
+        run: |
+          set -euo pipefail
+          # A TUI-only product has no Android derivation. The later platform loops are empty.
+          projects=(apps/*/platforms/android)
+          if [ ! -d "${projects[0]}" ]; then
+            echo 'No Android platforms; skipping Android generation.'
+            exit 0
+          fi
+          # `devenv build` prints JSON — {"outputs.ci-android-generated": "/nix/store/…"} — so
+          # the path is read by key rather than pattern-matched out of the stream.
+          GEN="$(devenv build outputs.ci-android-generated | jq -r '."outputs.ci-android-generated"')"
+          test -n "$GEN" && test "$GEN" != null
+          for project in apps/*/platforms/android; do
+            [ -d "$project" ] || continue
+            app="${project#apps/}"; app="${app%%/*}"
+            # The derivation covers the apps `nix/ci.nix` builds, and its tree is a store hit.
+            # Any other app is generated here, which is slower and still correct; the
+            # alternative is an app whose bindings nothing produces.
+            if [ -d "$GEN/$project/generated" ]; then
+              mkdir -p "$project/generated"
+              # `--no-preserve=mode` is load-bearing rather than tidy: store paths are read-only,
+              # and a plain `cp -r` carries 444 into the checkout, where the next Gradle task
+              # that rewrites a generated file fails on a permission error naming neither the
+              # copy nor the reason.
+              cp -r --no-preserve=mode,ownership "$GEN/$project/generated/." "$project/generated/"
+            else
+              devenv --profile ci-android shell -- just "apps/$app/generate-android"
+            fi
+          done
+
+      - name: android lint
+        run: |
+          set -euo pipefail
+          for project in apps/*/platforms/android; do
+            [ -d "$project" ] || continue
+            app="${project#apps/}"; app="${app%%/*}"
+            devenv --profile ci-android shell -- just "apps/$app/platforms/android/check"
+          done
+
+      - name: android build
+        run: |
+          set -euo pipefail
+          for project in apps/*/platforms/android; do
+            [ -d "$project" ] || continue
+            app="${project#apps/}"; app="${app%%/*}"
+            devenv --profile ci-android shell -- just "apps/$app/platforms/android/build"
+          done
+
+      - name: android test
+        run: |
+          set -euo pipefail
+          for project in apps/*/platforms/android; do
+            [ -d "$project" ] || continue
+            app="${project#apps/}"; app="${app%%/*}"
+            devenv --profile ci-android shell -- just "apps/$app/platforms/android/test"
+          done

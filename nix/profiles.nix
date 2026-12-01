@@ -38,9 +38,11 @@
 # the profile still evaluates without `nix/android.nix`. Deleting that module is AUS-6's question;
 # until then, the `android` switch is what keeps Android out of CI.
 #
-# One profile, not the template's two: auspex has no Android platform project, so it has no
-# ci-android job. A product that adds one also adds the template's `profiles.ci-android` (the
-# `notInCi` set below, with Android on) and its job.
+# Two profiles, as in the template. ci-android is the ci-android job's: today auspex has no
+# Android platform project, so that job skips before any `devenv` command and nothing enters the
+# profile (the template's RT-75). It is defined anyway because the job's steps name it, and
+# `cargo xtask check` refuses a step naming a profile this file doesn't define. Defining a profile
+# realises nothing; only entering it does.
 {
   pkgs,
   lib,
@@ -55,8 +57,8 @@
       inherit description;
     };
 
-  # What no CI host step uses. A set of its own, as in the template, so that a ci-android profile
-  # is this and nothing more.
+  # What no CI host step uses. A set of its own, as in the template, so that the ci-android
+  # profile is this and nothing more.
   notInCi = {
     interactive = false;
     protoPlugins = false;
@@ -108,6 +110,10 @@ in {
       # targets: discovery adds aarch64-linux and both darwins for `cross::check`, no switch owns
       # them, and nix/rust.nix's rule is all or nothing, so this profile has the full toolchain.
       profiles.ci-impure.module.toolset = notInCi // {android = false;};
+
+      # The workflow's ci-android host steps: Gradle and boltffi. Everything Android needs to
+      # build, and nothing a person uses to run what it builds.
+      profiles.ci-android.module.toolset = notInCi;
     }
   ];
 }

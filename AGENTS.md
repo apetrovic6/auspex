@@ -90,6 +90,11 @@ commit that made each one.
   gap. Which methods are public is decided in a test that enumerates the routing table, because
   the default for a method nobody classified must not be "public". ADR 0012 records why,
   including the committed dev token that lost.
+- **Wire breaks need an explicit acknowledgement.** CI checks the PR's `origin/<base>` or
+  the push's previous tip, and fails if that commit is unavailable. An intentional break
+  needs a nonempty `Proto-Breaking: <reason>` commit trailer in `base..HEAD`; buf still runs
+  and prints every finding. A trailer already on the base does not count. See the wire
+  contract section in README.md for first-push and local pipeline behavior.
 - **Entities live in the service that owns them**, not in a shared crate.
   `impl ActiveModelBehavior for ActiveModel` is two foreign types from anywhere else and the
   orphan rule rejects it.

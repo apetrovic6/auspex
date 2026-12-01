@@ -2804,7 +2804,37 @@ fn the_publish_step_receives_its_secrets(
 const CI_WORKFLOW_PATH: &str = ".forgejo/workflows/ci.yaml";
 const PROFILES_PATH: &str = "nix/profiles.nix";
 
-/// Every `devenv shell` in the CI workflows names a profile, and `nix/profiles.nix` defines it.
+/// Which profile each job's devenv steps name: `(workflow, job, profile)`, where a job of `None`
+/// stands for every job in that workflow. A job that isn't listed names no profile, so a step
+/// there may neither enter a shell nor build in one. Today that is `ci-pure`, whose one step is
+/// a profile-less `devenv build outputs.ci-pure`.
+///
+/// Before AUS-39 the only profile was ci-impure, which has Android off, so "every step names a
+/// defined profile" meant "no CI step realises the Android SDK". RT-75 brought back the
+/// ci-android job and its profile (Android on, ≈9 GiB). A ci-impure or nightly step that said
+/// `--profile ci-android` would then pass a check that only asked whether the profile exists.
+/// So the profile is bound to the job here.
+const JOB_PROFILES: &[(&str, Option<&str>, &str)] = &[
+    (CI_WORKFLOW_PATH, Some("ci-impure"), "ci-impure"),
+    (CI_WORKFLOW_PATH, Some("ci-android"), "ci-android"),
+    (ADVISORIES_PATH, None, "ci-impure"),
+];
+
+/// The profile [`JOB_PROFILES`] binds to `job` in the workflow at `path`, if any.
+fn job_profile(path: &str, job: Option<&str>) -> Option<&'static str> {
+    JOB_PROFILES
+        .iter()
+        .find(|(workflow, bound, _)| *workflow == path && (bound.is_none() || *bound == job))
+        .map(|(_, _, profile)| *profile)
+}
+
+/// Every `devenv shell` in the CI workflows names its job's profile, and `nix/profiles.nix`
+/// defines it.
+///
+/// Which profile a job's steps name is [`JOB_PROFILES`]: ci-impure for the ci-impure job and the
+/// nightly, ci-android for the ci-android job, and none anywhere else. A `devenv build` that
+/// names a profile is held to the same table. One with no profile realises no shell and is not
+/// checked.
 ///
 /// A bare `devenv shell` is the developer's shell, all 18.8 GiB of it: Android Studio, the
 /// emulator and its system image, the SDK and NDK, and the desktop, web and `devenv up` stacks.
@@ -2843,11 +2873,24 @@ fn workflow_shell_steps_name_a_profile(
 ) {
     let lines: Vec<&str> = workflow.lines().collect();
     let mut number = 0;
+    // The job a line belongs to: a two-space `name:` line under the top-level `jobs:` key.
+    let mut in_jobs = false;
+    let mut job: Option<String> = None;
     while number < lines.len() {
         let first = number;
-        let mut command = lines[number].trim().to_owned();
+        let raw = lines[number];
+        let mut command = raw.trim().to_owned();
         number += 1;
         if command.starts_with('#') {
+            continue;
+        }
+        if !raw.starts_with(' ') && !command.is_empty() {
+            in_jobs = command == "jobs:";
+            job = None;
+            continue;
+        }
+        if in_jobs && let Some(name) = job_key(raw) {
+            job = Some(name);
             continue;
         }
         // `devenv \` on one line and `shell -- …` on the next is one command.
@@ -2862,31 +2905,75 @@ fn workflow_shell_steps_name_a_profile(
             }
         }
         let at = format!("{path}:{}", first + 1);
+        let expected = job_profile(path, job.as_deref());
+        let job_name = job.as_deref().unwrap_or("(no job)");
         for entry in devenv_shell_entries(&command) {
+            // A profile-less build realises no shell: not a step this check is about.
+            if !entry.enters_shell && entry.profiles.is_empty() {
+                continue;
+            }
             *checked += 1;
             let subcommand = entry.subcommand;
             if entry.profiles.is_empty() {
+                let name = expected.map_or_else(
+                    || {
+                        format!(
+                            "the {job_name} job has no profile in JOB_PROFILES \
+                             (tools/xtask/src/invariants.rs), so move the step to a job that \
+                             has one, or give this job a row there"
+                        )
+                    },
+                    |profile| format!("`devenv --profile {profile} {subcommand} …`"),
+                );
                 problems.push(format!(
                     "{at}: `devenv {subcommand}` without a profile realises the developer's \
                      whole shell (Android Studio, the emulator, the SDK and NDK, the desktop and \
-                     web stacks, ≈18.8 GiB) on a 2-CPU runner. Name the job's profile: \
-                     `devenv --profile <name> {subcommand} …`, with <name> one of \
-                     {PROFILES_PATH}'s ({})",
-                    listed(defined)
+                     web stacks, ≈18.8 GiB) on a 2-CPU runner. Name the job's profile: {name}"
                 ));
             }
             for profile in entry.profiles {
                 if !defined.contains(&profile) {
+                    // One finding for a typo, not two: the job's profile is named in it.
+                    let want = expected.map_or(String::new(), |want| {
+                        format!(". The {job_name} job's steps name `{want}`")
+                    });
                     problems.push(format!(
                         "{at}: `--profile {profile}` names a profile {PROFILES_PATH} does not \
                          define (it defines {}), so the step fails on the runner before its \
-                         first command",
+                         first command{want}",
                         listed(defined)
                     ));
+                    continue;
+                }
+                match expected {
+                    Some(want) if want == profile => {}
+                    Some(want) => problems.push(format!(
+                        "{at}: the {job_name} job's `devenv {subcommand}` names `--profile \
+                         {profile}`, and that job's steps name `{want}` (JOB_PROFILES in \
+                         tools/xtask/src/invariants.rs). Another job's profile realises what \
+                         that job needs on a runner that doesn't: ci-android's is the Android \
+                         SDK and NDK, ≈9 GiB"
+                    )),
+                    None => problems.push(format!(
+                        "{at}: the {job_name} job's `devenv {subcommand}` names `--profile \
+                         {profile}`, and that job has no profile in JOB_PROFILES \
+                         (tools/xtask/src/invariants.rs). Move the step to the job the profile \
+                         belongs to, or give this job a row there"
+                    )),
                 }
             }
         }
     }
+}
+
+/// A job's key under `jobs:`: a line indented exactly two spaces, `<name>:` and nothing after.
+fn job_key(line: &str) -> Option<String> {
+    let name = line.strip_prefix("  ")?.trim_end().strip_suffix(':')?;
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    valid.then(|| name.to_owned())
 }
 
 /// The profiles a `profiles.nix` defines: every `profiles.<name>.…` or `profiles.<name> =`.
@@ -2927,9 +3014,13 @@ fn defined_profiles(text: &str) -> BTreeSet<String> {
 }
 
 /// One devenv invocation that realises the shell: its subcommand and the profiles it names.
+///
+/// `devenv build` is read too (`enters_shell` false), so a build that names a profile can be held
+/// to its job's ([`JOB_PROFILES`]). A build with no profile is not a shell step.
 struct ShellEntry {
     subcommand: String,
     profiles: Vec<String>,
+    enters_shell: bool,
 }
 
 /// The devenv subcommands that build and enter the shell, so realise every package in it.
@@ -2965,7 +3056,8 @@ const OTHER_SUBCOMMANDS: &[&str] = &[
     "help",
 ];
 
-/// Every devenv invocation in one command that realises the shell, with the profiles it names.
+/// Every devenv invocation in one command that realises the shell, or builds, with the profiles
+/// it names.
 ///
 /// Each `devenv` word is a separate invocation, so `devenv build … && devenv shell -- …` yields
 /// the second. A word counts when it is `devenv` after any leading `$(`, backtick or quote, so
@@ -3001,10 +3093,11 @@ fn devenv_shell_entry(words: &[&str]) -> Option<ShellEntry> {
         if matches!(word, "&&" | "||" | ";" | "|" | ")") || word.ends_with([';', ')']) {
             return None;
         }
-        if SHELL_SUBCOMMANDS.contains(&word) {
+        if SHELL_SUBCOMMANDS.contains(&word) || word == "build" {
             return Some(ShellEntry {
                 subcommand: word.to_owned(),
                 profiles,
+                enters_shell: word != "build",
             });
         }
         if OTHER_SUBCOMMANDS.contains(&word) {
@@ -4361,7 +4454,18 @@ mod ci_profile_tests {
 
     const PROFILES: &str = "{lib, ...}: {\n  options.toolset.web = lib.mkOption {description = \"see nix/profiles.nix.\";};\n  # profiles.commented.module = {};\n  config.profiles.ci-impure.module.toolset = {};\n  config.profiles.ci-android = {module = {};};\n  config.profiles.hostname.box.module = {};\n}\n";
 
+    /// The three lines a step snippet is put under when it names no job of its own, so the step
+    /// belongs to ci-impure (whose profile is ci-impure). Line numbers in findings count them.
+    const IN_CI_IMPURE: &str = "jobs:\n  ci-impure:\n    steps:\n";
+
+    /// Runs the check on `workflow` as ci.yaml. A snippet with no `jobs:` line is put
+    /// in the ci-impure job first ([`IN_CI_IMPURE`]).
     fn problems(workflow: &str, profiles: Option<&str>) -> (usize, Vec<String>) {
+        let workflow = if workflow.starts_with("jobs:") || workflow.contains("\njobs:") {
+            workflow.to_owned()
+        } else {
+            format!("{IN_CI_IMPURE}{workflow}")
+        };
         let dir = tempfile::tempdir().expect("a temporary directory");
         std::fs::create_dir_all(dir.path().join(".forgejo/workflows")).expect("workflows dir");
         std::fs::write(dir.path().join(CI_WORKFLOW_PATH), workflow).expect("write ci.yaml");
@@ -4383,9 +4487,9 @@ mod ci_profile_tests {
 
     #[test]
     fn steps_that_name_a_defined_profile_pass() {
-        let workflow = "jobs:\n  ci-impure:\n    steps:\n      - run: devenv --profile ci-impure shell -- just deny\n      - run: X=1 devenv -P ci-android shell -- just a\n      - run: |\n          set -e\n          devenv --profile=ci-impure shell -- just b\n";
+        let workflow = "jobs:\n  ci-impure:\n    steps:\n      - run: devenv --profile ci-impure shell -- just deny\n      - run: X=1 devenv -P ci-impure shell -- just a\n      - run: |\n          set -e\n          devenv --profile=ci-impure shell -- just b\n  ci-android:\n    steps:\n      - run: devenv --profile ci-android shell -- just c\n";
         let (checked, problems) = problems(workflow, Some(PROFILES));
-        assert_eq!(checked, 3, "every shell step is counted");
+        assert_eq!(checked, 4, "every shell step is counted");
         assert!(problems.is_empty(), "{problems:?}");
     }
 
@@ -4400,9 +4504,95 @@ mod ci_profile_tests {
             problems[0]
         );
         assert!(
-            problems[0].contains("ci-android, ci-impure"),
-            "{}",
+            problems[0].contains("`devenv --profile ci-impure shell …`"),
+            "the finding names the job's profile: {}",
             problems[0]
+        );
+    }
+
+    /// The review's repro (AUS-39 F1): ci.yaml's `deny` step in the ci-impure job, switched to
+    /// the ci-android profile. The profile is defined, so only the job binding refuses it.
+    #[test]
+    fn another_jobs_profile_is_refused_naming_the_job_and_its_profile() {
+        let workflow = "name: ci\non:\n  push:\n    branches: [master]\njobs:\n  ci-impure:\n    runs-on: nix\n    steps:\n      - name: deny\n        run: devenv --profile ci-android shell -- just deny\n";
+        let (checked, found) = problems(workflow, Some(PROFILES));
+        assert_eq!((checked, found.len()), (1, 1), "{found:?}");
+        assert!(
+            found[0].starts_with(".forgejo/workflows/ci.yaml:10:"),
+            "{}",
+            found[0]
+        );
+        assert!(
+            found[0].contains("the ci-impure job's `devenv shell` names `--profile ci-android`"),
+            "{}",
+            found[0]
+        );
+        assert!(found[0].contains("name `ci-impure`"), "{}", found[0]);
+
+        // And the other way round: ci-impure in the ci-android job.
+        let workflow = "jobs:\n  ci-android:\n    steps:\n      - run: |\n          for p in x; do\n            devenv --profile ci-impure shell -- just a\n          done\n";
+        let (_, found) = problems(workflow, Some(PROFILES));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("name `ci-android`"), "{}", found[0]);
+    }
+
+    /// A job `JOB_PROFILES` doesn't list names no profile at all: not on a shell, not on a build.
+    #[test]
+    fn a_job_without_a_profile_may_not_name_one() {
+        let workflow = "jobs:\n  ci-pure:\n    steps:\n      - run: devenv build outputs.ci-pure\n      - run: devenv --profile ci-impure shell -- just deny\n      - run: devenv -P ci-android build outputs.x\n";
+        let (checked, found) = problems(workflow, Some(PROFILES));
+        assert_eq!((checked, found.len()), (2, 2), "{found:?}");
+        assert!(
+            found[0].contains("the ci-pure job's `devenv shell` names `--profile ci-impure`")
+                && found[0].contains("no profile in JOB_PROFILES"),
+            "{}",
+            found[0]
+        );
+        assert!(
+            found[1].contains("the ci-pure job's `devenv build` names `--profile ci-android`"),
+            "{}",
+            found[1]
+        );
+
+        // A bare shell there is refused too, and the finding says the job has no profile.
+        let workflow = "jobs:\n  ci-pure:\n    steps:\n      - run: devenv shell -- just deny\n";
+        let (_, found) = problems(workflow, Some(PROFILES));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("the ci-pure job has no profile"),
+            "{}",
+            found[0]
+        );
+    }
+
+    /// The nightly's steps name ci-impure, whatever its job is called.
+    #[test]
+    fn the_nightly_must_name_ci_impure() {
+        assert_eq!(
+            job_profile(ADVISORIES_PATH, Some("advisories")),
+            Some("ci-impure")
+        );
+        assert_eq!(job_profile(ADVISORIES_PATH, None), Some("ci-impure"));
+        assert_eq!(job_profile(CI_WORKFLOW_PATH, Some("ci-pure")), None);
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::create_dir_all(dir.path().join(".forgejo/workflows")).expect("workflows dir");
+        std::fs::create_dir_all(dir.path().join("nix")).expect("nix dir");
+        std::fs::write(dir.path().join(PROFILES_PATH), PROFILES).expect("write profiles.nix");
+        std::fs::write(
+            dir.path().join(ADVISORIES_PATH),
+            "jobs:\n  advisories:\n    steps:\n      - run: devenv --profile ci-android shell -- just deny --fix\n",
+        )
+        .expect("write advisories.yaml");
+        let mut checked = 0;
+        let mut found = Vec::new();
+        ci_shell_steps_name_a_profile(dir.path(), &mut checked, &mut found);
+        assert_eq!((checked, found.len()), (1, 1), "{found:?}");
+        assert!(
+            found[0].starts_with(".forgejo/workflows/advisories.yaml:4:")
+                && found[0].contains("name `ci-impure`"),
+            "{}",
+            found[0]
         );
     }
 
@@ -4412,6 +4602,11 @@ mod ci_profile_tests {
         let (_, found) = problems(workflow, Some(PROFILES));
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("`--profile ci-typo`"), "{}", found[0]);
+        assert!(
+            found[0].contains("The ci-impure job's steps name `ci-impure`"),
+            "one finding, naming the job's profile: {}",
+            found[0]
+        );
 
         // With no profiles.nix at all, every named profile is undefined.
         let (_, found) = problems(workflow, None);
@@ -4448,7 +4643,7 @@ mod ci_profile_tests {
         let (checked, found) = problems(bare, Some(PROFILES));
         assert_eq!((checked, found.len()), (1, 1), "{found:?}");
         assert!(
-            found[0].starts_with(".forgejo/workflows/ci.yaml:3:"),
+            found[0].starts_with(".forgejo/workflows/ci.yaml:6:"),
             "{}",
             found[0]
         );
@@ -4504,7 +4699,7 @@ mod ci_profile_tests {
         std::fs::write(dir.path().join(PROFILES_PATH), PROFILES).expect("write profiles.nix");
         std::fs::write(
             dir.path().join(CI_WORKFLOW_PATH),
-            "      - run: devenv --profile ci-impure shell -- just deny\n",
+            "jobs:\n  ci-impure:\n    steps:\n      - run: devenv --profile ci-impure shell -- just deny\n",
         )
         .expect("write ci.yaml");
         std::fs::write(
@@ -4523,7 +4718,8 @@ mod ci_profile_tests {
         );
     }
 
-    /// And the real files, so the workflows this repository runs are the ones described.
+    /// And the real files, so the workflows this repository runs are the ones described: each
+    /// step names a defined profile, and the one its job is bound to.
     #[test]
     fn the_workflows_in_this_repository_name_a_defined_profile() {
         let mut checked = 0;
@@ -4531,8 +4727,9 @@ mod ci_profile_tests {
         ci_shell_steps_name_a_profile(&crate::repo::root(), &mut checked, &mut found);
         assert!(found.is_empty(), "{found:?}");
         assert!(
-            checked >= 6,
-            "ci.yaml's four host steps and the nightly's two: {checked}"
+            checked >= 11,
+            "ci.yaml's five ci-impure host steps, ci-android's four and the nightly's two: \
+             {checked}"
         );
     }
 }

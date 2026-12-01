@@ -118,6 +118,26 @@ The generated code is committed, so a plain `cargo build` needs no buf, no proto
 network. `proto::check` runs as part of `just ci`, comparing a fresh generation against
 the current output, so the committed copy cannot drift.
 
+`proto::breaking [base] [--require-base]` defaults to local `master`. Missing bases warn
+locally but fail when `CI`, `GITHUB_ACTIONS`, or `FORGEJO_ACTIONS` is set (even empty), or
+with `--require-base`. A base before `proto/` existed passes as the first contract.
+CI retains `fetch-depth: 0`: PRs use `origin/${{ github.base_ref }}`, not a local branch
+([Forgejo defines `github.base_ref`](https://forgejo.org/docs/latest/user/actions/reference/#forgejo)).
+Pushes use `github.event.before`; the all-zero first-push SHA explicitly skips comparison.
+Force pushes compare with the exact old tip, even if unrelated to HEAD, fetching it by SHA
+if necessary; an unavailable old tip fails rather than silently choosing another baseline.
+`just pipeline` uses `origin/master` strictly; set `PROTO_BASE=<previous-tip>` when running
+it on master to reproduce a landed push rather than comparing master with itself.
+
+For an intentional incompatibility, add a commit trailer separated from the message by
+a blank line: `Proto-Breaking: <reason>`. Only nonempty trailers on commits in `base..HEAD`
+count, so an old acknowledgement cannot excuse a later break. The recipe always runs
+`buf breaking` and prints its findings; only its incompatibility exit (100) can be
+acknowledged, with a loud warning and the recorded reason. Malformed schemas and other
+execution errors still fail. This history-based acknowledgement works with AGit and needs
+no label permissions. `just proto::breaking-test` exercises the recipe with real buf and
+isolated git histories.
+
 ### Running the stack
 
 ```sh
@@ -247,6 +267,16 @@ devenv build outputs.ci-test    # or one stage; nix/ci.nix is the list
 Three jobs, split by what they need so they run in parallel on different runners rather than
 serially on one: `ci-pure` (the derivations), `ci-impure` (history and the advisory database),
 `ci-android` (Gradle). Every runner carries the `nix` label, so no stage depends on one host.
+
+Without `apps/*/platforms/android` (auspex today), `ci-android` logs a generation skip before it
+runs any `devenv` command, and its platform loops do no work; `just pipeline` omits
+`outputs.ci-android-generated` too.
+
+The template CLI's half of that fix arrives with the next move of the template pin (to
+`5dd58a1` or later). `just add` runs the CLI at the pinned `9a40690`, where `just add crux-app`
+restores the `app-gates: generate-android` block in `gates.toml` even with no Android platform,
+and `cargo xtask check` then fails. Until the pin moves, empty that block by hand after `just add
+crux-app`, and put it back if the app later gets `just add platform-android`.
 
 Because a stage is a derivation, its cache is the binary cache every machine already
 substitutes from — `https://ncps.noosphere.uk` — rather than a directory on whichever runner

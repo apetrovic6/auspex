@@ -39,6 +39,7 @@
   } // import ./auspex/platform-args.nix { inherit pkgs lib; system = pkgs.stdenv.hostPlatform.system; });
 
   outputs = result.packages;
+  hasAndroid = result.discovery.androidApps != [ ];
 in {
   inherit outputs;
 
@@ -83,9 +84,10 @@ in {
     # confirmed: this rule with the markers kept did not reproduce it (20 of 20 kept the
     # profile's PATH in RT-106).
     #
-    # The Android loops below have no profile to enter: auspex has no Android platform project
-    # and so no ci-android job (ci.yaml's header), and the loops find nothing. A product that adds
-    # one adds the template's ci-android profile and job, and `in_profile ci-android` here.
+    # The Android steps run in the ci-android profile, as the ci-android job's do. Without an
+    # `apps/*/platforms/android` (auspex today) the task neither builds `ci-android-generated`
+    # (the pipeline doesn't define it then) nor enters that profile: it prints the same skip the
+    # job does, and the loops find nothing (the template's RT-75).
     exec = ''
       set -euo pipefail
       cd "''${DEVENV_ROOT:-.}"
@@ -122,19 +124,28 @@ in {
           ' in_profile "$(${pkgs.coreutils}/bin/readlink -f ${lib.getExe pkgs.just})" "$@" </dev/null
       }
       echo '== derivation stages'
-      devenv build outputs.ci-pure outputs.ci-android-generated
+      devenv build outputs.ci-pure ${lib.optionalString hasAndroid "outputs.ci-android-generated"}
       # Already proved by entering this task's shell; kept so the list stays the workflow's.
       echo '== developer shell evaluates'
       devenv eval shell.drvPath
+      echo '== proto breaking regression'
+      in_profile ci-impure just proto::breaking-test
       echo '== proto breaking'
-      in_profile ci-impure just proto::breaking
+      # Local development compares the branch with origin/master, never a possibly absent
+      # local master. On master use PROTO_BASE=<previous-tip> to check a landed push.
+      in_profile ci-impure just proto::breaking "''${PROTO_BASE:-origin/master}" --require-base
       echo '== deny'
       in_profile ci-impure just deny
       echo '== cross check'
       in_profile ci-impure just cross::check
       echo '== android generated tree'
-      gen=$(devenv build outputs.ci-android-generated \
-        | ${lib.getExe pkgs.jq} -r '."outputs.ci-android-generated"')
+      ${lib.optionalString hasAndroid ''
+        gen=$(devenv build outputs.ci-android-generated \
+          | ${lib.getExe pkgs.jq} -r '."outputs.ci-android-generated"')
+      ''}
+      ${lib.optionalString (!hasAndroid) ''
+        echo 'No Android platforms; skipping Android generation.'
+      ''}
       for project in apps/*/platforms/android; do
         [ -d "$project" ] || continue
         app="''${project#apps/}"; app="''${app%%/*}"
@@ -142,26 +153,26 @@ in {
           mkdir -p "$project/generated"
           cp -r --no-preserve=mode,ownership "$gen/$project/generated/." "$project/generated/"
         else
-          just "apps/$app/generate-android"
+          in_profile ci-android just "apps/$app/generate-android"
         fi
       done
       echo '== android lint'
       for project in apps/*/platforms/android; do
         [ -d "$project" ] || continue
         app="''${project#apps/}"; app="''${app%%/*}"
-        just "apps/$app/platforms/android/check"
+        in_profile ci-android just "apps/$app/platforms/android/check"
       done
       echo '== android build'
       for project in apps/*/platforms/android; do
         [ -d "$project" ] || continue
         app="''${project#apps/}"; app="''${app%%/*}"
-        just "apps/$app/platforms/android/build"
+        in_profile ci-android just "apps/$app/platforms/android/build"
       done
       echo '== android test'
       for project in apps/*/platforms/android; do
         [ -d "$project" ] || continue
         app="''${project#apps/}"; app="''${app%%/*}"
-        just "apps/$app/platforms/android/test"
+        in_profile ci-android just "apps/$app/platforms/android/test"
       done
     '';
   };

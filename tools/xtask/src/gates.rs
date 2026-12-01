@@ -139,21 +139,20 @@ const DERIVATION_GATES: &[(&str, &[&str])] = &[
     ("ci-android-generated", &[]),
 ];
 
-/// [`DERIVATION_GATES`], minus the template-only stages a product's pipeline does not have.
+/// [`DERIVATION_GATES`], minus stages absent from this repository's pipeline.
 ///
 /// `check-archetypes` is a template-only stage (stripped from a product's `nix/ci.nix` along
 /// with its recipe and its gate entry), so a product's `ci-pure` must not claim it: the mapping
 /// is checked against the recipe graph, and in a product that recipe is not there.
-fn derivation_gates(
-    is_product: bool,
-    android_apps: bool,
-) -> Vec<(&'static str, Vec<&'static str>)> {
+fn derivation_gates(root: &Path) -> Vec<(&'static str, Vec<&'static str>)> {
+    let is_product = repo::is_product(root);
+    // Mirror discovery.nix: immediate apps with an existing platforms/android path.
+    let has_android = repo::expand(root, "apps/*")
+        .iter()
+        .any(|app| app.is_dir() && app.join("platforms/android").exists());
     DERIVATION_GATES
         .iter()
-        // `ci-android-generated` exists only when some app has an Android project: the pipeline
-        // enables it on exactly that condition (`disc.androidApps != [ ]`), so a TUI-only product
-        // has no such stage for a workflow to build.
-        .filter(|(stage, _)| android_apps || *stage != "ci-android-generated")
+        .filter(|(stage, _)| *stage != "ci-android-generated" || has_android)
         .map(|(stage, gates)| {
             let gates = gates
                 .iter()
@@ -1604,8 +1603,8 @@ fn nix_workflow(root: &Path, workflow_path: &str, problems: &mut Vec<String>) ->
 /// caught by the first finding, a host step by the closure mismatch in [`assert_claim`] (the
 /// entry's `ci` list still names the job, and the job no longer reaches the recipe).
 ///
-/// The argument list is the closure's inputs plus the two reporting accumulators; `is_product`
-/// only changes which derivation stages exist (see [`derivation_gates`]).
+/// The argument list is the closure's inputs plus the two reporting accumulators; `root`
+/// determines which derivation stages exist (see [`derivation_gates`]).
 #[allow(clippy::too_many_arguments)]
 fn nix_ci_reach(
     graph: &Graph,
@@ -1613,18 +1612,18 @@ fn nix_ci_reach(
     root_file: usize,
     terminal: &BTreeSet<usize>,
     claimed: &BTreeMap<usize, Vec<usize>>,
-    is_product: bool,
-    android_apps: bool,
+    root: &Path,
     checked: &mut usize,
     problems: &mut Vec<String>,
 ) -> BTreeMap<String, BTreeSet<usize>> {
+    let stages = derivation_gates(root);
     let built: BTreeSet<&str> = workflows
         .iter()
         .flat_map(|(_, wf)| wf.all_derivations())
         .collect();
 
     // Every stage the mapping knows about must be built by some step, somewhere.
-    for (stage, gates) in derivation_gates(is_product, android_apps) {
+    for (stage, gates) in &stages {
         *checked += 1;
         if !built.contains(stage) {
             problems.push(format!(
@@ -1651,8 +1650,8 @@ fn nix_ci_reach(
     // so without this a manifest entry for any of them could be deleted and nothing would
     // notice, which is the exact hole the fifth direction of ADR 0022 was added to close.
     // Measured: deleting the `typos` entry passed the check before this was restored.
-    for (stage, gates) in derivation_gates(is_product, android_apps) {
-        for gate in &gates {
+    for (stage, gates) in &stages {
+        for gate in gates {
             *checked += 1;
             let found = graph.matching(gate);
             if found.is_empty() {
@@ -1687,6 +1686,15 @@ fn nix_ci_reach(
     let mut job_reach: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for (path, workflow) in workflows {
         for job in workflow.jobs() {
+            // This job's app steps all iterate platforms/android. With no platform its
+            // generation step exits green before building, and the remaining loops are empty.
+            if job == "ci-android"
+                && !stages
+                    .iter()
+                    .any(|(stage, _)| *stage == "ci-android-generated")
+            {
+                continue;
+            }
             let mut seeds: Vec<usize> = Vec::new();
 
             for recipe in workflow.just_recipes.get(job).into_iter().flatten() {
@@ -1723,10 +1731,7 @@ fn nix_ci_reach(
 
             // The stages this job builds, through the recipes they stand in for.
             for stage in workflow.derivations.get(job).into_iter().flatten() {
-                for (_, gates) in derivation_gates(is_product, android_apps)
-                    .iter()
-                    .filter(|(name, _)| *name == stage)
-                {
+                for (_, gates) in stages.iter().filter(|(name, _)| *name == stage) {
                     for gate in gates {
                         seeds.extend(graph.matching(gate));
                     }
@@ -1799,15 +1804,7 @@ pub fn check(root: &Path, checked: &mut usize, problems: &mut Vec<String>) -> Re
         .map(|path| (*path, nix_workflow(root, path, problems)))
         .collect();
     let job_reach = nix_ci_reach(
-        &graph,
-        &parsed,
-        root_file,
-        &terminal,
-        &claimed,
-        repo::is_product(root),
-        has_android_apps(root),
-        checked,
-        problems,
+        &graph, &parsed, root_file, &terminal, &claimed, root, checked, problems,
     );
     let local = closure(&graph, &[local_root], &terminal, problems);
 
@@ -1994,11 +1991,39 @@ fn list<T: std::fmt::Display>(items: &BTreeSet<T>) -> String {
         .join(", ")
 }
 
-/// Whether any app has an Android platform project (`apps/*/platforms/android`): the condition
-/// under which the pipeline defines `ci-android-generated` at all.
-fn has_android_apps(root: &std::path::Path) -> bool {
-    std::fs::read_dir(root.join("apps")).is_ok_and(|apps| {
-        apps.flatten()
-            .any(|app| app.path().join("platforms/android").is_dir())
-    })
+#[cfg(test)]
+mod android_tests {
+    use super::*;
+
+    #[test]
+    fn android_stage_tracks_platform_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let android_required = || {
+            derivation_gates(root)
+                .iter()
+                .any(|(stage, _)| *stage == "ci-android-generated")
+        };
+        assert!(
+            !android_required(),
+            "an app-less product has no Android stage"
+        );
+        std::fs::create_dir_all(root.join("apps/notes/shells/tui")).unwrap();
+        assert!(
+            !android_required(),
+            "a TUI shell is not an Android platform"
+        );
+        std::fs::create_dir_all(root.join("apps/notes/platforms/apple")).unwrap();
+        assert!(!android_required(), "Apple does not enable Android");
+        std::fs::create_dir_all(root.join("apps/other/platforms/android")).unwrap();
+        assert!(
+            android_required(),
+            "any app's Android platform requires the stage"
+        );
+        std::fs::remove_dir(root.join("apps/other/platforms/android")).unwrap();
+        assert!(
+            !android_required(),
+            "removing the last platform removes the stage"
+        );
+    }
 }
