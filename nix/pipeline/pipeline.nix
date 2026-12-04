@@ -1111,10 +1111,11 @@ let
         # false green it exists to prevent.
         #
         # `nativeCheckInputs` rather than `nativeBuildInputs`: it is a test-time tool, stdenv
-        # adds it only when `doCheck` runs, and nothing in the build itself spawns git. No other
-        # test in the template needs it (a product's own, such as auspex-effects', run git too: see
-        # `testInputs`) — `repo::tests` and the rename tests write `.git` FILES
-        # as fixtures and never execute git.
+        # adds it only when `doCheck` runs, and nothing in the build itself spawns git. One other
+        # template test runs it for the same reason: xtask's `advisory_pr` tells a shallow clone
+        # from a full one by asking git, against a real `git clone --depth 1` (RT-122), and a
+        # product's own tests (such as auspex-effects') run git too: see `testInputs`. The rest
+        # (`repo::tests`, the rename tests) write `.git` FILES as fixtures and never execute git.
         #
         # A product's own tools come from `testInputs` (the argument above).
         nativeCheckInputs = [ pkgs.git ] ++ testInputs;

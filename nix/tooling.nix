@@ -6,7 +6,7 @@
     just
     python3
 
-    # `cargo xtask advisory-pr` shells out to curl for its two forge calls. Pinned here rather
+    # `cargo xtask advisory-pr` shells out to curl for its forge calls. Pinned here rather
     # than assumed of the host: a runner's PATH carries nix, devenv, git, bash, coreutils,
     # cargo and cacert, and nothing else — so a command that reaches for curl without this line
     # works on a laptop and fails on the runner. See the module documentation in

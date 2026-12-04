@@ -35,6 +35,10 @@ extend-ignore-re = [
     # not `NDKs`, and exempting `ND` outright would disable a rule worth keeping. Bounding the
     # exemption to the whole word is what makes it narrow.
     '\bNDKs\b',
+    # Ticket ids of the homelab's tracker, which this repository's CI depends on (ADR 0023 cites
+    # HOM-32, the trusted-CI dispatcher). typos reads the prefix as a dropped letter, "correcting"
+    # `HOM` to `HOME`. Only the whole id, prefix and number, is exempt; a bare `HOM` is still checked.
+    '\bHOM-[0-9]+\b',
 ]
 
 [default.extend-words]

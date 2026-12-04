@@ -2733,28 +2733,6 @@ fn telemetry_guards_are_bound(root: &Path, checked: &mut usize, problems: &mut V
 /// which credential it writes with.
 const ADVISORIES_PATH: &str = ".forgejo/workflows/advisories.yaml";
 
-/// The scheduled checkout persists no credentials, because that is the workflow that pushes.
-///
-/// `actions/checkout` defaults to `persist-credentials: true`, which records the runner's job
-/// token in the checkout's git config as `http.<server>/.extraheader = AUTHORIZATION: basic
-/// <job token>`, scoped to this repository's server. A header git was handed is sent before any
-/// credential helper is consulted, and `cargo xtask advisory-pr` pushes to that same server URL —
-/// so a persisted one displaces the bot token ADR 0023 specifies. The push then either succeeds
-/// as the job token, which is the credential that record rejects because it can merge and because
-/// every run of every workflow has it, or `master`'s protection refuses it. Both readings end the
-/// same way: the credential the design is about is never the credential used, and the step still
-/// goes green.
-///
-/// Asserted against the file rather than neutralised in the push, because the config belongs to
-/// the checkout and the push cannot name the key the runner wrote — git matches a URL-scoped
-/// `http.<url>.` section against the remote URL, so a `-c` override would have to guess the
-/// spelling. What the push can control it already does (`credential.helper=` and a `GIT_ASKPASS`
-/// script, both in `tools/xtask/src/advisory_pr.rs`); this is the half it cannot.
-///
-/// Only this workflow is checked, and that is the point rather than an omission: it is the only
-/// one that writes. A read-only pipeline has no credential to leak into, and demanding the
-/// setting of a workflow that never pushes would be noise that teaches people to ignore the
-/// finding when it matters.
 /// The publish step maps both registry secrets from the repository's secrets.
 ///
 /// Forgejo Actions does not export secrets into a step's environment unless the workflow maps
@@ -3186,6 +3164,51 @@ fn step_block(text: &str, name: &str) -> Option<String> {
     Some(block)
 }
 
+/// A one-line YAML scalar without its quotes or its trailing comment: `"0"` and `0  # why` are
+/// both `0`. Only what a `with:` value of a checkout step can be — not a YAML parser, which this
+/// file has deliberately done without.
+fn yaml_plain_scalar(raw: &str) -> &str {
+    let raw = raw.trim();
+    for quote in ['"', '\''] {
+        if let Some(rest) = raw.strip_prefix(quote) {
+            return rest.find(quote).map_or(rest, |end| &rest[..end]);
+        }
+    }
+    // A comment starts at a `#` that begins the value or follows whitespace; `a#b` is a value.
+    let bytes = raw.as_bytes();
+    let comment = (0..bytes.len())
+        .find(|&i| bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()));
+    comment.map_or(raw, |i| raw[..i].trim_end())
+}
+
+/// The scheduled checkout persists no credentials and fetches the whole history, because that is
+/// the workflow that pushes.
+///
+/// `actions/checkout` defaults to `persist-credentials: true`, which records the runner's job
+/// token in the checkout's git config as `http.<server>/.extraheader = AUTHORIZATION: basic
+/// <job token>`, scoped to this repository's server. A header git was handed is sent before any
+/// credential helper is consulted, and `cargo xtask advisory-pr` pushes to the bot's fork on that
+/// same server — so a persisted one displaces the bot token ADR 0023 specifies. The push then goes
+/// out as the job token, which is the credential that record rejects because it can merge and
+/// because every run of every workflow has it, whether the forge accepts it or not. Either way the
+/// credential the design is about is never the credential used.
+///
+/// Asserted against the file rather than neutralised in the push, because the config belongs to
+/// the checkout and the push cannot name the key the runner wrote — git matches a URL-scoped
+/// `http.<url>.` section against the remote URL, so a `-c` override would have to guess the
+/// spelling. What the push can control it already does (`credential.helper=` and a `GIT_ASKPASS`
+/// script, both in `tools/xtask/src/advisory_pr.rs`); this is the half it cannot.
+///
+/// `fetch-depth: 0` for the other half of pushing to a fork (RT-122): the checkout's default of one
+/// commit makes the bump's parent a shallow tip, and a fork behind the base lacks it, so the forge
+/// refuses the push (`shallow update not allowed`) on exactly the nights the fork is stale.
+/// `advisory-pr` refuses a shallow checkout at run time; this is the same finding on the push that
+/// introduced it, rather than at 06:17.
+///
+/// Only this workflow is checked, and that is the point rather than an omission: it is the only
+/// one that writes. A read-only pipeline has no credential to leak into, and demanding the
+/// setting of a workflow that never pushes would be noise that teaches people to ignore the
+/// finding when it matters.
 fn the_scheduled_checkout_persists_no_credentials(
     root: &Path,
     checked: &mut usize,
@@ -3226,11 +3249,29 @@ fn the_scheduled_checkout_persists_no_credentials(
         })
         .collect();
 
+    // The value as YAML reads it, so `"0"`, `'false'` and `0  # full history` are the settings
+    // they mean rather than findings: a check that refuses a valid spelling teaches people to
+    // reach for the spelling, not the reason.
+    let setting_of = |name: &str| {
+        block.iter().find_map(|line| {
+            let (key, value) = line.trim().split_once(':')?;
+            (key.trim() == name).then(|| yaml_plain_scalar(value))
+        })
+    };
+
     *checked += 1;
-    let setting = block.iter().find_map(|line| {
-        let (key, value) = line.trim().split_once(':')?;
-        (key.trim() == "persist-credentials").then(|| value.trim())
-    });
+    let depth = setting_of("fetch-depth");
+    if depth != Some("0") {
+        problems.push(format!(
+            "{ADVISORIES_PATH}: the checkout does not set `fetch-depth: 0` (found {depth:?}). \
+             The default fetches one commit, and `cargo xtask advisory-pr` pushes the bump to \
+             the bot's fork: a fork behind this repository lacks the shallow tip the bump sits \
+             on, and the forge refuses the push with `shallow update not allowed` (RT-122)"
+        ));
+    }
+
+    *checked += 1;
+    let setting = setting_of("persist-credentials");
     if setting != Some("false") {
         problems.push(format!(
             "{ADVISORIES_PATH}: the checkout does not set `persist-credentials: false` (found \
@@ -4731,5 +4772,83 @@ mod ci_profile_tests {
             "ci.yaml's five ci-impure host steps, ci-android's four and the nightly's two: \
              {checked}"
         );
+    }
+}
+
+#[cfg(test)]
+mod scheduled_checkout_tests {
+    use super::*;
+
+    /// What the check says about an `advisories.yaml` whose checkout step carries `with`.
+    fn problems(with: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(ADVISORIES_PATH);
+        std::fs::create_dir_all(path.parent().expect("a parent"))
+            .expect("create the workflows dir");
+        let workflow = format!(
+            "jobs:\n  advisories:\n    steps:\n      # why\n      - uses: actions/checkout@v4\n        with:\n{with}      - name: next\n        run: true\n"
+        );
+        std::fs::write(&path, workflow).expect("write the workflow");
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        the_scheduled_checkout_persists_no_credentials(dir.path(), &mut checked, &mut problems);
+        assert_eq!(checked, 3, "fetch-depth, persist-credentials and `with:`");
+        problems
+    }
+
+    #[test]
+    fn the_scheduled_checkout_needs_both_settings() {
+        let both = "          persist-credentials: false\n          fetch-depth: 0\n";
+        assert_eq!(problems(both), Vec::<String>::new());
+
+        let shallow = problems("          persist-credentials: false\n");
+        assert_eq!(shallow.len(), 1, "{shallow:?}");
+        assert!(shallow[0].contains("fetch-depth: 0"), "{shallow:?}");
+
+        let depth_one =
+            problems("          persist-credentials: false\n          fetch-depth: 1\n");
+        assert!(depth_one[0].contains("Some(\"1\")"), "{depth_one:?}");
+
+        let persisted = problems("          fetch-depth: 0\n");
+        assert_eq!(persisted.len(), 1, "{persisted:?}");
+        assert!(
+            persisted[0].contains("persist-credentials: false"),
+            "{persisted:?}"
+        );
+    }
+
+    /// Quoted values and trailing comments are the settings they spell, for both keys, and a
+    /// comment is not mistaken for the value it follows.
+    #[test]
+    fn the_scheduled_checkout_reads_values_as_yaml_does() {
+        for with in [
+            "          persist-credentials: \"false\"\n          fetch-depth: \"0\"\n",
+            "          persist-credentials: 'false'\n          fetch-depth: '0'\n",
+            "          persist-credentials: false  # the job token must not ride along\n          fetch-depth: 0 # full history\n",
+        ] {
+            assert_eq!(problems(with), Vec::<String>::new(), "{with}");
+        }
+        // A commented-out value is no value.
+        let commented =
+            problems("          persist-credentials: false\n          fetch-depth: # 0\n");
+        assert_eq!(commented.len(), 1, "{commented:?}");
+
+        assert_eq!(yaml_plain_scalar(" 0  # why"), "0");
+        assert_eq!(yaml_plain_scalar(" \"a # b\" # c"), "a # b");
+        assert_eq!(yaml_plain_scalar("a#b"), "a#b");
+        assert_eq!(yaml_plain_scalar("# all comment"), "");
+    }
+
+    /// And the real file, so the workflow this repository runs is the one the test describes.
+    #[test]
+    fn the_nightly_checkout_in_this_repository_passes() {
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        the_scheduled_checkout_persists_no_credentials(
+            &crate::repo::root(),
+            &mut checked,
+            &mut problems,
+        );
+        assert_eq!(problems, Vec::<String>::new());
     }
 }
