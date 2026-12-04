@@ -1,9 +1,7 @@
 # The CI pipeline, consumed from the pipeline library.
 #
-# This module is now a thin wrapper: `mkPipeline` (nix/pipeline/pipeline.nix) owns the
-# crane layering and the stage definitions, and this file supplies the template's own
-# source, toolchain and the one template-only stage (`ci-cli-check`, which is an extraStage
-# here, not a built-in library stage, per amendment B).
+# The pipeline library owns dependency layering and standard stages. This module
+# supplies auspex's source, toolchain and product stages.
 #
 # The library returns plain derivations; devenv is only one consumer (`outputs` below).
 {
@@ -34,7 +32,6 @@
       rust-overlay = inputs.rust-overlay;
       hostOnly = true;
     };
-    pname = "rust-app-template";
     extraStages = import ./auspex/stages.nix { exports = import ./auspex/ci-exports.nix inputs; };
   } // import ./auspex/platform-args.nix { inherit pkgs lib; system = pkgs.stdenv.hostPlatform.system; });
 
@@ -124,7 +121,8 @@ in {
           ' in_profile "$(${pkgs.coreutils}/bin/readlink -f ${lib.getExe pkgs.just})" "$@" </dev/null
       }
       echo '== derivation stages'
-      devenv build outputs.ci-pure ${lib.optionalString hasAndroid "outputs.ci-android-generated"}
+      built=$(devenv build outputs.ci-pure ${lib.optionalString hasAndroid "outputs.ci-android-generated"})
+      printf '%s\n' "$built"
       # Already proved by entering this task's shell; kept so the list stays the workflow's.
       echo '== developer shell evaluates'
       devenv eval shell.drvPath
@@ -140,8 +138,7 @@ in {
       in_profile ci-impure just cross::check
       echo '== android generated tree'
       ${lib.optionalString hasAndroid ''
-        gen=$(devenv build outputs.ci-android-generated \
-          | ${lib.getExe pkgs.jq} -r '."outputs.ci-android-generated"')
+        gen=$(${lib.getExe pkgs.jq} -er '."outputs.ci-android-generated"' <<< "$built")
       ''}
       ${lib.optionalString (!hasAndroid) ''
         echo 'No Android platforms; skipping Android generation.'

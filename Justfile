@@ -115,6 +115,11 @@ add-shell app shell:
 pipeline:
     devenv tasks run --show-output ci:run
 
+# Evaluate all terminal-only pipeline stages on this host without building them.
+# Run on an ARM Mac to check Darwin; never import a foreign package set in Linux CI.
+check-pipeline-eval:
+    devenv eval outputs.ci-no-trunk-eval.drvPaths
+
 # compare two plain `devenv shell` derivations — `just compare-shells <before.drv> <after.drv>`
 # Their paths are not the test (RT-106). `DEVENV_TASK_FILE` names the tasks' tasks.json, which an
 # edit to `ci:run`'s body changes, and the path moves with it. This compares the rest:
