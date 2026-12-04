@@ -19,6 +19,10 @@
     typos
     taplo
 
+    # Structural search and rewrite by syntax tree (`ast-grep run -l rust -p '$X.unwrap()'`),
+    # for agents and people alike; the shared `ast-grep` agent skill (magos) explains its use.
+    ast-grep
+
     # `just publish::push` copies a built archive to a registry, and `publish::validate` runs
     # the same inspection the CI derivation does. On the host it has to come from the shell:
     # the runner's PATH carries nix, devenv, git, bash and coreutils, and nothing else.
