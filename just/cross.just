@@ -1,9 +1,9 @@
 # Does the shipped code compile for the systems the flake declares, not only the one CI builds?
 # Import with: mod cross 'just/cross.just'
 #
-# The flake builds `packages.auspex` for x86_64-linux, aarch64-linux, x86_64-darwin and
-# aarch64-darwin; CI's derivations build x86_64-linux alone. The other three are one `cargo
-# check --target` away, and that is what this does. It exists because PR #29's first fix round
+# The flake builds `packages.auspex` for x86_64-linux, aarch64-linux and aarch64-darwin.
+# CI's derivations build x86_64-linux alone. The other two are one `cargo check --target`
+# away. This check exists because PR #29's first fix round
 # passed every gate and would not have compiled anywhere else: rustix's `Stat` field widths
 # differ (`st_mode` is a u16 on darwin, `st_nlink` a u32 on aarch64 Linux), and the first look
 # at aarch64-apple-darwin then found two more breaks on master (`O_PATH` and `mknodat` do not
@@ -12,7 +12,7 @@
 # WHAT IS COVERED
 #   - the library and binary targets of auspex-domain, -core, -effects and -tui: the code the
 #     package is built from (`cargo build -p auspex-tui --bin auspex-tui`), type-checked for
-#     aarch64-unknown-linux-gnu, aarch64-apple-darwin and x86_64-apple-darwin.
+#     aarch64-unknown-linux-gnu and aarch64-apple-darwin.
 #   - the build scripts of their dependencies, run for real. ring and SQLite (rusqlite's bundled
 #     C) compile C, so each needs a C compiler that targets the foreign system: see below.
 # WHAT IS NOT
@@ -27,8 +27,8 @@
 #
 # THE C COMPILER. The host gcc/clang cannot compile sqlite3.c for aarch64 (its glibc headers are
 # x86's: `gnu/stubs-32.h not found`), and nixpkgs has no Apple SDK for a Linux host. `zig cc`
-# bundles the libc headers of every target, so `just/cross/zig-cc` and `zig-ar` hand cc-rs a
-# compiler that works for all three; zig is in the dev shell (nix/tooling.nix). A stub compiler
+# bundles libc headers for both targets, so `just/cross/zig-cc` and `zig-ar` hand cc-rs a
+# compiler that works for both; zig is in the dev shell (nix/tooling.nix). A stub compiler
 # that does nothing also passes (nothing is linked), and was rejected: it would make the check
 # stop reading the C, and cc-rs's compiler probing treats an unknown compiler as MSVC.
 #
@@ -42,7 +42,7 @@
 root := source_directory() / ".."
 
 # rust triple, then zig's name for the same target
-targets := "aarch64-unknown-linux-gnu:aarch64-linux-gnu aarch64-apple-darwin:aarch64-macos x86_64-apple-darwin:x86_64-macos"
+targets := "aarch64-unknown-linux-gnu:aarch64-linux-gnu aarch64-apple-darwin:aarch64-macos"
 
 # cargo check the shipped code for every declared system that is not the host
 [no-cd]

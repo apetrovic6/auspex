@@ -285,7 +285,7 @@ clean: (_each "clean")
     cargo clean
     rm -rf target
 
-# type-check the shipped code for the flake's other systems (aarch64-linux, both darwins)
+# type-check the shipped code for the flake's other systems (aarch64-linux and aarch64-darwin)
 #
 # A recipe of its own rather than a dependency written `cross::check` in `ci`, because the gate
 # graph (`cargo xtask check`) follows a module's recipe only through an invocation in a recipe

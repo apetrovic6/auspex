@@ -26,11 +26,6 @@
     template.inputs.rust-overlay.follows = "rust-overlay";
     template.inputs.connectrpc.follows = "connectrpc";
     nixpkgs.url = "github:cachix/devenv-nixpkgs/rolling";
-    # 26.11 removed Intel Darwin's bootstrap tools. Only its flake outputs use 26.05.
-    nixpkgs-intel = {
-      url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
-      flake = false;
-    };
     crane.url = "github:ipetkov/crane";
     rust-overlay.url = "github:oxalica/rust-overlay";
     rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
@@ -39,28 +34,16 @@
   };
 
   outputs =
-    { self, nixpkgs, nixpkgs-intel ? null, crane, rust-overlay, connectrpc, ... }:
+    { self, nixpkgs, crane, rust-overlay, connectrpc, ... }:
     let
+      # Nixpkgs 26.11 dropped Intel Darwin; listing it made --all-systems fail (RT-85).
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
 
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
-
-      pkgsFor = system:
-        if system == "x86_64-darwin" then
-          import nixpkgs-intel {
-            inherit system;
-            # Keep the repository's protoc pin on the supported Intel stdenv.
-            overlays = [ (final: _: {
-              protobuf = final.callPackage
-                (nixpkgs.inputs.nixpkgs-src + "/pkgs/development/libraries/protobuf/36.nix") { };
-            }) ];
-          }
-        else nixpkgs.legacyPackages.${system};
 
       # The library, system-independent (a function the product calls with its own pkgs).
       mkPipeline = import ./nix/pipeline/pipeline.nix { lib = nixpkgs.lib; };
@@ -71,7 +54,7 @@
       # pipeline work, and evaluating it twice would give two derivations with one name.
       results = forAllSystems (system:
         let
-          pkgs = pkgsFor system;
+          pkgs = nixpkgs.legacyPackages.${system};
           versions = builtins.fromTOML (builtins.readFile ./versions.toml);
           discovery = discover ./.;
           toolchainWith = targets: mkToolchain {
@@ -194,7 +177,7 @@
           })
           results.${system}.services)
       // import ./nix/auspex/checks.nix {
-        pkgs = pkgsFor system;
+        pkgs = nixpkgs.legacyPackages.${system};
         exports = self;
         package = self.packages.${system}.auspex;
       });
@@ -244,7 +227,7 @@
       # `nix run <repo>#new -- <name> [flags]`, and the `add` half for `just add`.
       apps = forAllSystems (system:
         let
-          pkgs = pkgsFor system;
+          pkgs = nixpkgs.legacyPackages.${system};
           cli = self.packages.${system}.cli;
           # The same toolchain the pipeline uses, so the CLI's rustfmt matches the
           # product's `cargo fmt` (nightly) — a stable rustfmt would format imports

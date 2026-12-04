@@ -194,12 +194,9 @@ let
   # Apple triples for an Apple PROJECT are deliberately absent: master's dev shell never
   # contributed them, Xcode projects build on macOS only, and the `nix` runners are not macOS.
   #
-  # The last three are not that. They are the foreign systems of auspex's own flake
-  # (aarch64-linux, aarch64-darwin, x86_64-darwin), here only so `just cross::check` can
-  # `cargo check --target` them from the dev shell (just/cross.just). The cost is one rebuild
-  # of the derivations that use this toolchain, once. The frozen bottom layer (`depsL0`) is
-  # built with `hostOnly`, which drops every target, so `nix/deps-base` and that layer are
-  # unchanged by it.
+  # The last two are auspex's foreign flake systems (aarch64-linux, aarch64-darwin),
+  # included so `just cross::check` can type-check them from the dev shell.
+  # The frozen bottom layer uses `hostOnly`, so this list does not affect L0.
   rustTargets = lib.unique (
     lib.optionals (wasmCrates != [ ]) [ "wasm32-unknown-unknown" ]
     ++ lib.optionals (androidApps != [ ]) [
@@ -208,7 +205,7 @@ let
       "x86_64-linux-android"
       "i686-linux-android"
     ]
-    ++ [ "aarch64-unknown-linux-gnu" "aarch64-apple-darwin" "x86_64-apple-darwin" ]
+    ++ [ "aarch64-unknown-linux-gnu" "aarch64-apple-darwin" ]
   );
 in
 {
