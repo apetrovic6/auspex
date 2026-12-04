@@ -255,14 +255,11 @@ mod tests {
             Path::new(args.next().expect("manifest path")),
             root.join("Cargo.toml")
         );
-        match args.next() {
-            None => false,
-            Some(flag) => {
-                assert_eq!(flag, "--offline");
-                assert!(args.next().is_none());
-                true
-            }
-        }
+        args.next().is_some_and(|flag| {
+            assert_eq!(flag, "--offline");
+            assert!(args.next().is_none());
+            true
+        })
     }
 
     #[test]
