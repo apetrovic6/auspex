@@ -129,6 +129,7 @@ const DERIVATION_GATES: &[(&str, &[&str])] = &[
             "i18n::check-data",
             "check-archetypes",
             "typos",
+            "taplo",
             "doc",
         ],
     ),

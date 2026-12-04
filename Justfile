@@ -78,7 +78,7 @@ dev: fmt check build test
 # network, and it can start failing without anything here changing, which is a reason to
 # report it on a schedule rather than to block the change under review (see the supply-chain
 # job's own comment). `gates.toml` records that split.
-ci: check-repo check build test typos doc cross-check
+ci: check-repo check build test typos taplo doc cross-check
 
 # --------------------------------------------------------------------------
 # Repository health
@@ -253,6 +253,12 @@ doc:
 typos:
     typos
 
+# check TOML formatting against taplo.toml (the house style, and what is excluded and why);
+# `just fmt` applies it. In `just ci` for the reason `typos` is: fast, offline, and about the
+# commit (RT-88).
+taplo:
+    taplo fmt --check
+
 # --------------------------------------------------------------------------
 # Fast workspace-wide paths (for the inner development loop)
 # --------------------------------------------------------------------------
@@ -263,6 +269,7 @@ typos:
 # format the whole workspace
 fmt:
     @just rust::fmt
+    @taplo fmt
 
 # clippy the whole workspace in one pass
 rust-check:

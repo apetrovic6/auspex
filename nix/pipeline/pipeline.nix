@@ -1135,6 +1135,19 @@ let
         echo "typos passed" > $out
       '';
 
+  # TOML formatting, against the tree's `taplo.toml` (RT-88): the same shape as typos.
+  ciTaplo =
+    if !(enabled "ci-taplo") then null
+    else
+      pkgs.runCommand "ci-taplo" {
+        nativeBuildInputs = [ pkgs.taplo ];
+      } ''
+        export HOME="$TMPDIR"
+        cd ${srcSet}
+        taplo fmt --check
+        echo "taplo passed" > $out
+      '';
+
   # --- extra stages ------------------------------------------------------------
 
   extraStageDrvs = mapAttrs (name: spec:
@@ -1159,6 +1172,7 @@ let
     (optionalAttrs (enabled "ci-build") { "ci-build" = ciBuild; })
     (optionalAttrs (enabled "ci-test") { "ci-test" = ciTest; })
     (optionalAttrs (enabled "ci-typos") { "ci-typos" = ciTypos; })
+    (optionalAttrs (enabled "ci-taplo") { "ci-taplo" = ciTaplo; })
     (optionalAttrs (enabled "ci-doc") { "ci-doc" = ciDoc; })
     (optionalAttrs (enabled "ci-xtask-check") { "ci-xtask-check" = ciXtaskCheck; })
     (optionalAttrs (enabled "ci-proto-check") { "ci-proto-check" = ciProtoCheck; })

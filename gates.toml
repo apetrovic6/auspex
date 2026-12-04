@@ -202,6 +202,13 @@ path = ["typos"]
 local = true
 ci = ["ci-pure"]
 
+# TOML formatting, against `taplo.toml` (RT-88). The same shape as `typos`: fast, offline, and a
+# question about the commit, so it runs in both places and needs no reason.
+[[gate]]
+path = ["taplo"]
+local = true
+ci = ["ci-pure"]
+
 # Rustdoc with warnings denied. Whole-workspace, `--no-deps`; a broken intra-doc link failed no
 # gate before AUS-49, and the same command runs locally (`doc`, in `just ci`) and as `ci-doc`.
 [[gate]]
