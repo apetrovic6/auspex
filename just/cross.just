@@ -22,9 +22,8 @@
 #   - linking, and so anything the linker finds (a missing system library, a symbol): `cargo
 #     check` never links. Nor does it run anything, so "compiles for aarch64" is not "works".
 #   - x86_64-linux itself (the derivations cover it), and Windows (not a declared system).
-#   - the Nix side of those systems: their derivations (`nativeBuildInputs`, the Apple SDK, the
-#     darwin overrides in nix/auspex/platform-args.nix) are not evaluated or built. By design: a
-#     check that evaluates another system's derivations needs a builder for it.
+#   - the Nix side. Run `just check-pipeline-eval` on the respective host to
+#     evaluate its native derivations without building them.
 #
 # THE C COMPILER. The host gcc/clang cannot compile sqlite3.c for aarch64 (its glibc headers are
 # x86's: `gnu/stubs-32.h not found`), and nixpkgs has no Apple SDK for a Linux host. `zig cc`

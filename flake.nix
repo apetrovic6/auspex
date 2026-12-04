@@ -26,6 +26,11 @@
     template.inputs.rust-overlay.follows = "rust-overlay";
     template.inputs.connectrpc.follows = "connectrpc";
     nixpkgs.url = "github:cachix/devenv-nixpkgs/rolling";
+    # 26.11 removed Intel Darwin's bootstrap tools. Only its flake outputs use 26.05.
+    nixpkgs-intel = {
+      url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
+      flake = false;
+    };
     crane.url = "github:ipetkov/crane";
     rust-overlay.url = "github:oxalica/rust-overlay";
     rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
@@ -34,7 +39,7 @@
   };
 
   outputs =
-    { self, nixpkgs, crane, rust-overlay, connectrpc, ... }:
+    { self, nixpkgs, nixpkgs-intel ? null, crane, rust-overlay, connectrpc, ... }:
     let
       systems = [
         "x86_64-linux"
@@ -45,16 +50,17 @@
 
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
 
-      # Preserve Intel Darwin's output surface. Rolling nixpkgs refuses it by
-      # default; use its explicit evaluation escape hatch, not an ARM package set.
       pkgsFor = system:
         if system == "x86_64-darwin" then
-          import nixpkgs.inputs.nixpkgs-src {
+          import nixpkgs-intel {
             inherit system;
-            config.allowDeprecatedx86_64Darwin = "force";
+            # Keep the repository's protoc pin on the supported Intel stdenv.
+            overlays = [ (final: _: {
+              protobuf = final.callPackage
+                (nixpkgs.inputs.nixpkgs-src + "/pkgs/development/libraries/protobuf/36.nix") { };
+            }) ];
           }
         else nixpkgs.legacyPackages.${system};
-
 
       # The library, system-independent (a function the product calls with its own pkgs).
       mkPipeline = import ./nix/pipeline/pipeline.nix { lib = nixpkgs.lib; };
@@ -166,8 +172,7 @@
 
       packages = forAllSystems (system:
         let result = results.${system};
-        # Only the optional Android stage may be null. Do not force real derivations
-        # merely to list names on the unsupported Intel Darwin package set.
+        # Do not force package values just to show another system's attribute names.
         in nixpkgs.lib.filterAttrs
           (name: value: name != "ci-android-generated" || value != null)
           result.packages // { inherit (result) cli; default = result.packages.auspex; });
@@ -270,17 +275,13 @@ exec cli ${cmd} "$@"'';
             default = asApp self.packages.${system}.default;
           };
           cliApps = {
-          # `new` shells out to `nix flake lock --update-input template` to pin the origin (and
-          # previously to `devenv` to rebase the dependency snapshot), so nix, devenv, git and
-          # just are on PATH; the toolchain supplies rustfmt for the rename's import re-sort.
-          new = mkApp "new" [ cli pkgs.nix pkgs.devenv pkgs.git pkgs.just toolchain ]
-            (pkgs.lib.optionalString (self ? rev && self.rev != null) ''export TEMPLATE_REV="${self.rev}"
+            new = mkApp "new" [ cli pkgs.nix pkgs.devenv pkgs.git pkgs.just toolchain ]
+              (pkgs.lib.optionalString (self ? rev && self.rev != null) ''export TEMPLATE_REV="${self.rev}"
 '');
-          # `add` formats the files it writes, so the toolchain (rustfmt) is on PATH.
-          add = mkApp "add" [ cli toolchain ] "";
-          add-client = mkApp "add-client" [ cli toolchain ] "";
-          add-shell = mkApp "add-shell" [ cli toolchain ] "";
-          cli = { type = "app"; program = pkgs.lib.getExe cli; };
+            add = mkApp "add" [ cli toolchain ] "";
+            add-client = mkApp "add-client" [ cli toolchain ] "";
+            add-shell = mkApp "add-shell" [ cli toolchain ] "";
+            cli = asApp cli;
           };
           clashes = builtins.attrNames (builtins.intersectAttrs cliApps releaseApps);
         in
