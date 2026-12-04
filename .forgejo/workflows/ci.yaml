@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # One aggregate step. `outputs.ci-pure` is a single derivation that depends on every
-      # pure stage (fmt, xtask check, clippy, typos, build, test, proto check,
+      # pure stage (fmt, xtask check, clippy, typos, ci-taplo, build, test, proto check,
       # i18n check-data, trunk build); each stage is still its own derivation in
       # the store, so each is cached/substituted individually, but the workflow stays static
       # no matter how many stages a product enables or adds — that is the whole point of the

@@ -6,11 +6,12 @@
 # check-versions` refuses a skew of major.minor; see `versions.toml` for why the pin is 1.1.20
 # rather than the 2.x line.
 #
-# It is built from the crates.io release rather than taken from nixpkgs-unstable, because
-# nixpkgs-unstable is unpinned by design — `devenv update` moves it, and nothing connects that
-# move to entities. That is exactly how the CLI reached 2.0.3 against a 1.1.20 runtime
-# (RT-30). Nixpkgs packages no version we could select either, so `fetchCrate` and
-# `buildRustPackage` are the same shape `nix/icu4x-datagen.nix` uses.
+# It is built from the crates.io release rather than taken from a nixpkgs. It used to come from
+# a `nixpkgs-unstable` input, which was unpinned by design — `devenv update` moved it, and
+# nothing connected that move to entities. That is exactly how the CLI reached 2.0.3 against a
+# 1.1.20 runtime (RT-30); the input itself is gone since RT-109. Nixpkgs packages no version we
+# could select either, so `fetchCrate` and `buildRustPackage` are the same shape
+# `nix/icu4x-datagen.nix` uses.
 {pkgs, ...}: let
   versions = import ./versions.nix;
 
