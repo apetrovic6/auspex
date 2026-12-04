@@ -12,6 +12,10 @@
   has run `cargo xtask add-auth-oidc`, because that is the moment there is code that reads it. The
   template still ships none, and `NoIdentities` is still the default. The reason it gave — a
   section no code reads is furniture — is the reason the section waits for the command.
+- **Amended:** 2026-11-26 — `unavailable` is reserved for the transport (RT-35). What the
+  2026-10-16 amendment recorded as the reason one handler could not use it is now the rule for
+  every handler: no production or generated service answers `unavailable`, and "temporarily
+  unable" is `internal`. The entry under *What was rejected* says why, and what it costs.
 
 ## Context
 
@@ -198,8 +202,9 @@ if `Spec` grows options.
 it produces outside `RpcLayer` is invisible in traces and metrics. Both halves are argued above;
 the second is why the placement is a rule rather than a preference.
 
-**`unavailable` (503) for a verifier that could not answer.** *(Rejected by the 2026-10-16
-amendment.)* The obvious code for "our dependency is down", and wrong on this wire.
+**`unavailable` (503) from a handler.** *(Rejected by the 2026-10-16 amendment for a verifier
+that could not answer, and by the 2026-11-26 one for every handler.)* The obvious code for "our
+dependency is down", and wrong on this wire.
 `apps/counter/client/src/lib.rs` collapses `ErrorCode::Unavailable` into
 `Failure::Unreachable { endpoint }` unconditionally, which renders as "cannot reach the API at
 <endpoint>" in all five shells, because connectrpc-rust reports a **refused connection** as
@@ -211,6 +216,38 @@ network, and making that correct would mean changing the client's classification
 rendering and the i18n strings — for a code that would then mean two different things on one wire.
 `internal` already maps to `Code::ServerFault` and "the API had a problem with that request", which
 is true, and needs no change outside `crates/identity`.
+
+That read as one handler's workaround; it is the rule for all of them, because on this wire
+`unavailable` already has writers and no production or generated service is among them. (The test
+doubles are: `apps/counter/client`'s `FakeCounter` and the Android client's `FakeService` answer
+`unavailable` on purpose, to pin how the client reads one.) connectrpc-rust's built-in
+transports report a refused connection as `unavailable` with the underlying error attached as its
+`source()`. `crates/connect-web`, the web shell's `fetch` transport, reports a rejected `fetch`, a
+response body it could not read and an abandoned request as `unavailable` built with
+`ConnectError::unavailable`, so it has **no** source, and connectrpc hands a transport's own
+`ConnectError` to the caller verbatim. And connectrpc maps an HTTP 502, 503 or 504 that carries no
+Connect error body, which is what an ingress with nothing behind it sends, to `unavailable`, again
+with no source; a bare 429 from a rate limiter in front of the service gets the same code. A
+handler's `unavailable` would arrive with the same code and the same missing source as the last
+two. connectrpc's documentation calls the attached source "the convention the built-in transports
+follow for the failures they classify themselves", which is exactly its limit: `crates/connect-web`
+is not a built-in transport, and a client that split on the source would report the web shell's
+lost connection as an answer from the server. The decoded error does keep the response's headers,
+which a transport failure has none of, but whether headers are present is the same kind of
+incidental evidence connect-swift had to narrow away from, and nothing here needs it.
+
+So `unavailable` means "the request did not get a whole answer from this service": the transport
+and whatever sits in front of the service write it, the client reads it that way unconditionally,
+and a handler whose dependency is down answers `internal`. Two already do —
+`services/api`'s `CounterError::Store` and `crates/identity`'s `VerifierUnavailable`. The cost is
+that `internal` carries two meanings, "broke" and "try again shortly", which no client can tell
+apart, so a caller is not told that retrying may help. That is the same collapse one layer up. It
+is accepted because separating the two would take a `Failure` variant, a key in both locales, a
+rendering in five shells and a discriminator in three clients, for a distinction no caller here
+acts on. The first caller that should treat "try again" differently from "broke" reopens this. The
+answer then has to cover all three clients, not only the Rust one, because `apps/counter/client`
+records that every platform answers this question the same way, and any discriminator it uses has
+to be checked against `crates/connect-web`, not only against the built-in transports.
 
 **Keeping one failure channel.** *(Rejected by the same amendment.)* `verify` returning
 `Result<Principal, VerifyError>` and this crate deciding which arm a cause means. It cannot:

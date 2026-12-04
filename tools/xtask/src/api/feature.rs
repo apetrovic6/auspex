@@ -807,6 +807,7 @@ fn errors(names: &Names) -> String {
          \x20       match error {{\n\
          \x20           {pascal}Error::Store(ref cause) => {{\n\
          \x20               tracing::error!(%cause, \"{snake} store failure\");\n\
+         \x20               // `internal`, not `unavailable`: ADR 0012 reserves that for the transport.\n\
          \x20               Self::internal(error.to_string())\n\
          \x20           }}\n\
          \x20           {pascal}Error::NotFound => Self::not_found(error.to_string()),\n\
@@ -1539,6 +1540,21 @@ mod tests {
         let errors = errors(&names());
         assert!(errors.contains("NotFound => Self::not_found"), "{errors}");
         assert!(errors.contains("Store(ref cause)"), "{errors}");
+        // ADR 0012: a store that is down is `internal`, because `unavailable` is reserved for
+        // the transport and every client reads it as "cannot reach the API".
+        let store_arm = errors
+            .split_once("Store(ref cause) =>")
+            .and_then(|(_, rest)| rest.split_once("NotFound =>"))
+            .map(|(arm, _)| arm)
+            .unwrap_or_default();
+        assert!(
+            store_arm.contains("Self::internal(error.to_string())"),
+            "the Store arm must answer `internal`:\n{errors}"
+        );
+        assert!(
+            !errors.contains("Self::unavailable"),
+            "`unavailable` is the transport's, not a handler's (ADR 0012):\n{errors}"
+        );
         // The database's own message must not reach the wire.
         assert!(
             !errors.contains("Self::internal(cause"),
