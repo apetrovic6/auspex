@@ -207,9 +207,11 @@ let
       (maybe "/nix")
       (maybe "/.forgejo")
       (maybe "/tools/xtask/fixtures")
+      # The template's generated-product gates assert exact ordered recipe steps.
       (maybe "/tools/cli/check-recipe.py")
       (maybe "/crates/i18n-data/src/data")
-      # Test-only keys embedded by oidc.
+      # The test-only keys and CA `oidc::testing` embeds with `include_str!` — PEM, which
+      # `commonCargoSources` does not carry. A product without `crates/oidc` contributes nothing.
       (maybe "/crates/oidc/src/testing")
       (maybe "/crates/README.md")
       (maybe "/crates/identity/README.md")
@@ -396,6 +398,7 @@ let
             printf '%s  %s\n' "$(sed -nE '/^cargo::?/p' "$f" | sort | b2sum | cut -d' ' -f1)" "$f"
           done
     ) | b2sum | cut -d' ' -f1 > "$out/units-b2sum"
+    test -s "$out/units-b2sum"
   '';
 
   # L0's commands come from the snapshot, never the live tree. Different product
@@ -491,6 +494,7 @@ let
   # `cargoArtifacts = depsL1` is what makes this a build rather than a cold rebuild: the same
   # dependency layer every other stage consumes, so adding a service costs its own crates and
   # nothing else. `--locked -p <crate>` builds that one crate's binaries; a service that needs a
+  # second binary adds a `[[bin]]`, not a second entry here.
   servicePackage = svc: craneLib.buildPackage (hostArgs // {
     pname = svc.pname;
     version = depsVersion;
@@ -1196,6 +1200,7 @@ let
           ${optionalString (wasmArtifacts != null) ''
             mkdir -p "''${CARGO_TARGET_DIR:-target}"
             zstd -d ${wasmArtifacts}/target.tar.zst --stdout \
+              | tar -x --skip-old-files -C "''${CARGO_TARGET_DIR:-target}"
             test -d "''${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown"
           ''}
           cargo clippy --locked --workspace ${hostExcludedArgs} --all-targets -- --no-deps -D warnings
