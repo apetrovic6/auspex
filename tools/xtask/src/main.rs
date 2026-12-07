@@ -113,6 +113,9 @@ enum Command {
         /// `bytes`, with `?` for nullable. Repeatable.
         #[arg(long = "field")]
         fields: Vec<String>,
+        /// Exact migration version (UTC `YYYYMMDD_HHMMSS`); resolved once when omitted.
+        #[arg(long)]
+        timestamp: Option<String>,
     },
     /// Scaffold a feature slice: contract, domain types, conversions and service impl
     NewFeature {
@@ -265,7 +268,7 @@ fn report_check(
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let breakdown = cli.breakdown;
     let recording = matches!(
         cli.command,
@@ -280,7 +283,24 @@ fn main() -> Result<()> {
     if recording {
         recipe::read(&repo::root())?;
     }
-    dispatch(cli.command, breakdown)?;
+    let mut args: Vec<String> = if recording {
+        std::env::args()
+            .skip(1)
+            .filter(|arg| arg != "--breakdown")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Command::NewMigration { timestamp, .. } = &mut cli.command
+        && timestamp.is_none()
+    {
+        let resolved = api::migration_timestamp();
+        if recording {
+            args.extend(["--timestamp".into(), resolved.clone()]);
+        }
+        *timestamp = Some(resolved);
+    }
+    let inputs = dispatch(cli.command, breakdown)?;
     // Refresh even if recording fails, and record even if resolution fails: the
     // generator's files already exist and a replay needs their invocation.
     let refreshed = if edits_manifests {
@@ -289,15 +309,7 @@ fn main() -> Result<()> {
         Ok(())
     };
     if recording {
-        recipe::append(
-            &repo::root(),
-            recipe::Tool::Xtask,
-            // Check-only presentation flag; keep --issuer and all generation inputs verbatim.
-            std::env::args()
-                .skip(1)
-                .filter(|arg| arg != "--breakdown")
-                .collect(),
-        )?;
+        recipe::append_with_inputs(&repo::root(), recipe::Tool::Xtask, args, &inputs)?;
     }
     refreshed
 }
@@ -311,7 +323,7 @@ const fn edits_manifests(command: &Command) -> bool {
     )
 }
 
-fn dispatch(command: Command, breakdown: bool) -> Result<()> {
+fn dispatch(command: Command, breakdown: bool) -> Result<Vec<recipe::Source>> {
     // An arm that is one call is one line. Dispatch stays under clippy's line limit:
     // recording belongs around the command, not duplicated in each generator arm.
     match command {
@@ -320,15 +332,24 @@ fn dispatch(command: Command, breakdown: bool) -> Result<()> {
             name,
             table,
             fields,
+            timestamp,
         } => {
-            api::new_migration(&service, &name, table.as_deref(), &fields)?;
+            api::new_migration(
+                &service,
+                &name,
+                table.as_deref(),
+                &fields,
+                timestamp
+                    .as_deref()
+                    .expect("timestamp resolved before dispatch"),
+            )?;
         }
         Command::NewFeature {
             service,
             name,
             table,
         } => {
-            api::new_feature(&service, &name, table.as_deref())?;
+            return api::new_feature(&service, &name, table.as_deref());
         }
         Command::NewRpc {
             service,
@@ -404,7 +425,7 @@ fn dispatch(command: Command, breakdown: bool) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 #[cfg(test)]

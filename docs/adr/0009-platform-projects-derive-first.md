@@ -48,7 +48,7 @@ stop compiling unobserved. Three things answer that, and all three were needed:
 - `just check-platform-android` scaffolds a throwaway app, gives it a platform project from
   the skeleton and **builds** it with Gradle. It is the only check that compiles this Kotlin,
   and it runs on every push in `ci-android`; `just check-archetypes` does the same for the
-  Rust archetypes and the api generators in `ci-pure` ([ADR 0026](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0026-the-front-end-is-a-binary-and-products-pin-it.md)).
+  Rust archetypes and the api generators in `ci-pure` ([ADR 0026](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0026-the-front-end-is-a-binary-and-products-pin-it.md)).
 
 That last one earned its place immediately: the first run failed, because the skeleton's
 `MainActivity` said `Event.Reset` while its core's all-unit `Event` is emitted as a Kotlin

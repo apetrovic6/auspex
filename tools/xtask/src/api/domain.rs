@@ -55,7 +55,7 @@
 
 use anyhow::{Context as _, Result, bail};
 
-use super::schema::{self, Field, Message};
+use super::schema::{self, Field, FieldType, Message};
 use super::{Service, Writes, read_for_edit, report, rustedit, write_planned};
 use crate::repo;
 
@@ -281,6 +281,17 @@ pub(super) fn report_gaps(request: &Message, response: Option<&Message>, pascal:
     }
 }
 
+/// Whether the inbound conversion for `request` is a `TryFrom` rather than a `From`.
+///
+/// The one predicate for the shape of the conversion, so the impl and the report cannot
+/// disagree. `new-rpc`'s handler always calls `from`, which holds because it can never be
+/// true there; see the comment in `rpc.rs`'s `handler`. A message field may be
+/// unset on the wire, and what unset means is the feature's decision, so it is the only thing
+/// that makes a conversion fallible.
+fn converts_fallibly(request: &Message) -> bool {
+    request.fields.iter().any(|field| field.ty.is_message())
+}
+
 /// The DTO file's source.
 ///
 /// Shared with `new-rpc`, which declares the two messages first and then wants exactly this
@@ -294,33 +305,19 @@ pub(super) fn body(
     response: Option<&Message>,
 ) -> String {
     let wire = format!("proto::r#gen::buffa::{feature}::v1");
-    let fallible = request.fields.iter().any(|field| field.ty.is_message());
+    let fallible = converts_fallibly(request);
 
     let declarations = request
         .fields
         .iter()
-        .map(|field| format!("    pub {}: {},", field.name, field.domain_type()))
+        .map(|field| format!("    pub {}: {},", field.name, rust_type(field)))
         .collect::<Vec<_>>()
         .join("\n");
 
     let moves = request
         .fields
         .iter()
-        .map(|field| {
-            if field.ty.is_message() {
-                format!(
-                    "            // `{}` is `{}` on the wire, which may be unset. What an\n\
-                     \x20           // unset one means is this feature's decision.\n\
-                     \x20           {}: todo!(\"decide what an unset {} means\"),",
-                    field.name,
-                    field.ty.proto(),
-                    field.name,
-                    field.name
-                )
-            } else {
-                format!("            {}: v.{},", field.name, field.name)
-            }
-        })
+        .map(|field| format!("            {}: v.{},", field.name, field.name))
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -330,14 +327,26 @@ pub(super) fn body(
     );
 
     let inbound = if fallible {
+        // The whole body is a `todo!()`, not one per message field: a diverging expression
+        // inside the struct literal makes the rest of the literal unreachable, and
+        // `unreachable_code` is an error under `-D warnings` (RT-44; RT-28 is the same
+        // reasoning for the outbound impl). It still panics naming each field.
+        let names = request
+            .fields
+            .iter()
+            .filter(|field| field.ty.is_message())
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
             "impl TryFrom<{pascal}Request> for {dto} {{\n\
              \x20   type Error = super::super::errors::{}Error;\n\
              \n\
-             \x20   fn try_from(v: {pascal}Request) -> Result<Self, Self::Error> {{\n\
-             \x20       Ok(Self {{\n\
-             {moves}\n\
-             \x20       }})\n\
+             \x20   // Message-typed on the wire, so any of `{names}` may be unset. What an unset one\n\
+             \x20   // means is this feature's decision, so there is no conversion to generate,\n\
+             \x20   // only one to write: each field taken from `v`, the unset ones decided.\n\
+             \x20   fn try_from(_v: {pascal}Request) -> Result<Self, Self::Error> {{\n\
+             \x20       todo!(\"decide what an unset {names} means\")\n\
              \x20   }}\n\
              }}\n",
             repo::to_pascal(feature)
@@ -357,6 +366,17 @@ pub(super) fn body(
     let outbound = response.map_or_else(String::new, |response| {
         outbound(pascal, dto, request, response)
     });
+
+    // Every wire message a field names is spelled as a path, never imported by its bare name (RT-44):
+    // a bare `Position` is E0425 unless imported, and an imported one can shadow `String`, collide
+    // with the DTO's own name (E0255) or name something `use` cannot parse (`Outer.Position`,
+    // `other.v1.Position`). The alias is written only when a path uses it, so a scalar-only
+    // file is unchanged and an unused alias is not a warning under `-D warnings`.
+    let imports = if declarations.contains("wire::") || outbound.contains("wire::") {
+        format!("{imports}use {wire} as wire;\n")
+    } else {
+        imports
+    };
 
     format!(
         "//! The `{pascal}` payload.\n\
@@ -457,6 +477,10 @@ fn outbound(pascal: &str, dto: &str, request: &Message, response: &Message) -> S
                             field.name,
                             default_of(field)
                         )
+                    } else if field.ty.is_message() && !field.repeated {
+                        // The DTO holds the message itself; the wire holds it in a
+                        // `MessageField`, which converts from both `T` and `Option<T>`.
+                        format!("            {}: v.{}.into(),", field.name, field.name)
                     } else {
                         format!("            {}: v.{},", field.name, field.name)
                     }
@@ -477,6 +501,56 @@ fn outbound(pascal: &str, dto: &str, request: &Message, response: &Message) -> S
             )
         }
     }
+}
+
+/// How a DTO spells a field's type: [`Field::domain_type`], except that a message is named by
+/// its path on the wire (see [`wire_message_path`]).
+fn rust_type(field: &Field) -> String {
+    let FieldType::Message(name) = &field.ty else {
+        return field.domain_type();
+    };
+    let base = wire_message_path(name);
+    match (field.repeated, field.optional) {
+        (true, _) => format!("Vec<{base}>"),
+        (false, true) => format!("Option<{base}>"),
+        (false, false) => base,
+    }
+}
+
+/// The Rust path of the wire type a contract names, as buffa generates it.
+///
+/// Measured against buffa 0.9: a package `other.v1` is the module `other::v1` of the generated
+/// tree, and a message nested in `Outer` is `outer::Position` (the parent, snake-cased, is a
+/// module beside it). A leading dot (`.other.v1.Position`) only says the name is absolute, so it
+/// is dropped. The name's leading lower-case segments are its package and the rest are messages
+/// — the proto style guide's own convention, and the only way to tell `Outer.Position` from
+/// `other.Position` in a contract this parser reads without resolving imports.
+///
+/// A name with no package is in the feature's own package, which `body` aliases as `wire`;
+/// a qualified one is spelled from the `proto` crate root, so it needs no import and cannot
+/// shadow, or be shadowed by, anything the file declares.
+fn wire_message_path(name: &str) -> String {
+    use heck::ToSnakeCase as _;
+
+    let segments: Vec<&str> = name.strip_prefix('.').unwrap_or(name).split('.').collect();
+    let first_message = segments
+        .iter()
+        .position(|segment| segment.starts_with(char::is_uppercase))
+        .unwrap_or(segments.len() - 1);
+    let (package, messages) = segments.split_at(first_message);
+    let mut path = if package.is_empty() {
+        "wire".to_owned()
+    } else {
+        format!("proto::r#gen::buffa::{}", package.join("::"))
+    };
+    let (leaf, nesting) = messages.split_last().expect("at least the last segment");
+    for parent in nesting {
+        path.push_str("::");
+        path.push_str(&parent.to_snake_case());
+    }
+    path.push_str("::");
+    path.push_str(leaf);
+    path
 }
 
 /// The default for a response field the payload cannot fill, spelled with its own type named.
@@ -503,7 +577,7 @@ fn default_of(field: &Field) -> String {
     if field.ty.is_message() && !field.repeated {
         return "::buffa::MessageField::default()".to_owned();
     }
-    let ty = field.domain_type();
+    let ty = rust_type(field);
     match ty.split_once('<') {
         // A type-argument list on a path needs `::` in front of it: `Vec<u8>::default()` is
         // not source code, and the error cargo answers with is "comparison operators cannot
@@ -584,12 +658,135 @@ mod tests {
             source.contains("type Error = super::super::errors::UserError;"),
             "{source}"
         );
+        // RT-44: the whole body is the `todo!()`. One inside the struct literal made the rest
+        // of it unreachable, which is `unreachable_code` under `-D warnings`.
         assert!(
             source.contains("todo!(\"decide what an unset position means\")"),
             "{source}"
         );
-        // The scalar beside it is still written out in full.
-        assert!(source.contains("first_name: v.first_name,"), "{source}");
+        assert!(
+            source.contains("fn try_from(_v: UpdateUserRequest)"),
+            "{source}"
+        );
+        assert!(
+            !source.contains("Ok(Self {"),
+            "no struct literal around the todo:\n{source}"
+        );
+        // The DTO names the wire type by a path through the `wire` alias, never by importing
+        // it bare: a bare `Position` is E0425 unless imported (RT-44), and an imported one can
+        // shadow a scalar or collide with the DTO.
+        assert!(
+            source.contains(
+                "use proto::r#gen::buffa::user::v1::{UpdateUserRequest, UpdateUserResponse};"
+            ),
+            "{source}"
+        );
+        assert!(
+            source.contains("use proto::r#gen::buffa::user::v1 as wire;"),
+            "{source}"
+        );
+        assert!(source.contains("pub position: wire::Position,"), "{source}");
+    }
+
+    #[test]
+    fn a_scalar_only_file_has_no_wire_alias() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        // An alias nothing uses is an unused import, which `-D warnings` makes an error.
+        let source = render(&pair(
+            "  string first_name = 1;",
+            "  string first_name = 1;",
+        ));
+        assert!(!source.contains("as wire"), "{source}");
+        assert!(
+            source.contains(
+                "use proto::r#gen::buffa::user::v1::{UpdateUserRequest, UpdateUserResponse};\n\n"
+            ),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn wire_message_paths_follow_buffas_module_layout() {
+        // Measured against buffa 0.9 output: package segments are modules, and a nested
+        // message lives in the snake-cased module of its parent.
+        for (name, path) in [
+            ("Position", "wire::Position"),
+            ("Outer.Position", "wire::outer::Position"),
+            ("HttpRequest.Inner", "wire::http_request::Inner"),
+            (
+                "other.v1.Position",
+                "proto::r#gen::buffa::other::v1::Position",
+            ),
+            (
+                ".other.v1.Position",
+                "proto::r#gen::buffa::other::v1::Position",
+            ),
+            (
+                "other.v1.Outer.Inner",
+                "proto::r#gen::buffa::other::v1::outer::Inner",
+            ),
+        ] {
+            assert_eq!(wire_message_path(name), path, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_message_shape_is_a_path_in_both_messages() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        // The matrix `check-archetypes` compiles against real buffa output, rendered here so a
+        // failure names the shape. A response-only repeated message was E0425; `String` and the
+        // DTO's own name were a shadow and a collision (E0308, E0255).
+        let messages = pair(
+            "  Position position = 1;\n  repeated Position many = 2;\n  optional Position maybe = 3;\n  \
+             Outer.Position nested = 4;\n  other.v1.Position rel = 5;\n  .other.v1.Position abs = 6;\n  \
+             String shadow = 7;\n  UpdateUserDto clash = 8;",
+            "  Position position = 1;\n  repeated Position trail = 2;\n  Position origin = 3;",
+        );
+        let source = render(&messages);
+        for declared in [
+            "pub position: wire::Position,",
+            "pub many: Vec<wire::Position>,",
+            "pub maybe: Option<wire::Position>,",
+            "pub nested: wire::outer::Position,",
+            "pub rel: proto::r#gen::buffa::other::v1::Position,",
+            "pub abs: proto::r#gen::buffa::other::v1::Position,",
+            "pub shadow: wire::String,",
+            "pub clash: wire::UpdateUserDto,",
+        ] {
+            assert!(source.contains(declared), "{declared}\n{source}");
+        }
+        assert!(
+            source.contains("trail: Vec::<wire::Position>::default(),"),
+            "{source}"
+        );
+        assert!(
+            source.contains("origin: ::buffa::MessageField::default(),"),
+            "{source}"
+        );
+        // Nothing but the request and response is imported by its bare name.
+        assert_eq!(source.matches("\nuse ").count(), 2, "{source}");
+    }
+
+    #[test]
+    fn a_message_shared_with_the_response_is_converted_into_the_message_field() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        let messages = pair(
+            "  Position from = 1;\n  Position to = 2;",
+            "  Position from = 1;",
+        );
+        let source = render(&messages);
+        assert!(
+            source.contains("todo!(\"decide what an unset from, to means\")"),
+            "{source}"
+        );
+        // A mapped message field goes into the response's `MessageField`.
+        assert!(source.contains("from: v.from.into(),"), "{source}");
     }
 
     #[test]

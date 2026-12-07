@@ -61,7 +61,7 @@ pub use auth::{Options as AuthOptions, add_auth_oidc};
 pub use database::add_database;
 pub use domain::new_domain;
 pub use feature::new_feature;
-pub use migration::new_migration;
+pub use migration::{new_migration, timestamp as migration_timestamp};
 pub use rpc::new_rpc;
 
 use crate::repo;

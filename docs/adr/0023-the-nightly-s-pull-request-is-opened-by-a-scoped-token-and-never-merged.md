@@ -26,7 +26,7 @@ acceptance criterion says so, and it is the cheaper order: a token's scope is al
 to narrow once a job depends on it.
 
 *(The state of the world this paragraph describes is gone, and the decision is unaffected —
-which is the reason to say so rather than quietly leave it. [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) retired that pipeline:
+which is the reason to say so rather than quietly leave it. [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) retired that pipeline:
 `preflight.sh` and the six `vars` mappings were deleted with it, and the workflows now named
 `ci.yaml` and `advisories.yaml` are different files that took over the names. What survives
 untouched is the part this record is about — one scoped secret, on the one step that pushes, in

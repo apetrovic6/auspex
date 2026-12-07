@@ -14,7 +14,7 @@
   `nix/ci.nix`). The manifest continues to track the Dagger pipeline through `jobs.rs` until
   retirement; the Nix pipeline runs the same `just` recipes for impure stages and builds the
   same gate coverage as crane derivations for pure ones. See the final amendment.
-- **Amended:** 2026-11-04 — the Dagger pipeline is retired ([ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md)). The workflows are now the
+- **Amended:** 2026-11-04 — the Dagger pipeline is retired ([ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md)). The workflows are now the
   only CI entry point, the manifest's `ci` fields name their jobs, and a derivation stage counts
   as coverage through a table that says which recipes it stands in for. The five directions are
   unchanged; what reads them is. See the final amendment.
@@ -420,7 +420,7 @@ steps in sequence: one command reproduces what the PR runs.
 
 ## Amendment, 2026-11-04: the Dagger pipeline is retired, and a derivation is coverage
 
-[ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) replaced the pipeline this record was written against. `tools/ci` is gone, so the
+[ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) replaced the pipeline this record was written against. `tools/ci` is gone, so the
 half of the invariant that read CI's invocations out of `jobs.rs`'s string literals has nothing
 to read, and the amendment above that promised "the `ci_jobs` functions will be removed and the
 Nix workflow check will be the sole CI completeness assertion" is what happened.

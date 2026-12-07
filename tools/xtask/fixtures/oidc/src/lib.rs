@@ -49,7 +49,7 @@ use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 use serde::Deserialize;
 
-use crate::keys::{KeyError, KeySource};
+use crate::keys::{KeyError, KeySource, LocalKeys};
 
 /// The algorithms a verifier is willing to accept.
 ///
@@ -187,6 +187,9 @@ pub enum ConfigError {
     UnknownAlgorithm(String),
     #[error("auth.algorithms: {0:?} appears more than once")]
     DuplicateAlgorithm(String),
+    /// [`Verifier::local`] was handed a key set with no key it could verify with.
+    #[error("the local key set holds no signing key usable for the configured algorithms")]
+    NoLocalKeys,
 }
 
 /// The intervals the key cache works to. [`Timing::default`] is what a service runs with; the
@@ -219,7 +222,7 @@ impl Default for Timing {
 
 /// The OIDC verifier. Build it once and share it; it holds the key cache.
 pub struct Verifier {
-    keys: KeySource,
+    keys: Keys,
     /// The parts of validation that do not depend on the token's algorithm. The issuer, audience
     /// and required-claims list are the same for every request; the algorithm is chosen per-request
     /// because `jsonwebtoken::Validation` requires all algorithms in its list to share a family
@@ -229,9 +232,20 @@ pub struct Verifier {
     algorithms: AlgorithmSet,
 }
 
+/// Where a verifier's keys come from.
+enum Keys {
+    /// Fetched from the issuer through discovery, and cached ([`Verifier::new`]).
+    Remote(KeySource),
+    /// Held in the process: an issuing service's own ([`Verifier::local`]).
+    Local(LocalKeys),
+}
+
 /// Seconds of clock skew tolerated on `exp` and `nbf`. Small on purpose: a replica's clock is
 /// disciplined by NTP, and every second here is a second an expired token still works.
-const LEEWAY_SECONDS: u64 = 30;
+///
+/// Public so an issuer can refuse an access-token lifetime this leeway would dominate
+/// (`accounts`' settings validation, `docs/adr/0031`).
+pub const LEEWAY_SECONDS: u64 = 30;
 
 /// The claims this verifier reads. `iss`, `aud`, `exp` and `nbf` are checked by `jsonwebtoken`
 /// and need no field; only the subject is used afterwards.
@@ -303,13 +317,40 @@ impl Verifier {
             .map_err(|_| ConfigError::BadIssuer("it does not form a discovery URL"))?;
 
         Ok(Self {
-            keys: KeySource::new(
+            keys: Keys::Remote(KeySource::new(
                 client,
                 config.issuer.clone(),
                 discovery_url,
                 timing,
                 config.algorithms.as_slice(),
-            ),
+            )),
+            issuer: config.issuer.clone(),
+            audience: config.audience.clone(),
+            algorithms: config.algorithms.clone(),
+        })
+    }
+
+    /// A verifier whose keys are `jwks`, a JWKS document held in the process, instead of a key
+    /// set fetched from the issuer (`docs/adr/0031`).
+    ///
+    /// For a service that is its own token issuer: it verifies the tokens it signed against its
+    /// own public keys, with no network I/O, so it can never answer
+    /// [`VerifyFailure::Unavailable`]. Everything else is the code path [`Verifier::new`] runs:
+    /// the algorithm allow-list checked from the header first, `crit`, the `kid` and the key's
+    /// fit for the algorithm, `iss`, `aud`, `exp`/`nbf` with the same leeway, a non-empty `sub`.
+    /// The document is read by the same rules as a fetched one, so an ambiguous `kid` is trusted
+    /// for neither key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the [`Config`] is unusable ([`Config::validate`]), or
+    /// [`ConfigError::NoLocalKeys`] when `jwks` holds no key usable for its algorithms.
+    pub fn local(config: &Config, jwks: &serde_json::Value) -> Result<Self, ConfigError> {
+        config.validate()?;
+        let keys = LocalKeys::from_jwks(jwks, config.algorithms.as_slice())
+            .ok_or(ConfigError::NoLocalKeys)?;
+        Ok(Self {
+            keys: Keys::Local(keys),
             issuer: config.issuer.clone(),
             audience: config.audience.clone(),
             algorithms: config.algorithms.clone(),
@@ -351,14 +392,14 @@ impl Verifier {
             .kid
             .ok_or_else(|| rejected("the token names no signing key"))?;
 
-        let key = self
-            .keys
-            .key(&kid, header.alg)
-            .await
-            .map_err(|error| match error {
-                KeyError::Unknown => rejected("the provider publishes no key with that id"),
-                KeyError::Unavailable(reason) => VerifyFailure::Unavailable(reason.into()),
-            })?;
+        let key = match &self.keys {
+            Keys::Remote(source) => source.key(&kid, header.alg).await,
+            Keys::Local(keys) => keys.key(&kid, header.alg),
+        }
+        .map_err(|error| match error {
+            KeyError::Unknown => rejected("the provider publishes no key with that id"),
+            KeyError::Unavailable(reason) => VerifyFailure::Unavailable(reason.into()),
+        })?;
 
         // `jsonwebtoken::Validation` requires all algorithms in its list to share a family
         // (RSA, EC, or Ed). A configured set may span families, so the validation is built

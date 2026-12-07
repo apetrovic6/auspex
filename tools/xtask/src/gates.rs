@@ -28,7 +28,7 @@
 //! the `just` wherever it is on the line. A `devenv build
 //! outputs.ci-<stage>` step invokes nothing at all — the stage runs cargo, or buf, or trunk —
 //! so `DERIVATION_GATES` is what connects it to the recipes it stands in for, and a stage with
-//! no entry there is a gate nobody runs. ADR 0022 records the manifest; [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) records why
+//! no entry there is a gate nobody runs. ADR 0022 records the manifest; [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) records why
 //! one kind of step is a derivation.
 //!
 //! ## Why the graph is parsed rather than asked for

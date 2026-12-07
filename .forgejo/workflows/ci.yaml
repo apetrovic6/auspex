@@ -54,7 +54,7 @@ jobs:
       # i18n check-data, trunk build); each stage is still its own derivation in
       # the store, so each is cached/substituted individually, but the workflow stays static
       # no matter how many stages a product enables or adds — that is the whole point of the
-      # library ([ADR 0026](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0026-the-front-end-is-a-binary-and-products-pin-it.md)). Per-stage visibility in the forge UI is the trade; the aggregate's
+      # library ([ADR 0026](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0026-the-front-end-is-a-binary-and-products-pin-it.md)). Per-stage visibility in the forge UI is the trade; the aggregate's
       # build log prints each stage name as it completes, and a product that wants per-stage
       # steps can edit its own workflow.
       - name: pure stages

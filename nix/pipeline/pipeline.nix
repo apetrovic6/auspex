@@ -180,6 +180,7 @@ let
       (maybe "/devenv.lock")
       # Product invariants read the permanent generator recipe.
       (maybe "/.template/recipe.toml")
+      (maybe "/.template/inputs")
 
       # Justfiles — discovered, not listed: the app-level Justfile per app, plus every
       # workspace member's Justfile (an app's core/client/shell Justfiles, a service's
@@ -209,10 +210,15 @@ let
       (maybe "/tools/xtask/fixtures")
       # The template's generated-product gates assert exact ordered recipe steps.
       (maybe "/tools/cli/check-recipe.py")
+      (maybe "/tools/cli/check-replay.py")
+      (maybe "/tools/cli/test_check_replay.py")
       (maybe "/crates/i18n-data/src/data")
       # The test-only keys and CA `oidc::testing` embeds with `include_str!` — PEM, which
       # `commonCargoSources` does not carry. A product without `crates/oidc` contributes nothing.
       (maybe "/crates/oidc/src/testing")
+      # The same, for `accounts::testing`'s test-only signing keys (ADR 0031). A product
+      # without `crates/accounts` contributes nothing.
+      (maybe "/crates/accounts/src/testing")
       (maybe "/crates/README.md")
       (maybe "/crates/identity/README.md")
       (maybe "/services/README.md")

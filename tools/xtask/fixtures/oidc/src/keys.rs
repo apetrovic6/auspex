@@ -173,7 +173,7 @@ impl KeySource {
                 if let Some(key) = state
                     .keys
                     .as_ref()
-                    .and_then(|set| matching_key(set, kid, algorithm))
+                    .and_then(|set| matching_key(&set.keys, kid, algorithm))
                 {
                     return Ok(key);
                 }
@@ -208,7 +208,7 @@ impl KeySource {
         match state
             .keys
             .as_ref()
-            .and_then(|set| matching_key(set, kid, algorithm))
+            .and_then(|set| matching_key(&set.keys, kid, algorithm))
         {
             Some(key) => Ok(key),
             // The provider answered the last time we asked and this key is not in it.
@@ -236,7 +236,7 @@ impl Inner {
             .keys
             .as_ref()
             .filter(|set| set.fetched.elapsed() < self.timing.refresh_interval)?;
-        matching_key(set, kid, algorithm)
+        matching_key(&set.keys, kid, algorithm)
     }
 
     /// One refresh, run to completion whether or not anyone is still waiting for it.
@@ -284,46 +284,79 @@ impl Inner {
 
         let raw: RawKeys = self.client.get_json(&jwks_uri).await?;
 
-        let mut by_kid: HashMap<String, Vec<Arc<StoredKey>>> = HashMap::new();
-        for (kid, key) in raw.keys.iter().filter_map(usable) {
-            by_kid.entry(kid).or_default().push(key);
-        }
-        let before = by_kid.len();
-        let keys: HashMap<String, Arc<StoredKey>> = by_kid
-            .into_iter()
-            .filter_map(|(kid, mut keys)| (keys.len() == 1).then(|| (kid, keys.remove(0))))
-            .collect();
-        if keys.len() != before {
-            tracing::warn!(
-                ambiguous = before - keys.len(),
-                "the identity provider published several keys under one kid; none of those is trusted"
-            );
-        }
         // Nothing usable is not an answer: see the module docs. The caller keeps what it had.
-        if keys.is_empty() {
-            return Err(Failure::NoUsableKeys);
-        }
-        // The set must also have at least one key usable for the configured algorithms,
-        // or a refresh replaces good cached keys with keys of a wrong family that every
-        // lookup will reject (the cache regression found in PR #94 review).
-        let any_usable = keys.values().any(|stored| {
-            self.algorithms.iter().any(|&alg| {
-                if stored
-                    .algorithm
-                    .is_some_and(|jwk_alg| KeyAlgorithm::from(alg) != jwk_alg)
-                {
-                    return false;
-                }
-                key_fits_algorithm(&stored.params, alg)
-            })
-        });
-        if !any_usable {
-            return Err(Failure::NoUsableKeys);
-        }
+        let keys = parse_set(&raw.keys, &self.algorithms).ok_or(Failure::NoUsableKeys)?;
         Ok(KeySet {
             keys,
             fetched: Instant::now(),
         })
+    }
+}
+
+/// The signing keys of one JWKS document, by `kid`, or nothing when none is usable for any of
+/// `algorithms`.
+///
+/// Shared by a fetch and by [`LocalKeys`], so a key set a service publishes for itself is read
+/// by exactly the rules a provider's is: signing keys only, one key per `kid` (an ambiguous
+/// `kid` trusts neither), and at least one key that fits a configured algorithm — or a refresh
+/// replaces good cached keys with keys of a wrong family that every lookup will reject (the
+/// cache regression found in PR #94 review).
+fn parse_set(
+    raw: &[serde_json::Value],
+    algorithms: &[Algorithm],
+) -> Option<HashMap<String, Arc<StoredKey>>> {
+    let mut by_kid: HashMap<String, Vec<Arc<StoredKey>>> = HashMap::new();
+    for (kid, key) in raw.iter().filter_map(usable) {
+        by_kid.entry(kid).or_default().push(key);
+    }
+    let before = by_kid.len();
+    let keys: HashMap<String, Arc<StoredKey>> = by_kid
+        .into_iter()
+        .filter_map(|(kid, mut keys)| (keys.len() == 1).then(|| (kid, keys.remove(0))))
+        .collect();
+    if keys.len() != before {
+        tracing::warn!(
+            ambiguous = before - keys.len(),
+            "the key set publishes several keys under one kid; none of those is trusted"
+        );
+    }
+    let any_usable = keys.values().any(|stored| {
+        algorithms.iter().any(|&alg| {
+            if stored
+                .algorithm
+                .is_some_and(|jwk_alg| KeyAlgorithm::from(alg) != jwk_alg)
+            {
+                return false;
+            }
+            key_fits_algorithm(&stored.params, alg)
+        })
+    });
+    any_usable.then_some(keys)
+}
+
+/// A key set held in the process: an issuing service's own public keys (`docs/adr/0031`).
+///
+/// No fetch, no cache, no refresh: the set is what the service was configured with, and it
+/// changes only on a restart, which is what a key rotation is (three deploys, ADR 0031). So a
+/// lookup can only ever answer [`KeyError::Unknown`], never `Unavailable` — there is nothing
+/// to be unreachable.
+pub struct LocalKeys {
+    keys: HashMap<String, Arc<StoredKey>>,
+}
+
+impl LocalKeys {
+    /// The keys of a JWKS document (`{"keys": [...]}`), read by a fetch's rules.
+    ///
+    /// Returns `None` when the document has no `keys` array or no key in it is usable for any of
+    /// `algorithms`.
+    pub fn from_jwks(document: &serde_json::Value, algorithms: &[Algorithm]) -> Option<Self> {
+        let raw = document.get("keys")?.as_array()?;
+        parse_set(raw, algorithms).map(|keys| Self { keys })
+    }
+
+    /// The key published under `kid`, usable for `algorithm`.
+    pub fn key(&self, kid: &str, algorithm: Algorithm) -> Result<Arc<DecodingKey>, KeyError> {
+        matching_key(&self.keys, kid, algorithm).ok_or(KeyError::Unknown)
     }
 }
 
@@ -412,8 +445,12 @@ fn build_decoding_key(params: &AlgorithmParameters) -> Option<DecodingKey> {
 }
 
 /// The key from `set` under `kid` that is usable for `algorithm`, or nothing.
-fn matching_key(set: &KeySet, kid: &str, algorithm: Algorithm) -> Option<Arc<DecodingKey>> {
-    let stored = set.keys.get(kid)?;
+fn matching_key(
+    keys: &HashMap<String, Arc<StoredKey>>,
+    kid: &str,
+    algorithm: Algorithm,
+) -> Option<Arc<DecodingKey>> {
+    let stored = keys.get(kid)?;
 
     // A JWK that specifies an `alg` must match the token's algorithm.
     if stored

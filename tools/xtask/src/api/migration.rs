@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result};
 
 use super::schema::{self, Field};
 use super::{Service, Writes, read_for_edit, report, rustedit, write_planned};
+use crate::recipe::validate_timestamp;
 use crate::repo;
 
 /// Scaffold a migration and register it with the service's `Migrator`.
@@ -26,11 +27,12 @@ pub fn new_migration(
     name: &str,
     table: Option<&str>,
     fields: &[String],
+    timestamp: &str,
 ) -> Result<()> {
     let service = Service::open(service)?;
     service.require_database()?;
 
-    let outcome = scaffold_migration(&service, name, table, fields)?;
+    let outcome = scaffold_migration(&service, name, table, fields, timestamp)?;
     let amended: Vec<&std::path::Path> = outcome
         .amended
         .iter()
@@ -94,6 +96,7 @@ fn scaffold_migration(
     name: &str,
     table: Option<&str>,
     fields: &[String],
+    timestamp: &str,
 ) -> Result<Outcome> {
     let name = name.replace('-', "_");
     validate(&name)?;
@@ -105,7 +108,8 @@ fn scaffold_migration(
         .map(ToOwned::to_owned)
         .or_else(|| name.strip_prefix("create_").map(ToOwned::to_owned));
 
-    let module = format!("m{}_{name}", timestamp());
+    validate_timestamp(timestamp)?;
+    let module = format!("m{timestamp}_{name}");
     let path = service.src(&format!("migrations/{module}.rs"));
 
     // The registry is resolved before the module is committed. `Writes::commit` puts a new file
@@ -281,7 +285,7 @@ fn empty_body() -> String {
 /// Computed rather than taken from a date crate. xtask has no date dependency, the whole
 /// calculation is the civil-from-days algorithm below, and adding a crate to a build-time
 /// tool to format one string is a dependency a reviewer would rightly ask about.
-fn timestamp() -> String {
+pub fn timestamp() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -467,8 +471,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let service = service_with_database(dir.path());
 
-        let outcome = scaffold_migration(&service, "create_lakes", None, &fields())
-            .expect("a converted service must take a migration");
+        let outcome =
+            scaffold_migration(&service, "create_lakes", None, &fields(), "20260101_120000")
+                .expect("a converted service must take a migration");
 
         let written = migration_files(&service);
         assert_eq!(written.len(), 1, "{written:?}");
@@ -497,6 +502,21 @@ mod tests {
     }
 
     #[test]
+    fn impossible_timestamp_is_refused_without_writing_anything() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let service = service_with_database(directory.path());
+        let before = tree(directory.path());
+        assert!(
+            scaffold_migration(&service, "create_lakes", None, &fields(), "20991399_999999")
+                .is_err()
+        );
+        assert_eq!(tree(directory.path()), before);
+    }
+
+    #[test]
     fn a_registry_with_no_migrator_is_refused_without_writing_the_migration() {
         if !crate::repo::root().join("templates/service").is_dir() {
             return;
@@ -518,8 +538,9 @@ mod tests {
         .expect("rewrite the registry with a hand-rolled Migrator");
 
         let before = tree(dir.path());
-        let error = scaffold_migration(&service, "create_lakes", None, &fields())
-            .expect_err("a registry with no anchor is refused");
+        let error =
+            scaffold_migration(&service, "create_lakes", None, &fields(), "20260101_120000")
+                .expect_err("a registry with no anchor is refused");
         let message = format!("{error:#}");
         assert!(message.contains("pub struct Migrator"), "{message}");
 
@@ -563,8 +584,9 @@ mod tests {
 
         let before = tree(dir.path());
         for _ in 0..2 {
-            let error = scaffold_migration(&service, "create_lakes", None, &fields())
-                .expect_err("a registry with no `vec![` is refused");
+            let error =
+                scaffold_migration(&service, "create_lakes", None, &fields(), "20260101_120000")
+                    .expect_err("a registry with no `vec![` is refused");
             let message = format!("{error:#}");
             assert!(message.contains("vec!["), "{message}");
             assert!(

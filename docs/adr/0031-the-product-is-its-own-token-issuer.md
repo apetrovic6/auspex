@@ -2,6 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-14
+- **Amended:** 2026-11-14 after the slice 1 security review: one lineage outside the grace
+  window (see "Refresh families"), and upper bounds on the token lifetimes
 
 ## Context
 
@@ -250,7 +252,7 @@ they ride in the token or are looked up per request.
 - `kid` is derived from the key, never configured, so a `kid` can't name the wrong key.
 - A missing, unparsable or non-P-256 key → `settings::Error::Invalid` naming the field, at load.
   The generator never generates a key: a key is a deployment secret, and a generator that wrote
-  one would break [ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0030-products-update-by-regenerating-and-merging.md)'s deterministic replay.
+  one would break [ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0030-products-update-by-regenerating-and-merging.md)'s deterministic replay.
 
 **Rotation is three deploys:**
 
@@ -293,13 +295,39 @@ fixes from the context section:
   again, is accepted only if it was revoked within `refresh_grace_seconds` **and** its family
   still has a live member. Then it gets another successor in the same family. Otherwise the
   whole family is revoked (`reuse`), and the caller gets the same 401 as for an unknown token.
+- **Outside the grace window, a family is one lineage** (amended 2026-11-14 after the slice 1
+  security review). When a rotation wins, it also revokes every *other* live member of the
+  family that is older than the grace window, with the reason `superseded`. The window applies
+  only to `rotated`, so a `superseded` token that comes back is reuse and sweeps the family.
+  Successors issued inside the window are allowed for exactly one window, and after that only
+  the newest lineage survives.
+
+  The reason is the fork attack. Fishing's rule alone lets a replay inside the window fork a
+  second lineage that reuse detection never sees. Say the victim rotates A→B, and a thief
+  replays a copy of A nine seconds later and gets C. Or the thief uses A just before the
+  victim's scheduled refresh, so the victim's A lands in the window. Either way, both parties
+  then present only their own unspent token, no spent token ever comes back, and each rotation
+  renews the refresh TTL. So the thief keeps access for as long as they keep refreshing. With
+  the rule, whichever party refreshes first after the window supersedes the other, whose next
+  refresh is reuse. Within one access TTL of normal use, at most one lineage survives any grace
+  event.
+
+  A legitimate client is unaffected. The losers of a race it ran with itself are orphaned (a
+  browser keeps only the last `Set-Cookie`, and a native client stores one token), and only the
+  token it kept is presented again.
 - **Refresh checks the user.** A deactivated user is refused, and their live families are
   revoked (`deactivated`).
 - **fishing's settings validation is ported with its rules:**
   - `access_token_ttl_seconds` must be greater than the verifier's leeway, which is 30 s here,
     not jsonwebtoken's 60;
   - `refresh_token_ttl_seconds` must be greater than the access TTL;
-  - `0 ≤ refresh_grace_seconds < access_token_ttl_seconds`.
+  - `0 ≤ refresh_grace_seconds < access_token_ttl_seconds`;
+  - and two upper bounds that fishing lacks (amended 2026-11-14 after the slice 1 security
+    review): `access_token_ttl_seconds ≤ 3600` (1 h) and `refresh_token_ttl_seconds ≤
+    31536000` (365 d). An access token can't be revoked, so its TTL is also how long a logout,
+    a password reset or a deactivation takes to bite. A value meant as minutes but written in
+    seconds would quietly turn all three into no-ops for days. Both bounds are checked first,
+    so no other rule does arithmetic on a value that could overflow.
 
 **The web contract stays 0029's, byte for byte where the SPA can see it.** `__Host-session` is
 still `HttpOnly; Secure; SameSite=Strict; Path=/`, with no `Max-Age`, sealed with AES-256-GCM
@@ -580,10 +608,10 @@ is reused. Building it is a follow-up with its own record. v1 builds only the ro
     - the `AuthService` handlers, and the `PUBLIC` list entries;
     - with `--web`, the BFF routes and the sign-in page;
     - with `--google`, `[auth.google]` and its routes and RPC.
-  - **It appends its recipe entry** ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0030-products-update-by-regenerating-and-merging.md)) after a successful run, and generates no secrets,
+  - **It appends its recipe entry** ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0030-products-update-by-regenerating-and-merging.md)) after a successful run, and generates no secrets,
     so replay is deterministic.
   - **It emits an upgrade note** naming the settings a deployment must set before the first
-    deploy (`docs/upgrading.md`, [ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0030-products-update-by-regenerating-and-merging.md)): `public_url`, `cookie_key` and `signing_key`, plus
+    deploy (`docs/upgrading.md`, [ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0030-products-update-by-regenerating-and-merging.md)): `public_url`, `cookie_key` and `signing_key`, plus
     the Google client IDs with `--google`.
 - **The proto.** `auth.v1.AuthService` is written into the service's proto by the generator
   through the existing `new-rpc` machinery, and generated code is committed (ADR 0004).
@@ -609,7 +637,7 @@ is reused. Building it is a follow-up with its own record. v1 builds only the ro
 - **Tests and gates.**
   - **Unit, in `crates/accounts`:**
     - the family state machine: rotation, the lost-race path, the grace window, a reuse sweep,
-      and a swept family never revived;
+      a swept family never revived, and a forked lineage superseded after the window;
     - a sign-then-verify round trip through `oidc::Verifier::local`;
     - Google token checks against an in-test JWKS built from `oidc::testing`'s test-only keys:
       each `aud`, both `iss` spellings, expiry, nonce, the `hd`/gmail authority rule, and every
