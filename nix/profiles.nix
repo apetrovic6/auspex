@@ -107,7 +107,7 @@ in {
       # The host steps of ci.yaml's ci-impure job (buf, cargo-deny, `cross::check`'s zig and
       # cross targets, publish's nix and skopeo) and of the nightly (`deny --fix`, and `cargo
       # xtask advisory-pr`'s git and curl). Nothing from Android. The toolchain keeps its cross
-      # targets: discovery adds aarch64-linux and both darwins for `cross::check`, no switch owns
+      # targets: discovery adds aarch64-linux and aarch64-darwin for `cross::check`; no switch owns
       # them, and nix/rust.nix's rule is all or nothing, so this profile has the full toolchain.
       profiles.ci-impure.module.toolset = notInCi // {android = false;};
 

@@ -36,10 +36,10 @@
   outputs =
     { self, nixpkgs, crane, rust-overlay, connectrpc, ... }:
     let
+      # Nixpkgs 26.11 dropped Intel Darwin; listing it made --all-systems fail (RT-85).
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
 
@@ -57,31 +57,31 @@
           pkgs = nixpkgs.legacyPackages.${system};
           versions = builtins.fromTOML (builtins.readFile ./versions.toml);
           discovery = discover ./.;
-          toolchain = mkToolchain {
+          toolchainWith = targets: mkToolchain {
             inherit pkgs rust-overlay;
             channel = versions.rust.channel;
             version = "latest";
-            targets = discovery.rustTargets;
+            inherit targets;
           };
+          toolchain = toolchainWith discovery.rustTargets;
           craneLib = (crane.mkLib pkgs).overrideToolchain (_: toolchain);
           result = mkPipeline ({
             src = ./.;
             inherit pkgs craneLib;
             inputs = { inherit connectrpc; };
             depsBase = ./nix/deps-base;
-            # Match devenv's layer names instead of the changing flake source store basename.
-            pname = "rust-app-template";
+            depsToolchain = toolchainWith [ ];
             extraStages = import ./nix/auspex/stages.nix { exports = self; };
           } // import ./nix/auspex/platform-args.nix { inherit pkgs system; lib = nixpkgs.lib; });
           # The CLI (products run it from the pinned template input; see `just add`).
-          cli = craneLib.buildPackage {
+          cli = craneLib.buildPackage (result.hostArgs // {
             pname = "cli";
             version = "0.1.0";
             src = ./. ;
-            preBuild = result.hostArgs.preBuild;
+            CARGO_PROFILE = "release";
             cargoExtraArgs = "--locked -p cli";
             doCheck = false;
-          };
+          });
         in
         result // { inherit cli; });
 
@@ -155,8 +155,7 @@
 
       packages = forAllSystems (system:
         let result = results.${system};
-        # Only the optional Android stage may be null. Do not force real derivations
-        # merely to list names on the unsupported Intel Darwin package set.
+        # Do not force package values just to show another system's attribute names.
         in nixpkgs.lib.filterAttrs
           (name: value: name != "ci-android-generated" || value != null)
           result.packages // { inherit (result) cli; default = result.packages.auspex; });
@@ -215,6 +214,15 @@
       overlays.default = final: prev: {
         auspex = self.packages.${final.stdenv.hostPlatform.system}.auspex;
       };
+      # Separate from default: existing consumers expect pkgs.auspex to be a
+      # derivation, not a namespace. Use this overlay instead for pkgs.<product>.<crate>.
+      overlays.installables = final: prev:
+        let product = results.${builtins.head systems}.product; in
+        if builtins.hasAttr product prev then
+          throw "installables overlay: pkgs.${product} already exists"
+        else {
+          ${product} = results.${final.stdenv.hostPlatform.system}.installables;
+        };
 
       # `nix run <repo>#new -- <name> [flags]`, and the `add` half for `just add`.
       apps = forAllSystems (system:
@@ -244,19 +252,24 @@
 exec cli ${cmd} "$@"'';
             });
           };
-        in
-        {
-          # `new` shells out to `nix flake lock --update-input template` to pin the origin (and
-          # previously to `devenv` to rebase the dependency snapshot), so nix, devenv, git and
-          # just are on PATH; the toolchain supplies rustfmt for the rename's import re-sort.
-          new = mkApp "new" [ cli pkgs.nix pkgs.devenv pkgs.git pkgs.just toolchain ]
-            (pkgs.lib.optionalString (self ? rev && self.rev != null) ''export TEMPLATE_REV="${self.rev}"
+          asApp = drv: { type = "app"; program = pkgs.lib.getExe drv; };
+          releaseApps = nixpkgs.lib.mapAttrs (_: asApp) results.${system}.installables // {
+            auspex = asApp self.packages.${system}.auspex;
+            default = asApp self.packages.${system}.default;
+          };
+          cliApps = {
+            new = mkApp "new" [ cli pkgs.nix pkgs.devenv pkgs.git pkgs.just toolchain ]
+              (pkgs.lib.optionalString (self ? rev && self.rev != null) ''export TEMPLATE_REV="${self.rev}"
 '');
-          # `add` formats the files it writes, so the toolchain (rustfmt) is on PATH.
-          add = mkApp "add" [ cli toolchain ] "";
-          add-client = mkApp "add-client" [ cli toolchain ] "";
-          add-shell = mkApp "add-shell" [ cli toolchain ] "";
-          cli = { type = "app"; program = pkgs.lib.getExe cli; };
-        });
+            add = mkApp "add" [ cli toolchain ] "";
+            add-client = mkApp "add-client" [ cli toolchain ] "";
+            add-shell = mkApp "add-shell" [ cli toolchain ] "";
+            cli = asApp cli;
+          };
+          clashes = builtins.attrNames (builtins.intersectAttrs cliApps releaseApps);
+        in
+        if clashes != [ ] then
+          throw "flake apps: release apps collide with CLI apps: ${builtins.concatStringsSep ", " clashes}"
+        else cliApps // releaseApps);
     };
 }

@@ -21,6 +21,7 @@ every lock bump until someone rebases.
 
 import sys
 import tomllib
+from pathlib import Path
 
 
 def packages(path):
@@ -43,6 +44,74 @@ def diff(live, base):
     added = sorted(k for k in live if k not in base)
     removed = sorted(k for k in base if k not in live)
     return changed, added, removed
+
+
+def read_toml(path):
+    with path.open("rb") as file:
+        return tomllib.load(file)
+
+
+def workspace_manifests(root, manifest):
+    workspace = manifest["workspace"]
+    excluded = {p for pattern in workspace.get("exclude", []) for p in root.glob(pattern)}
+    for member in sorted({p for pattern in workspace["members"] for p in root.glob(pattern)}):
+        if member not in excluded and (member / "Cargo.toml").is_file():
+            yield member.relative_to(root), read_toml(member / "Cargo.toml")
+
+
+def dependency_settings(member, inherited):
+    """Compare declared inputs, not comments, formatting or Cargo's feature graph."""
+    for target, tables in [("", member), *sorted(member.get("target", {}).items())]:
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for name, spec in tables.get(kind, {}).items():
+                fields = {"version": spec} if isinstance(spec, str) else dict(spec)
+                if fields.pop("workspace", False):
+                    shared = inherited[name]
+                    shared = {"version": shared} if isinstance(shared, str) else shared
+                    fields = {
+                        **shared,
+                        **fields,
+                        "features": shared.get("features", []) + fields.get("features", []),
+                    }
+                if "path" in fields:
+                    continue
+                fields.setdefault("default-features", True)
+                fields.setdefault("optional", False)
+                fields["features"] = sorted(set(fields.get("features", [])))
+                yield " ".join(filter(None, (target, kind, name))), fields
+    for feature, enables in member.get("features", {}).items():
+        if any("/" in item for item in enables):
+            yield f"feature {feature}", sorted(enables)
+
+
+def manifest_drift():
+    live = Path(".")
+    base = Path("nix/deps-base")
+    live_root = read_toml(live / "Cargo.toml")
+    base_root = read_toml(base / "Cargo.toml")
+    live_inherited = live_root["workspace"].get("dependencies", {})
+    base_inherited = base_root["workspace"].get("dependencies", {})
+    snapshots = {
+        path: dict(dependency_settings(manifest, base_inherited))
+        for path, manifest in workspace_manifests(base, base_root)
+    }
+    for path, manifest in workspace_manifests(live, live_root):
+        previous = snapshots.get(path)
+        candidates = [previous] if previous is not None else snapshots.values()
+        for key, value in sorted(dependency_settings(manifest, live_inherited)):
+            if not any(candidate.get(key) == value for candidate in candidates):
+                yield f"{path}/Cargo.toml: {key}"
+    for section in ("profile", "patch", "replace"):
+        if live_root.get(section) != base_root.get(section):
+            yield f"Cargo.toml: [{section}]"
+    configs = []
+    for root in (live, base):
+        path = root / ".cargo/config.toml"
+        config = read_toml(path) if path.is_file() else {}
+        config.pop("alias", None)
+        configs.append(config)
+    if configs[0] != configs[1]:
+        yield ".cargo/config.toml (excluding aliases)"
 
 
 def main():
@@ -71,13 +140,18 @@ def main():
     print(f"drift: {drift}")
 
     if drift == 0:
-        print("snapshot matches the live lock; L1 recompiles nothing on a no-change commit.")
+        print("no added or changed sources in the live lock; manifest drift is separate.")
     else:
         print(
             "at least this many crates recompile in L1, plus their dependents; "
             "the authoritative count is the 'layered deps: L1 compiled N registry crates' "
             "line in CI. See [ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/8aaabf5c1f90d6a725b2f82526b55cf057a7d3da/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md) for when to run just deps::rebase-deps."
         )
+    changed = list(manifest_drift())
+    print(f"manifest drift: {len(changed)} declarations/settings not covered by the snapshot")
+    for setting in changed:
+        print(f"  {setting}")
+    print("Advisory: does not measure Cargo feature unification or units rebuilt in L1.")
     return 0
 
 

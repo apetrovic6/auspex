@@ -76,6 +76,8 @@ rebase-deps:
 #
 # Advisory, never a gate: drift is expected after every lock bump until someone runs
 # `deps::rebase-deps`. The threshold and recipe for rebasing are [ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/8aaabf5c1f90d6a725b2f82526b55cf057a7d3da/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md).
+# Also reports parsed dependency and build-setting changes not covered by the snapshot,
+# even if the lock did not change. This is not a feature-resolution comparison.
 [script('bash')]
 drift:
     set -euo pipefail

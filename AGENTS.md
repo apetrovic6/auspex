@@ -130,6 +130,12 @@ variables, `buf` and its plugins, `trunk` and `boltffi` are configured as well; 
 the ones that fail *confusingly* rather than obviously, which is why this entry used to
 name only them.
 
+**Matching locks do not mean `nix/deps-base` covers every build input.** `just deps::drift`
+also reports dependency declarations, features and build settings the frozen snapshot does not
+cover. Comments and formatting do not count. The recipe does not resolve Cargo's feature graph;
+L1's compile count remains the measure. Drift is expected and advisory: L1 builds from the live
+manifests, so rebase for cache efficiency, not to silence the note.
+
 **CI enters a profile of the shell, not the shell, so a new tool has to be placed.** Plain
 `devenv shell` is the developer's environment, and the profiles don't change it. Each CI host
 step, the nightly's included, runs `devenv --profile ci-impure shell`, which turns off switches

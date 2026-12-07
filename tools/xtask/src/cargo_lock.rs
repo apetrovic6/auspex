@@ -37,6 +37,17 @@ pub const SNAPSHOT_LOCK: &str = "nix/deps-base/Cargo.lock";
 ///
 /// When the live lock cannot be parsed, or `cargo metadata` fails both offline and online.
 pub fn refresh(root: &Path) -> Result<()> {
+    refresh_with(root, |mut command| match command.output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+        Err(error) => Err(format!("could not run cargo: {error}")),
+    })
+}
+
+fn refresh_with(
+    root: &Path,
+    mut run: impl FnMut(Command) -> std::result::Result<(), String>,
+) -> Result<()> {
     let lock_path = root.join("Cargo.lock");
     let original = std::fs::read_to_string(&lock_path).ok();
     let snapshot = std::fs::read_to_string(root.join(SNAPSHOT_LOCK)).ok();
@@ -52,7 +63,7 @@ pub fn refresh(root: &Path) -> Result<()> {
     };
 
     let manifest = root.join("Cargo.toml");
-    let resolve = |offline: bool| -> std::result::Result<(), String> {
+    let mut resolve = |offline| {
         let mut command = Command::new("cargo");
         command
             .args(["metadata", "--format-version", "1", "--manifest-path"])
@@ -61,11 +72,7 @@ pub fn refresh(root: &Path) -> Result<()> {
         if offline {
             command.arg("--offline");
         }
-        match command.output() {
-            Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
-            Err(error) => Err(format!("could not run cargo: {error}")),
-        }
+        run(command)
     };
     // Offline first; its error is kept, because when the online attempt fails too the cause is
     // as likely a manifest the generator wrote as the network, and cargo's message says which.
@@ -226,5 +233,106 @@ mod tests {
         let (merged, added) = seed(LIVE, LIVE).expect("seed");
         assert_eq!(added, 0);
         assert_eq!(merged, LIVE);
+    }
+
+    fn workspace() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temporary workspace");
+        let snapshot = root.path().join(SNAPSHOT_LOCK);
+        std::fs::create_dir_all(snapshot.parent().expect("snapshot directory"))
+            .expect("create snapshot directory");
+        std::fs::write(snapshot, SNAPSHOT).expect("write snapshot");
+        std::fs::write(root.path().join("Cargo.lock"), LIVE).expect("write lock");
+        root
+    }
+
+    fn offline(command: &Command, root: &Path) -> bool {
+        let mut args = command.get_args();
+        assert_eq!(args.next().expect("subcommand"), "metadata");
+        assert_eq!(args.next().expect("format flag"), "--format-version");
+        assert_eq!(args.next().expect("format version"), "1");
+        assert_eq!(args.next().expect("manifest flag"), "--manifest-path");
+        assert_eq!(
+            Path::new(args.next().expect("manifest path")),
+            root.join("Cargo.toml")
+        );
+        args.next().is_some_and(|flag| {
+            assert_eq!(flag, "--offline");
+            assert!(args.next().is_none());
+            true
+        })
+    }
+
+    #[test]
+    fn refresh_seeds_before_attempting_an_offline_resolve() {
+        let root = workspace();
+        let lock = root.path().join("Cargo.lock");
+        let mut calls = Vec::new();
+        refresh_with(root.path(), |command| {
+            calls.push(offline(&command, root.path()));
+            let seeded = std::fs::read_to_string(&lock).expect("seeded lock");
+            assert!(names(&seeded).iter().any(|(name, _)| name == "boltffi"));
+            Ok(())
+        })
+        .expect("offline refresh");
+        assert_eq!(calls, [true]);
+    }
+
+    #[test]
+    fn refresh_keeps_the_online_resolution_after_an_offline_failure() {
+        let root = workspace();
+        let lock = root.path().join("Cargo.lock");
+        let mut calls = Vec::new();
+        refresh_with(root.path(), |command| {
+            let offline = offline(&command, root.path());
+            calls.push(offline);
+            if offline {
+                return Err("missing from cache".to_owned());
+            }
+            std::fs::write(&lock, "resolved online").map_err(|error| error.to_string())
+        })
+        .expect("online refresh");
+        assert_eq!(calls, [true, false]);
+        assert_eq!(
+            std::fs::read_to_string(lock).expect("lock"),
+            "resolved online"
+        );
+    }
+
+    #[test]
+    fn refresh_restores_the_original_lock_and_reports_both_errors() {
+        let root = workspace();
+        let lock = root.path().join("Cargo.lock");
+        let error = refresh_with(root.path(), |command| {
+            let attempt = if offline(&command, root.path()) {
+                "offline failure"
+            } else {
+                "online failure"
+            };
+            std::fs::write(&lock, "partially resolved").expect("replace lock");
+            Err(attempt.to_owned())
+        })
+        .expect_err("both resolves failed");
+        assert_eq!(std::fs::read_to_string(lock).expect("lock"), LIVE);
+        let error = error.to_string();
+        assert!(error.contains("offline failure") && error.contains("online failure"));
+    }
+
+    #[test]
+    fn refresh_resolves_a_stale_lock_with_real_cargo_without_registry_dependencies() {
+        let root = tempfile::tempdir().expect("temporary workspace");
+        std::fs::create_dir(root.path().join("src")).expect("create src");
+        std::fs::write(root.path().join("src/lib.rs"), "").expect("write library");
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"offline-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write manifest");
+        let lock = root.path().join("Cargo.lock");
+        std::fs::write(&lock, "version = 4\n").expect("write stale lock");
+        refresh(root.path()).expect("resolve the workspace");
+        assert_eq!(
+            names(&std::fs::read_to_string(lock).expect("resolved lock")),
+            [("offline-probe".to_owned(), "0.1.0".to_owned())]
+        );
     }
 }

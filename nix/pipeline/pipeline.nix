@@ -37,8 +37,8 @@
   # measured upstream, the template's L1 over this L0 recompiles only the lock's drift.
   # `null` builds L0 with `craneLib`.
   depsToolchain ? null,
-  # Name used for the crane derivations (a workspace manifest has no package.name).
-  pname ? (builtins.baseNameOf (toString src)),
+  # A constant keeps flake and devenv derivation names independent of the source basename.
+  pname ? "rust-app-template",
   # The product this tree is, from `[publish].project` in versions.toml — the value `cli new`
   # writes and the registry project the images are pushed under. Passed through to the NixOS
   # modules, which derive every host-level name from it: two products both ship a service called
@@ -52,6 +52,8 @@
   # Toggle built-in stages: `stages.<name>.enable = false` drops one. Defaults to "on when
   # the tree has what the stage needs" (a trunk build needs a trunk crate, etc.).
   stages ? { },
+  # Release overrides keyed by crate: binary/installed names and product runtime inputs.
+  releaseOverrides ? { },
   # Extra programs the workspace's tests execute (the test stage's `nativeCheckInputs`, with
   # `git`). A product that needs a tool its tests run, such as the util-linux `prlimit` that
   # auspex-effects launches git through, names it here, from its own `platform-args.nix`, instead of
@@ -60,30 +62,13 @@
   # needs and the sandbox lacks fails the test (the tests assert, they do not skip, in a Nix build).
   testInputs ? [ ],
   # Product/template-added stages that reuse the dependency layers. Each entry is a
-  # function `{ hostArgs, depsL0, depsL1, wasmArtifacts, commonArgs, src, srcSet, discovery } -> drv`.
-  # They are part of the `ci-pure` aggregate unless marked `pure = false`.
+  # function over the shared build context below. Part of ci-pure unless pure = false.
   extraStages ? { },
   # Forge-specific surface (decision 8): where CI pushes to and substitutes from. Not read
   # by any derivation today; threaded through so the workflow and docs have one home for it.
   cache ? { substituter = null; push = null; },
-  # Native build inputs the whole workspace needs (the gpui/desktop closure). Kept as a
-  # single list today; gating it on the presence of a desktop shell is a later refinement.
-  nativeBuildInputs ? (with pkgs; [
-    pkg-config
-    openssl
-    zstd
-    fontconfig
-    freetype
-    libxkbcommon
-    libglvnd
-    vulkan-loader
-    wayland
-    libX11
-    libXcursor
-    libXi
-    libxcb
-    libxkbfile
-  ]),
+  # A list replaces the derived native inputs for all layers (RT-85).
+  nativeBuildInputs ? null,
 }:
 let
   inherit (lib) optional optionals optionalAttrs optionalString concatStrings
@@ -131,20 +116,12 @@ let
   # `.rs`/`.toml`/build scripts, and a bundle is none of those.
   serviceSpas = map (s: src + "/${s.dir}/${s.spa}")
     (filter (s: s.spa != null) disc.services);
-
-  # Platform projects as their TRACKED files only, so a dev checkout's `.gradle/`,
-  # `app/build/`, `generated/` and `.android/` never change the input hash. In a flake
-  # source (no `.git`) the tree is already clean, so the whole directory is safe.
-  trackedPlatforms = concatMap (app:
-    # `maybeMissing`: an app has no `platforms/` until `add platform-*` gives it one — a
-    # terminal-only app (`add crux-app --shells tui`) never does — and a bare path that does not
-    # exist fails `lib.fileset.unions` at eval, before a single stage is built.
-    let dir = lib.fileset.maybeMissing (src + "/apps/${app}/platforms"); in
-    if lib.pathExists (src + "/.git") then
-      [ (lib.fileset.intersection (lib.fileset.gitTracked src) dir) ]
-    else
-      [ dir ]
-  ) disc.apps;
+  # In a checkout keep tracked files only. A path: flake can include .git in the
+  # store copy, where gitTracked is invalid; take the available tree in that case.
+  isCheckout = lib.pathExists (src + "/.git") && !lib.hasPrefix "${builtins.storeDir}/" r;
+  gitFiles = lib.fileset.gitTracked src;
+  trackedOnly = dir: if isCheckout then lib.fileset.intersection gitFiles dir else dir;
+  trackedPlatforms = map (app: trackedOnly (maybe "/apps/${app}/platforms")) disc.apps;
 
   # Build junk that lives beside the sources but belongs to no crate.
   buildJunk = lib.fileset.unions (
@@ -218,12 +195,9 @@ let
     # not hardcoded, so `rename app` rewrites it.
     ++ map maybe (map (m: "/" + m.dir + "/src/testing")
       (lib.filter (m: lib.hasSuffix "/client" m.dir) disc.members))
-    # Golden fixtures a crate's tests read at run time through CARGO_MANIFEST_DIR (probe
-    # output, JSON lines, expected snapshots). None of them is `.rs` or `.toml`, so without
-    # this they are absent in the sandbox and the tests fail with "No such file or
-    # directory", while passing in every checkout. Derived from the members, not listed per
-    # crate, so the next crate with fixtures needs no edit here.
-    ++ map maybe (map (m: "/" + m.dir + "/tests/fixtures") disc.members)
+    # Cargo sources omit golden fixtures and snapshots. Carry the entire tracked tests/
+    # tree, not the untracked snapshots a local test run may have left behind.
+    ++ map (m: trackedOnly (maybe "/${m.dir}/tests")) disc.members
     ++ [
       (maybe "/just")
       (maybe "/docs")
@@ -263,6 +237,35 @@ let
 
   # --- shared cargo arguments --------------------------------------------------
 
+  # L0 gets only what the snapshot uses. Live stages must also be able to reuse its
+  # build scripts, which fingerprint PKG_CONFIG_PATH. Neither pulls Linux GUI inputs
+  # onto Darwin or into a product with no desktop shell in either tree.
+  hasDesktop = d: builtins.any (m: lib.hasSuffix "/shells/desktop" m.dir) d.members;
+  guiInputs = with pkgs; optionals stdenv.hostPlatform.isLinux [
+    fontconfig freetype libxkbcommon libglvnd vulkan-loader wayland
+    libX11 libXcursor libXi libxcb libxkbfile
+  ];
+  nativeInputs = gui: if nativeBuildInputs != null then nativeBuildInputs
+    else (with pkgs; [ pkg-config openssl zstd ]) ++ optionals gui guiInputs;
+
+  # Run after Crane's vendor configuration and the fixed-path rewrite, even if a
+  # stage replaces preBuild. Formatting doesn't vendor; frozen L0 omits this hook.
+  cargoLockPreflight = pkgs.makeSetupHook { name = "cargo-lock-preflight"; }
+    (pkgs.writeText "cargo-lock-preflight.sh" ''
+      cargoLockPreflight() {
+        if [ -z "''${cargoVendorDir-}" ] || [ ! -f Cargo.lock ] || [ ! -f Cargo.toml ]; then
+          return 0
+        fi
+        if ! cargo metadata --locked --offline --format-version 1 \
+            >/dev/null 2>"$NIX_BUILD_TOP/cargo-lock-preflight.err"; then
+          cat "$NIX_BUILD_TOP/cargo-lock-preflight.err" >&2
+          echo 'Cargo.lock does not cover the workspace: run `cargo metadata` and commit Cargo.lock' >&2
+          exit 1
+        fi
+      }
+      postConfigureHooks+=(cargoLockPreflight)
+    '');
+
   commonArgs = {
     # The fileset is what crane's derivations build from; `src` here is the fileset, not
     # the path mkPipeline was given (which lives in the `src` argument and in `srcSet`).
@@ -271,7 +274,10 @@ let
     strictDeps = false;
     CARGO_PROFILE = "";
     inherit cargoExtraArgs;
-    inherit nativeBuildInputs;
+    version = depsVersion;
+    # Keep compile-time RNG users consistent across builds of the same layer.
+    CONST_RANDOM_SEED = "rust-app-template";
+    nativeBuildInputs = nativeInputs (hasDesktop disc || hasDesktop depsBaseDisc) ++ [ cargoLockPreflight ];
   };
 
   # --- layered dependency artifacts -------------------------------------------
@@ -313,29 +319,10 @@ let
       '';
     };
 
-  # Every stage that consumes the layered artifacts has to agree on the vendored source
-  # path, or cargo sees a different package set and recompiles all of it.
-  hostArgs = commonArgs // stableVendorDir // {
-    # Formatting does not vendor sources; keep this out of commonArgs so cargoFmt
-    # does not try offline resolution with an empty registry.
-    # A lock that does not cover the workspace fails as "no matching package named X
-    # found", which names a crate rather than the stale Cargo.lock — auspex's first ci-pure
-    # (RT-76): `add crux-app` wrote a member whose dependencies the committed lock lacked.
-    # Upstream generators now refresh the lock (`xtask::cargo_lock`); the pinned external
-    # CLI here predates that fix. Say what to do when a stale lock is committed anyway.
-    # This must reach every live-lock build, not just L1: auspex's release package builds
-    # its own dependencies and can fail before L1 gets to report the diagnosis.
-    preBuild = ''
-      if ! cargo metadata --locked --offline --format-version 1 >/dev/null 2>"$NIX_BUILD_TOP/metadata.err"; then
-        cat "$NIX_BUILD_TOP/metadata.err" >&2
-        echo "Cargo.lock does not cover the workspace: run \`cargo metadata\` (or any cargo command) and commit Cargo.lock" >&2
-        exit 1
-      fi
-    '';
-  };
+  # Cargo fingerprints vendored source paths. Layers and consumers must agree.
+  hostArgs = commonArgs // stableVendorDir;
 
-  # The bottom layer's source: the committed snapshot, wrapped so it unpacks to the same
-  # build directory name (`source`) as the real tree.
+  # The frozen input is optional; fall back to a live-lock dependencies build.
   hasDepsBase = depsBase != null && lib.pathExists depsBase;
 
   depsBaseSrc =
@@ -348,24 +335,74 @@ let
     (builtins.fromTOML (builtins.readFile (toString root + "/Cargo.toml"))).workspace.package.version or "0.0.1";
   depsVersion = depsVersionOf src;
 
-  depsCommonArgs = hostArgs // {
-    pname = pname;
-    version = depsVersion;
-  };
+  depsCommonArgs = hostArgs;
 
   nativeOffCheckTee = concatMapStringsSep "\n"
     (m: "cargo check --locked -p ${m.name} --all-targets 2>&1 | tee -a \"$NIX_BUILD_TOP/cargo.log\" >&2")
     disc.nativeOff;
 
-  # L0's cargo command is read from the SNAPSHOT's manifests, never the live tree's (RT-76). The
-  # snapshot is the only thing L0 builds, so it is the only thing L0 may be keyed by: derived from
-  # the live tree, the `--exclude` list and the native-off `-p` passes made L0 a different
-  # derivation in every product even over a byte-identical snapshot, and no product could
-  # substitute the layer the template's CI had already pushed. Upstream `cli new` keeps that
-  # snapshot byte for byte; auspex has its own rebased snapshot instead. What still reaches
-  # L0 from the product: the pins, `pname`, and the live lock's git-source gate
-  # (`stableVendorDir`), each of which makes L0 product-private, never wrong.
-  # Upstream `check-template` asserts the two `drvPath`s agree; auspex has no such gate.
+  # Cargo resolves features for each selection. A workspace build is not a cache
+  # for the separate `-p xtask` build behind the alias, or for service packages.
+  soloPackages = d: map (s: s.pname) d.services ++ optional (d.byName ? xtask) "xtask";
+  soloPasses = d: concatMapStringsSep "\n"
+    (p: "cargoWithProfile build --locked -p ${p}") (soloPackages d);
+
+  # Registry and git artifacts, not workspace crates or a human-readable Cargo log.
+  registryGuard = { what, log }:
+    let jq = "${lib.getExe pkgs.jq}"; in ''
+      if ! ${jq} -R -e 'fromjson? | select(.reason == "compiler-artifact")' "${log}" >/dev/null; then
+        echo "${what}: no Cargo compiler artifacts in ${log}" >&2
+        exit 1
+      fi
+      if [ ! -s "$cargoArtifacts/vendor-directories" ]; then
+        echo "${what}: dependency layer did not record its vendor directories" >&2
+        exit 1
+      fi
+      third_party=$(
+        ${jq} -Rr 'fromjson? | select(.reason == "compiler-artifact" and .fresh == false)
+          | .package_id | select(startswith("path+file://") | not)' "${log}" | sort -u
+      )
+      compiled=$(printf '%s' "$third_party" | grep -c . || true)
+      echo "${what}: compiled $compiled third-party crates"
+      while IFS= read -r dir; do
+        case "$dir" in
+          "$NIX_BUILD_TOP"/* | ${builtins.storeDir}/*) ;;
+          *) echo "${what}: guard inactive: layer vendor directory $dir is not shared with this build"
+             break ;;
+        esac
+      done < <(sed -nE 's/^directory = "(.*)"$/\1/p' "$cargoArtifacts/vendor-directories")
+      if [ -z "$dir" ] && [ "$compiled" -gt 0 ]; then
+        printf '%s\n' "$third_party" >&2
+        echo "${what}: recompiled third-party crates; check the vendor path and per-package layer pass" >&2
+        exit 1
+      fi
+    '';
+
+  recordVendorDirectories = ''
+    grep -E '^directory = ' "$CARGO_HOME/config.toml" | sort -u > "$out/vendor-directories"
+    test -s "$out/vendor-directories"
+  '';
+
+  # Provenance only: RT-99 consumers read all units from L1 and never mix in a
+  # second build of L0. Keep the RT-98 hash to identify which build L1 carries.
+  recordL0Units = ''
+    mkdir -p "$out"
+    (
+      cd "''${CARGO_TARGET_DIR:-target}"
+      export LC_ALL=C
+      find . -type f \( -name '*.rlib' -o -name '*.rmeta' -o -name '*.so' \
+          -o -name '*.dylib' -o -name '*.a' -o -path '*/.fingerprint/*' \) -print0 \
+        | sort -z | xargs -0 -r b2sum
+      find . -type f -path '*/build/*/output' -print0 | sort -z \
+        | while IFS= read -r -d "" f; do
+            printf '%s  %s\n' "$(sed -nE '/^cargo::?/p' "$f" | sort | b2sum | cut -d' ' -f1)" "$f"
+          done
+    ) | b2sum | cut -d' ' -f1 > "$out/units-b2sum"
+    test -s "$out/units-b2sum"
+  '';
+
+  # L0's commands come from the snapshot, never the live tree. Different product
+  # names and desktop shells don't change a shared L0 over the same snapshot.
   depsBaseDisc = if hasDepsBase then import ./discovery.nix { inherit lib; } depsBase else disc;
   depsL0ExtraArgs =
     let excluded = concatMapStringsSep " " (m: "--exclude ${m.name}") depsBaseDisc.hostExcluded;
@@ -377,10 +414,11 @@ let
     if depsToolchain == null then craneLib else craneLib.overrideToolchain (_: depsToolchain);
 
   # L0 — the frozen snapshot.
-  # The preflight is for the live workspace, not the frozen snapshot. Keep it out of
-  # L0's inputs so changing the diagnosis does not rebuild the bottom dependency layer.
-  depsL0 = depsCraneLib.buildDepsOnly ((if hasDepsBase then
-    builtins.removeAttrs depsCommonArgs [ "preBuild" ] else depsCommonArgs) // {
+  # Frozen L0 does not vendor the live lock; the fallback does (RT-89).
+  depsL0 = depsCraneLib.buildDepsOnly (depsCommonArgs // {
+    pname = "rust-app-template";
+    nativeBuildInputs = if hasDepsBase then nativeInputs (hasDesktop depsBaseDisc)
+      else commonArgs.nativeBuildInputs;
     src = depsBaseSrc;
     version = if hasDepsBase then depsVersionOf depsBase else depsVersion;
     cargoExtraArgs = depsL0ExtraArgs;
@@ -388,10 +426,12 @@ let
       cargoWithProfile check ${depsL0ExtraArgs} --all-targets
       cargoWithProfile build ${depsL0ExtraArgs}
       ${depsL0NativeOffCheck}
+      ${soloPasses depsBaseDisc}
     '';
+    postInstall = recordL0Units;
   });
 
-  # L1 — the delta.
+  # L1 builds live units over L0, then publishes one self-contained archive (RT-99).
   depsL1Args = depsCommonArgs // {
     src = craneLib.mkDummySrc depsCommonArgs;
     pnameSuffix = "-deps-l1";
@@ -404,6 +444,18 @@ let
       cargoWithProfile check ${cargoExtraArgs} --all-targets 2>&1 | tee "$NIX_BUILD_TOP/cargo.log" >&2
       cargoWithProfile build ${cargoExtraArgs} 2>&1 | tee -a "$NIX_BUILD_TOP/cargo.log" >&2
       ${nativeOffCheckTee}
+      ${soloPasses disc}
+    '';
+    doCompressAndInstallFullArchive = true;
+    zstdCompressionExtraArgs = "--long=27";
+    # Crane archives after postInstall. Strip the unused L0 runpath before that
+    # point and reject any output that would pull L0 into the consumer's closure.
+    disallowedReferences = [ depsL0 ];
+    postInstall = ''
+      ( grep -rlZF -- ${depsL0} "''${CARGO_TARGET_DIR:-target}" || [ "$?" = 1 ] ) \
+        | xargs -0 -r ${lib.getExe pkgs.removeReferencesTo} -t ${depsL0}
+      ${recordVendorDirectories}
+      cp "$cargoArtifacts/units-b2sum" "$out/carries-l0-units"
     '';
     checkPhaseCargoCommand = ''
       cargoWithProfile test ${cargoExtraArgs} --no-run 2>&1 | tee -a "$NIX_BUILD_TOP/cargo.log" >&2
@@ -443,8 +495,7 @@ let
   # dependency layer every other stage consumes, so adding a service costs its own crates and
   # nothing else. `--locked -p <crate>` builds that one crate's binaries; a service that needs a
   # second binary adds a `[[bin]]`, not a second entry here.
-  servicePackage = svc: craneLib.buildPackage (commonArgs // {
-    preBuild = hostArgs.preBuild;
+  servicePackage = svc: craneLib.buildPackage (hostArgs // {
     pname = svc.pname;
     version = depsVersion;
     cargoArtifacts = depsL1;
@@ -452,6 +503,7 @@ let
     # The tests are `ci-test`'s job, over the whole workspace and in one derivation. Here the
     # question is "does this package build", and re-running the suite per service would make a
     # package build depend on a database-shaped world it does not have.
+    postBuild = registryGuard { what = "service package ${svc.pname}"; log = "$cargoBuildLog"; };
     doCheck = false;
     # The bundle: the web shell's Trunk `dist/` when a `web-shell` is declared and its crate
     # has a trunk derivation, otherwise the fallback `spa` (the committed demo bundle).
@@ -857,6 +909,76 @@ let
         echo "VM auth environments: issuer for auth; public URL and test cookie key only for web login" > $out
       '';
 
+  # Release sources omit repository checks, CI, docs and test data. Whole src/
+  # directories include embedded assets that commonCargoSources misses.
+  installSrc = lib.fileset.toSource {
+    root = src;
+    fileset = lib.fileset.difference (lib.fileset.unions (
+      [ (maybe "/Cargo.toml") (maybe "/Cargo.lock") (maybe "/.cargo/config.toml") ]
+      ++ map craneLib.fileset.commonCargoSources crateDirs
+      ++ map (m: maybe "/${m.dir}/src") disc.members
+    )) (lib.fileset.unions ([ buildJunk ] ++ map (m: maybe "/${m.dir}/tests") disc.members));
+  };
+  installableSpecs =
+    map (m: { attr = m.name; crate = m.name; inherit (m) dir; })
+      (filter (m: m.host && (m.kind == "shell" || m.kind == "app")) disc.members)
+    ++ map (s: { attr = "${s.name}-release"; crate = s.pname; inherit (s) dir; }) disc.services;
+  releaseArgs = hostArgs // { src = installSrc; CARGO_PROFILE = "release"; doCheck = false; };
+  releaseSpec = spec:
+    let cfg = releaseOverrides.${spec.crate} or { }; in
+    spec // {
+      installedName = cfg.installedName or spec.crate;
+      runtimeEnv = cfg.runtimeEnv or { };
+      cargoExtraArgs = "--locked -p ${spec.crate}" + optionalString (cfg ? bin) " --bin ${cfg.bin}";
+      bin = cfg.bin or spec.crate;
+    };
+  releaseSpecs = map releaseSpec installableSpecs;
+  # Optimized dependencies don't belong in the debug archive. The commands
+  # select each package alone so release consumers see exactly those units.
+  releaseDeps = craneLib.buildDepsOnly (releaseArgs // {
+    pname = "${pname}-release";
+    buildPhaseCargoCommand = concatMapStringsSep "\n"
+      (spec: "cargoWithProfile build ${spec.cargoExtraArgs}") releaseSpecs;
+    postInstall = recordVendorDirectories;
+  });
+
+  # Strip debug info first. Only call Crane's expensive vendor reference rewrite
+  # when the binary still contains one of the hashes it would replace.
+  releaseVendorFixup = ''
+    hashes="$NIX_BUILD_TOP/vendored-store-hashes"
+    {
+      echo "$cargoVendorDir"
+      find -L "$cargoVendorDir" -mindepth 1 -maxdepth 1 -type d -print0 |
+        xargs -0 -I DIR find -H DIR -type l -printf '%l\n'
+    } | { grep -io '${builtins.storeDir}/[a-z0-9]\{32\}' || true; } | sort -u > "$hashes"
+    if [ -s "$hashes" ] && grep -rqiFa -f "$hashes" "$out"; then
+      removeReferencesToVendoredSources "$out" "$cargoVendorDir"
+    fi
+  '';
+  installable = spec:
+    let
+      version = (builtins.fromTOML (builtins.readFile (src + "/${spec.dir}/Cargo.toml"))).package.version or null;
+    in craneLib.buildPackage (releaseArgs // spec.runtimeEnv // {
+      pname = spec.installedName;
+      version = if builtins.isString version then version else depsVersion;
+      cargoArtifacts = releaseDeps;
+      inherit (spec) cargoExtraArgs;
+      postBuild = registryGuard { what = "release package ${spec.attr}"; log = "$cargoBuildLog"; };
+      doNotRemoveReferencesToVendorDir = true;
+      postInstall = ''
+        if [ -d "$out/lib" ]; then rm -r "$out/lib"; fi
+        ${optionalString (spec.bin != spec.installedName) ''
+          mv "$out/bin/${spec.bin}" "$out/bin/${spec.installedName}"
+        ''}
+        test -x "$out/bin/${spec.installedName}"
+      '';
+      postFixup = optionalString (lib.hasSuffix "/shells/desktop" spec.dir && pkgs.stdenv.hostPlatform.isLinux) ''
+        patchelf --add-rpath "${lib.makeLibraryPath guiInputs}" "$out/bin/${spec.installedName}"
+      '' + releaseVendorFixup;
+      meta.mainProgram = spec.installedName;
+    });
+  installables = listToAttrs (map (s: lib.nameValuePair s.attr (installable s)) releaseSpecs);
+
   # The wasm closure gets the fixed vendor path but not the two-layer split ([ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/8aaabf5c1f90d6a725b2f82526b55cf057a7d3da/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md)).
   wasmArtifacts =
     if disc.wasmCrates == [ ] then null
@@ -950,6 +1072,7 @@ let
       up = concatStrings (lib.replicate depth "../");
     in
     craneLib.buildTrunkPackage (hostArgs // {
+      pname = crate.name;
       cargoArtifacts = wasmArtifacts;
       wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_126;
       nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.tailwindcss_4 ];
@@ -960,7 +1083,7 @@ let
       # it into an error naming the tool; and the Trunk.toml tool pins are dropped so the
       # nixpkgs tools are used whatever version nixpkgs ships (the pins are for devenv users).
       trunkExtraBuildArgs = "--offline=true";
-      preBuild = hostArgs.preBuild + ''
+      preBuild = ''
         export HOME="$NIX_BUILD_TOP/home"
         export XDG_CACHE_HOME="$HOME/.cache"
         mkdir -p "$XDG_CACHE_HOME"
@@ -981,7 +1104,7 @@ let
     name = crate.name;
     value = buildTrunk crate;
   }) disc.trunkCrates);
-  trunkStages = map buildTrunk disc.trunkCrates;
+  trunkStages = map (crate: trunkDerivations.${crate.name}) disc.trunkCrates;
 
   # Does this service bake a real web shell, rather than the fallback bundle? The VM tests assert
   # a hashed `.wasm` only when it does, and a product with no web shell (`--drop-example`, a
@@ -1057,7 +1180,12 @@ let
       craneLib.mkCargoDerivation (hostArgs // {
         inherit cargoArtifacts;
         pnameSuffix = "-xtask-check";
-        buildPhaseCargoCommand = "cargo xtask check";
+        buildPhaseCargoCommand = ''
+          cargo build --locked -p xtask --message-format json-render-diagnostics \
+            > "$NIX_BUILD_TOP/xtask-build.json"
+          ${registryGuard { what = "ci-xtask-check: -p xtask"; log = "$NIX_BUILD_TOP/xtask-build.json"; }}
+          cargo xtask check
+        '';
         installPhaseCommand = ''echo "xtask check passed" > $out'';
         doInstallCargoArtifacts = false;
       });
@@ -1159,14 +1287,13 @@ let
     {
       drv = fn {
         inherit hostArgs depsL0 depsL1 wasmArtifacts commonArgs src srcSet srcFileset discovery;
-        inherit pkgs craneLib;
+        inherit pkgs craneLib installables registryGuard packages;
       };
       inherit pure;
     }
   ) extraStages;
 
   # --- the aggregate -----------------------------------------------------------
-
   pureStages = [
     (optionalAttrs (enabled "ci-fmt") { "ci-fmt" = ciFmt; })
     (optionalAttrs (enabled "ci-clippy") { "ci-clippy" = ciClippy; })
@@ -1205,18 +1332,26 @@ let
       + "\necho \"ci-pure\" > $out\n"
     );
 
-  packages = pureSet // {
+  packages =
+    let clashes = builtins.attrNames (builtins.intersectAttrs installables ciPackages); in
+    if clashes != [ ] then
+      throw "mkPipeline: release packages collide with CI outputs: ${concatStringsSep ", " clashes}"
+    else installables // ciPackages;
+  ciPackages = pureSet // {
     "ci-pure" = ciPure;
     # Not a stage: upstream exposes this so `check-template` can assert a generated product's
     # bottom layer is the template's derivation (RT-76) — `devenv eval outputs.deps-l0.drvPath`
     # in both trees. Auspex has no such gate; this remains available for manual inspection.
     "deps-l0" = depsL0;
+    "deps-l1" = depsL1;
     "ci-android-generated" = ciAndroidGenerated;
   } // nonPureExtra;
 
 in
 {
   inherit packages discovery services serviceModule;
+  inherit installables;
+  product = productName;
   # The internals, for `extraStages` authors and for the delivery outputs to build on.
   inherit commonArgs hostArgs depsL0 depsL1 cargoArtifacts wasmArtifacts srcSet srcFileset;
   inherit depsHasGitSource;
