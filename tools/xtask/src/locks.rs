@@ -3,7 +3,7 @@
 //! `flake.lock` is canonical (decision 1): it is what a product carries, what `nix build`
 //! reads, and what `nix/template-pin.nix` gets the origin revision from. `devenv.lock` is
 //! what the dev shell and CI build with, and it is a *different lock file* — devenv has its
-//! own inputs (devenv itself, git-hooks, android-nixpkgs) and its own resolver, so the two
+//! own inputs (devenv itself, git-hooks) and its own resolver, so the two
 //! cannot be one file.
 //!
 //! They therefore drift, and the drift is invisible until it bites: `rust-overlay` at two

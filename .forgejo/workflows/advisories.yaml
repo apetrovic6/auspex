@@ -27,9 +27,20 @@
 # up to a day old, and either half reproduces on a laptop: `just check-template yes`.
 #
 # Required repository secret:
-#   secrets.ADVISORY_PR_TOKEN   `write:repository`, and nothing more — it cannot merge, which is
-#                               the difference between an automation that proposes and one that
+#   secrets.ADVISORY_PR_TOKEN   A token of the bot account, with `write:repository` and
+#                               `read:user`, and nothing more. It cannot merge, which is the
+#                               difference between an automation that proposes and one that
 #                               decides (ADR 0023). Mapped into the one step that needs it.
+#
+# And a one-time setup on the forge (ADR 0023, the RT-122 amendment, which also gives the order):
+# the bot owns a fork of this repository under the same name, with Actions disabled on it (it
+# needs none, and left on it can start running this file in the fork), and has *read*, not write,
+# on this repository. The bump branch is pushed to the fork and the pull request is opened here
+# from it, like any outside contributor's. `write:repository` is for three writes: the push to
+# the bot's own fork, and on this repository the `POST` that opens the pull request and the
+# `PATCH` that lets maintainers push to its branch. `read:user` is for `GET /api/v1/user`, which
+# is how the step learns which account the token is. A missing or wrong fork fails the step and
+# says how to make it.
 
 name: advisories
 
@@ -49,19 +60,28 @@ jobs:
       # here that writes back to the forge. The default records the runner's job token in the
       # checkout's git config — `http.<server>/.extraheader = AUTHORIZATION: basic <job token>` —
       # and git sends a header it was handed before it consults any credential helper. The push in
-      # `cargo xtask advisory-pr` goes to that same server URL, so its `GIT_ASKPASS` script and its
+      # `cargo xtask advisory-pr` goes to the bot's fork, which is on that same server, so the
+      # header is scoped to it too, and the push's `GIT_ASKPASS` script and its
       # `credential.helper=` would never be reached: the push would go out as the job token, which
       # is the credential ADR 0023 rejects (it can merge, it exists on every run of every workflow,
-      # and it is not the bot) and which `master`'s protection would refuse anyway. Either way the
-      # bot-token path would never run, and a nightly that appears to work while its one write is
-      # made with the wrong credential is the failure this file exists to avoid.
+      # and it is not the bot). Whether the forge then accepted or refused it, the bot-token path
+      # would never run, and a nightly that appears to work while its one write is made with the
+      # wrong credential is the failure this file exists to avoid.
       #
       # Nothing else in the job needs the job token: `deny` fetches its advisory database from a
       # host that header is not scoped to, and `check-template` fetches the CLI from the forge at
       # the pinned revision — a network fetch, which is also why the checkout has to happen at all.
+      #
+      # `fetch-depth: 0`, because the default of one commit makes the bump's parent a shallow tip,
+      # and the push goes to the bot's fork, which may be behind this repository. A shallow clone
+      # cannot push a commit whose parents the receiving side lacks — the forge answers `shallow
+      # update not allowed` — so with the default the nightly would work or fail depending on how
+      # stale the fork was that night. `cargo xtask advisory-pr` refuses a shallow checkout, and
+      # `cargo xtask check` asserts this line.
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # The gate, with its fix — one step, and the fusion is load-bearing rather than tidy.
       # `just deny --fix` prints the same verdict and exits with the same non-zero status whenever
@@ -83,11 +103,11 @@ jobs:
       - name: Advisories, and the bump they allow
         run: devenv --profile ci-impure shell -- just deny --fix
 
-      # The bump becomes a branch and a pull request. The only credential in this file, on the one
-      # step that needs it, mapped into `env:` rather than interpolated at the call. An empty
-      # mapping is treated as no token at all, and the step fails naming it: a scheduled run that
-      # opens nothing says so, because a nightly that quietly succeeds is the failure this design
-      # is built to avoid.
+      # The bump becomes a branch on the bot's fork and a pull request here. The only credential in
+      # this file, on the one step that needs it, mapped into `env:` rather than interpolated at the
+      # call. An empty mapping is treated as no token at all, and the step fails naming it: a
+      # scheduled run that opens nothing says so, because a nightly that quietly succeeds is the
+      # failure this design is built to avoid.
       #
       # `cargo xtask advisory-pr` rather than a step that shells out to git and the API: the dedupe
       # against open pull requests, the capped title, the branch name and the body are logic with

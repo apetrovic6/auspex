@@ -12,7 +12,7 @@
 #
 # nix/versions.nix is deliberately absent from this list: it is a parsed versions.toml
 # rather than a module, and the modules that need a pin import it directly.
-{pkgs, ...}: {
+{...}: {
   imports = [
     ./nix/tooling.nix
     ./nix/proto.nix
@@ -28,25 +28,4 @@
     ./nix/ci.nix
     ./nix/profiles.nix
   ];
-
-  # https://devenv.sh/basics/
-  env.GREET = "devenv";
-
-  # https://devenv.sh/scripts/
-  scripts.hello.exec = ''
-    echo hello from $GREET
-  '';
-
-  enterShell = ''
-    hello         # Run scripts directly
-    git --version # Use packages
-  '';
-
-  # https://devenv.sh/tests/
-  enterTest = ''
-    echo "Running tests"
-    git --version | grep --color=auto "${pkgs.git.version}"
-  '';
-
-  # See full reference at https://devenv.sh/reference/options/
 }

@@ -1,8 +1,27 @@
-# Formatting for TOML (Cargo manifests, versions.toml, config files).
+# Formatting for TOML (Cargo manifests, versions.toml, config files). `just taplo` checks it,
+# in `just ci` and in ci-pure; `just fmt` applies it (RT-88).
 include = ["**/*.toml"]
-exclude = ["target/**", "**/generated/**"]
+exclude = [
+    "target/**",
+    "**/generated/**",
+    ".devenv/**",
+    ".direnv/**",
+    # A second checkout of the repository (AGENTS.md, the worktree trap), not part of it.
+    ".claude/**",
+    # Byte copies written by `just deps::rebase-deps`, and the input of a dependency layer:
+    # reformatting one by hand rebuilds that layer and changes nothing it builds. The next rebase
+    # copies the formatted files anyway.
+    "nix/deps-base/**",
+]
 
 [formatting]
+# The house style, as the files were already written: four-space indents, and arrays kept in
+# the layout they were written in, one line or one entry per line. taplo's own defaults (two
+# spaces, arrays re-flowed at the column width) would rewrite most manifests, and expand an
+# inline table's `features` list mid-line.
+indent_string = "    "
+array_auto_collapse = false
+array_auto_expand = false
 align_entries = false
 reorder_keys = false
 column_width = 100

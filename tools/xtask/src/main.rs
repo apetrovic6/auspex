@@ -78,7 +78,8 @@ enum Command {
     ///
     /// The second act, and the only step in the nightly that holds a credential: `deny --fix`
     /// rewrites `Cargo.lock` in the checkout and writes its record under `target/`, and this reads
-    /// both, deduplicates against the forge's *open* pull requests, pushes a branch and opens one.
+    /// both, deduplicates against the forge's *open* pull requests, pushes a branch to the bot's
+    /// fork and opens one here from it.
     /// It never merges — ADR 0023 settled that, and the pull request body says so where a person
     /// will read it. Needs `ADVISORY_PR_TOKEN` plus the `GITHUB_*` variables a Forgejo job sets;
     /// on a laptop, where the bump is real and the publishing is not, it fails naming what is

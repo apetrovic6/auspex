@@ -296,7 +296,7 @@ and checks that individually acceptable files are refused when their total excee
 Advisories run on a schedule as well as per-change, in `.forgejo/workflows/advisories.yaml`,
 because RUSTSEC publishing against a dependency you already have is a function of the date
 rather than of the commit. The nightly is also the only thing that writes back to the forge: it
-turns a bump into a pull request and never merges it (ADR 0023).
+turns a bump into a pull request from the bot's own fork, and never merges it (ADR 0023).
 
 Where every gate runs is written down in `gates.toml` and checked, because a recipe nothing
 reaches reads exactly like a recipe everything reaches (ADR 0022). [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) records why the

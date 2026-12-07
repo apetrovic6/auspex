@@ -16,28 +16,50 @@
 //! opens, a person closes. The reason is in the bump report this carries into the pull request
 //! body — the advisories gate is the only check that has run against the new lockfile, and a
 //! semver-compatible `cargo update` can still break a build or a test. Everything the push
-//! pipeline runs will run against the branch the moment it is pushed, and that is the check that
-//! has not happened yet.
+//! pipeline runs will run on the pull request once the forge lets it — the bot is a contributor
+//! from a fork with read access, so its runs can wait for a person to approve them — and that is
+//! the check that has not happened yet.
 //!
 //! It is also the only step in the nightly that holds a credential, which is why it is a step of
 //! its own: `just deny --fix` — the bump, on a laptop or on the runner — never sees
 //! `ADVISORY_PR_TOKEN`, and publishing is a deliberate second act.
 //!
+//! # Where it writes: the bot's fork, never the base repository
+//!
+//! The branch is pushed to the token owner's fork, `{server}/{login}/{repo}`, and the pull request
+//! is opened on the base repository with `head = "{login}:{branch}"` — the shape every outside
+//! contributor's pull request has (RT-122, amending ADR 0023). The bot needs only *read* on the
+//! base. That is the point: the homelab's trusted-CI dispatcher hands a `master` run its upload
+//! credentials only when no account outside its trust list can write to the repository, and a bot
+//! with write access just to push one branch a night was enough to make every run untrusted.
+//!
+//! `{login}` is asked of the forge (`GET /api/v1/user`), not read from `GITHUB_ACTOR`: in a
+//! scheduled run that variable names whoever the job runs as, not the account the token belongs
+//! to, and the fork is the token's. The fork is checked before anything is committed
+//! ([`fork_problem`]), because a missing one is a setup step nobody has done yet, and the nightly
+//! must say so rather than fail at the push with the forge's less helpful words.
+//!
+//! The pull request is then marked editable by maintainers ([`Forge::allow_maintainer_edit`]). On
+//! the base repository a maintainer could push to the bump branch; on the bot's fork only that flag
+//! lets them push a fix if a semver-compatible bump broke a build.
+//!
 //! # Why `curl` rather than an HTTP client
 //!
-//! Two calls, and a subprocess each. `xtask` is the tool every gate and every dev shell builds,
-//! and ADR 0022 relies on `cargo xtask check` being sub-second and offline; an HTTP stack and an
-//! async runtime in its dependency graph would be paid on every one of those builds to serve a
-//! command that runs once a night. `deny.rs` already shells out to `cargo deny` for the same
-//! reason. `curl` is a dev-shell package (`nix/tooling.nix`) rather than a host assumption: a
-//! runner's PATH has nix, devenv, git, bash, coreutils, cargo and cacert, and nothing else.
+//! A handful of calls a night — who the token is, the fork, the forge's page size, the open pull
+//! requests, the create and the maintainer-edit flag — and a subprocess each. `xtask` is the tool
+//! every gate and every dev shell builds, and ADR 0022 relies on `cargo xtask check` being
+//! sub-second and offline; an HTTP stack and an async runtime in its dependency graph would be
+//! paid on every one of those builds to serve a command that runs once a night. `deny.rs` already
+//! shells out to `cargo deny` for the same reason. `curl` is a dev-shell package
+//! (`nix/tooling.nix`) rather than a host assumption: a runner's PATH has nix, devenv, git, bash,
+//! coreutils, cargo and cacert, and nothing else.
 //!
 //! The token never reaches argv, which is the property `forge.rs` had and a naive port would
-//! lose. `curl -u user:token` puts it in the process's command line, where `ps` and anything
-//! else on the runner can read it, and curl echoes it back in some error paths. `-K <file>` reads
-//! options — including `user =` — from a file instead, so the token stays in this process's
-//! memory and in one 0600 file that is deleted on the way out. The same reasoning as the
-//! `GIT_ASKPASS` script below, applied to the other half of the round trip.
+//! lose. `curl -H 'Authorization: token …'` or `-u user:token` puts it in the process's command
+//! line, where `ps` and anything else on the runner can read it, and curl echoes it back in some
+//! error paths. `-K <file>` reads options — including `header =` — from a file instead, so the
+//! token stays in this process's memory and in one 0600 file that is deleted on the way out. The
+//! same reasoning as the `GIT_ASKPASS` script below, applied to the other half of the round trip.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -58,13 +80,20 @@ use crate::deny::BumpArtefact;
 /// reads both.
 const TITLE_IDS: usize = 4;
 
-/// How many pull requests to look at before deciding none of them is this one.
+/// How many open pull requests the dedupe reads before it gives up and refuses to publish.
 ///
 /// Not a search: the forge's pull-request query has no reliable filter for "body contains this
-/// string", and a nightly that miscounts opens a duplicate rather than losing information. A
-/// repository with more pull requests than this is a repository where the dedupe gets weaker, which
-/// is worth naming here rather than discovering.
-const SEARCH_PULLS: usize = 100;
+/// string", so the dedupe reads the open list a page at a time until a short page ends it
+/// ([`find_open_pull`]). This bounds that walk. It used to be a single page of a `limit` the
+/// forge never honoured: it caps `limit` at its `MAX_RESPONSE_ITEMS`, 50 by default and on the
+/// forge this runs on, so "100" was really 50, and a bump past it was one the dedupe could not
+/// see.
+///
+/// **Past the bound the run fails, rather than reading on or guessing.** A miss is not a harmless
+/// duplicate any more: the push that follows a miss is forced ([`push`]), and on a missed *open*
+/// pull request it rewrites that pull request's branch, maintainers' commits included. A
+/// repository with this many open pull requests has a problem a person should look at first.
+const MAX_OPEN_PULLS: usize = 1000;
 
 /// The bump, the branch, and the pull request.
 ///
@@ -111,6 +140,15 @@ pub fn run() -> Result<()> {
     })?;
 
     let forge = Forge::from_env()?;
+
+    // The setup, checked whenever there is a bump at all and before anything costs time or makes
+    // a branch: who the token is, that its fork is there, and that the checkout can push to it.
+    // Before the dedupe as well: a broken setup then fails on a night whose pull request is already
+    // open, instead of going unnoticed until the night one is not.
+    let login = forge.whoami()?;
+    forge.check_fork(&login)?;
+    ensure_full_history(Path::new("."))?;
+
     if let Some(existing) = forge.already_open(&artefact.advisories)? {
         println!(
             "nothing to open: {} already covers {} — {}",
@@ -118,6 +156,20 @@ pub fn run() -> Result<()> {
             artefact.advisories.join(", "),
             existing.html_url
         );
+        if needs_maintainer_edit(&existing, &login, &forge.repo) {
+            println!(
+                "it is not editable by maintainers yet, so this asks again (an earlier night's \
+                 PATCH did not land)"
+            );
+            forge
+                .allow_maintainer_edit(existing.number)
+                .with_context(|| {
+                    format!(
+                        "the pull request {} is open, but maintainers cannot push to its branch",
+                        existing.html_url
+                    )
+                })?;
+        }
         return Ok(());
     }
 
@@ -126,9 +178,23 @@ pub fn run() -> Result<()> {
         "opening a pull request for {}",
         artefact.advisories.join(", ")
     );
-    commit(&branch, &lock, &artefact)?;
-    push(&forge, &branch)?;
-    forge.open_pull_request(&branch, &title(&artefact), &body(&artefact))
+    commit(&branch, &lock, &artefact, &login)?;
+    push(&forge, &login, &branch)?;
+    let opened = forge.open_pull_request(&pull_request_payload(
+        &forge.base,
+        &login,
+        &branch,
+        &title(&artefact),
+        &body(&artefact),
+    ))?;
+    // After the pull request exists, and loud: a failure here leaves a pull request
+    // nobody but the bot can push to, which is worth a red nightly, not a quiet one.
+    forge.allow_maintainer_edit(opened.number).with_context(|| {
+        format!(
+            "the pull request {} is open, but maintainers cannot push to its branch",
+            opened.html_url
+        )
+    })
 }
 
 /// The forge this step publishes to, from what the workflow provides.
@@ -138,14 +204,16 @@ pub fn run() -> Result<()> {
 /// a laptop, where the bump is real and the publishing is not — and that is said as an error rather
 /// than skipped, because a scheduled job that quietly opens nothing is the failure this whole
 /// design exists to avoid.
+///
+/// There is no account name here. The account is the token's, and [`Forge::whoami`] asks the forge
+/// for it; `GITHUB_ACTOR`, which this once read as a label, is the job's actor, not the bot.
 struct Forge {
     server: String,
+    /// The base repository: where the pull request is opened and where the dedupe reads.
     owner: String,
+    /// The base repository's name, and the fork's — a fork keeps its parent's name unless someone
+    /// renames it, and [`fork_problem`] is what says so if someone did.
     repo: String,
-    /// The account the token belongs to, and only a label: measured against the forge's own
-    /// `services/auth/basic.go`, basic auth looks the user up from the *password*, and a valid
-    /// access token used as one authenticates whatever username is paired with it.
-    actor: String,
     token: String,
     /// The branch the schedule fired on, which for a scheduled or dispatched run is the
     /// repository's default branch. The bump branches from the checkout made of it.
@@ -168,34 +236,69 @@ impl Forge {
         let token = variable("ADVISORY_PR_TOKEN").context(
             "nothing is published. The bump itself is in Cargo.lock and its record under \
              target/, and publishing it needs ADVISORY_PR_TOKEN — a repository secret with \
-             `write:repository`, mapped into the step's `env:`",
+             `write:repository` and `read:user`, mapped into the step's `env:`",
         )?;
         Ok(Self {
             server,
             owner: owner.to_owned(),
             repo: repo.to_owned(),
-            actor: std::env::var("GITHUB_ACTOR").unwrap_or_else(|_| "advisory-bot".to_owned()),
             token,
             base: variable("GITHUB_REF_NAME")?,
         })
     }
 
+    fn api_root(&self) -> String {
+        format!("{}/api/v1", self.server.trim_end_matches('/'))
+    }
+
+    /// An endpoint of the *base* repository: the dedupe and the pull request itself.
     fn api(&self, path: &str) -> String {
         format!(
-            "{}/api/v1/repos/{}/{}{path}",
-            self.server.trim_end_matches('/'),
+            "{}/repos/{}/{}{path}",
+            self.api_root(),
             self.owner,
             self.repo
         )
     }
 
-    fn git_url(&self) -> String {
+    /// Where the branch is pushed: the token owner's fork, never the base repository. The base
+    /// is where the bot has only read, which is the whole of RT-122.
+    fn fork_git_url(&self, login: &str) -> String {
         format!(
-            "{}/{}/{}.git",
+            "{}/{login}/{}.git",
             self.server.trim_end_matches('/'),
-            self.owner,
             self.repo
         )
+    }
+
+    /// The account the token belongs to, asked of the forge.
+    ///
+    /// `GET /api/v1/user` sits under the forge's *user* scope category, not the repository one
+    /// (Forgejo 15, `routers/api/v1/api.go`: the `/user` group is wrapped in
+    /// `tokenRequiresScopes(AccessTokenScopeCategoryUser)`), so the token needs `read:user` on top
+    /// of `write:repository`. Without it the answer is a 403 naming `[read:user]`, which the
+    /// error carries.
+    fn whoami(&self) -> Result<String> {
+        let text = self.get(
+            &format!("{}/user", self.api_root()),
+            "asking the forge whose token ADVISORY_PR_TOKEN is (`GET /api/v1/user`, which needs \
+             the `read:user` scope)",
+        )?;
+        parse_login(&text)
+    }
+
+    /// Is the token owner's fork there, and is it a fork of *this* repository?
+    ///
+    /// Asked with the token rather than anonymously because a private base has a private fork.
+    /// The verdict is [`fork_problem`], a function of the answer, so that it is tested without a
+    /// forge.
+    fn check_fork(&self, login: &str) -> Result<()> {
+        let url = format!("{}/repos/{login}/{}", self.api_root(), self.repo);
+        let (status, body) = self.curl_status("looking up the bot's fork", &["--get", &url])?;
+        match fork_problem(self, login, status, &body) {
+            None => Ok(()),
+            Some(problem) => bail!("nothing is published: {problem}"),
+        }
     }
 
     /// Is one of this repository's *open* pull requests already about exactly this set of
@@ -224,83 +327,123 @@ impl Forge {
     /// would not answer otherwise, and because a dedupe that silently sees an empty list is a
     /// dedupe that opens a duplicate every night.
     fn already_open(&self, advisories: &[String]) -> Result<Option<Pull>> {
-        let url = format!("{}?state=open&limit={SEARCH_PULLS}", self.api("/pulls"));
-        let text = self.get(&url, "listing open pull requests")?;
-        let pulls: Vec<Pull> = serde_json::from_str(&text)
-            .context("the forge's pull-request list is not the shape this reads")?;
-        Ok(pulls.into_iter().find(|pull| covers(pull, advisories)))
+        let page_size = self.page_size()?;
+        find_open_pull(advisories, page_size, |page| {
+            let url = format!(
+                "{}?state=open&limit={page_size}&page={page}",
+                self.api("/pulls")
+            );
+            let text = self.get(&url, "listing open pull requests")?;
+            serde_json::from_str(&text)
+                .context("the forge's pull-request list is not the shape this reads")
+        })
     }
 
-    /// Create the pull request. `head` is the bare branch name, not `owner:branch`: this repository
-    /// writes its own branches, so there is no fork for the forge to disambiguate.
-    fn open_pull_request(&self, branch: &str, title: &str, body: &str) -> Result<()> {
-        let payload = serde_json::json!({
-            "head": branch,
-            "base": self.base,
-            "title": title,
-            "body": body,
-        });
-        let text = self.post_json(
+    /// How many items the forge puts on a page: its `MAX_RESPONSE_ITEMS`, asked rather than
+    /// assumed, because "a page shorter than this is the last one" is only true of the real
+    /// number. `GET /api/v1/settings/api` is in the forge's miscellaneous group, which needs no
+    /// scope.
+    fn page_size(&self) -> Result<usize> {
+        #[derive(Deserialize)]
+        struct ApiSettings {
+            max_response_items: usize,
+        }
+        let text = self.get(
+            &format!("{}/settings/api", self.api_root()),
+            "asking the forge for its page size",
+        )?;
+        let settings: ApiSettings = serde_json::from_str(&text)
+            .context("the forge's API settings are not the shape this reads")?;
+        if settings.max_response_items == 0 {
+            bail!("the forge says it returns 0 items per page; the dedupe cannot read the list");
+        }
+        Ok(settings.max_response_items)
+    }
+
+    /// Create the pull request on the base repository from [`pull_request_payload`].
+    fn open_pull_request(&self, payload: &serde_json::Value) -> Result<Opened> {
+        let text = self.send_json(
+            "POST",
             &self.api("/pulls"),
             &payload.to_string(),
             "opening the pull request",
         )?;
-        let created: serde_json::Value = serde_json::from_str(&text).context(
-            "the forge created a pull request and answered with something that is not JSON",
+        let opened = parse_opened(&text)?;
+        println!("opened: {}", opened.html_url);
+        Ok(opened)
+    }
+
+    /// Let the base repository's maintainers push to the bump branch on the bot's fork.
+    ///
+    /// The create call cannot set this — Forgejo 15's `CreatePullRequestOption` has no such
+    /// field, and the column defaults to false — so it is a second call, `PATCH
+    /// /repos/{owner}/{repo}/pulls/{index}`, which `SetAllowEdits` allows the poster when it can
+    /// write the head repository: the bot, on its own fork. Repository scope, `write:repository`.
+    ///
+    /// Without it, nobody but the bot can push to the branch, and the fix a reviewer is most
+    /// likely to need — a build a semver-compatible bump broke — would need a second pull request.
+    /// That is why a failure here fails the run.
+    fn allow_maintainer_edit(&self, number: u64) -> Result<()> {
+        self.send_json(
+            "PATCH",
+            &self.api(&format!("/pulls/{number}")),
+            &serde_json::json!({ "allow_maintainer_edit": true }).to_string(),
+            "letting maintainers push to the pull request's branch",
         )?;
-        if let Some(url) = created["html_url"].as_str() {
-            println!("opened: {url}");
-        } else {
-            println!(
-                "opened: the forge answered {text} without an html_url — the branch is {branch}"
-            );
-        }
         Ok(())
     }
 
     /// One authenticated `GET`, and the forge's own words when it says no.
     fn get(&self, url: &str, what: &str) -> Result<String> {
-        let (_, body) = self.curl(what, &["--get", url])?;
-        Ok(body)
+        self.curl(what, &["--get", url])
     }
 
-    /// One authenticated `POST` of a JSON body.
+    /// One authenticated `POST` or `PATCH` of a JSON body.
     ///
     /// The body goes in a file rather than in `--data`, for the reason the token does: argv is
     /// world-readable on the runner through `/proc`, and a body this size would also brush the
     /// `ARG_MAX` a very long bump report could reach.
-    fn post_json(&self, url: &str, payload: &str, what: &str) -> Result<String> {
+    fn send_json(&self, method: &str, url: &str, payload: &str, what: &str) -> Result<String> {
         let scratch = Scratch::new()?;
         let body_path = scratch.dir.join("payload.json");
         fs::write(&body_path, payload).context("write the request body to a temporary file")?;
         let path = body_path.display().to_string();
-        let (_, body) = self.curl(
+        self.curl(
             what,
             &[
                 "--request",
-                "POST",
+                method,
                 "--header",
                 "Content-Type: application/json",
                 "--data",
                 &format!("@{path}"),
                 url,
             ],
-        )?;
+        )
+    }
+
+    /// [`Forge::curl_status`], with any non-2xx answer an error.
+    fn curl(&self, what: &str, args: &[&str]) -> Result<String> {
+        let (status, body) = self.curl_status(what, args)?;
+        if !(200..300).contains(&status) {
+            bail!("{what}: {status} — {}", clipped(&body, 2000));
+        }
         Ok(body)
     }
 
-    /// Run curl, and carry the forge's answer into the error.
+    /// Run curl, and return the HTTP status with the body.
     ///
-    /// A non-2xx is a failure that names the status and the body: `401` is what an expired or
-    /// revoked token looks like, and ADR 0023 requires that to be loud rather than a nightly that
-    /// quietly opened nothing. `invalid username or password` and `branch is not in this
-    /// repository` are the other two that will actually happen here, and neither is worth guessing
-    /// at from a status code.
+    /// Through [`Forge::curl`], a non-2xx is a failure that names the status and the body: `401` is
+    /// what an expired or revoked token looks like, and ADR 0023 requires that to be loud rather
+    /// than a nightly that quietly opened nothing. `403` naming a scope and `could not find … in
+    /// the head repository` are the other two that will actually happen here, and neither is worth
+    /// guessing at from a status code. The fork lookup calls this directly, because there a `404`
+    /// is an answer with its own message rather than a failure of the call.
     ///
     /// `-w '%{http_code}'` with the body written to a file is how one call yields both: curl's
     /// exit status covers transport, not the HTTP answer, and `--fail` would discard the very body
     /// that says what went wrong.
-    fn curl(&self, what: &str, args: &[&str]) -> Result<(u16, String)> {
+    fn curl_status(&self, what: &str, args: &[&str]) -> Result<(u16, String)> {
         let scratch = Scratch::new()?;
         let config = scratch.dir.join("curlrc");
         fs::write(&config, self.curl_config()).context("write curl's configuration")?;
@@ -338,13 +481,16 @@ impl Forge {
         })?;
         let body = fs::read_to_string(&body_path)
             .with_context(|| format!("{what}: curl wrote no response body"))?;
-        if !(200..300).contains(&status) {
-            bail!("{what}: {status} — {}", clipped(&body, 2000));
-        }
         Ok((status, body))
     }
 
     /// curl's `-K` file: the credential, and nothing else.
+    ///
+    /// The forge's token header rather than basic auth, because basic auth wants a username and
+    /// the first call ([`Forge::whoami`]) is the one that finds out what it is. Forgejo ignores the
+    /// username when the password is a token (`services/auth/method/basic.go`), so any name would
+    /// have worked, and a field that looks like an identity and is not one is the kind of thing a
+    /// later change trusts. `Authorization: token` names nobody.
     ///
     /// Quoted the way curl's config parser wants — a value in double quotes, with `\` and `"`
     /// escaped — because a token is opaque and this is the one place its characters are
@@ -352,8 +498,7 @@ impl Forge {
     fn curl_config(&self) -> String {
         let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
         format!(
-            "user = \"{}:{}\"\n",
-            escape(&self.actor),
+            "header = \"Authorization: token {}\"\n",
             escape(&self.token)
         )
     }
@@ -365,16 +510,32 @@ impl Forge {
 /// curl configuration carries the token, and the request and response bodies carry the bump
 /// report. `std::env::temp_dir()` rather than the workspace, because a runner's workspace survives
 /// between runs of a job and nothing here should leave a file a later run can read.
+///
+/// **One directory per value, named by `tempfile`, not by the process id.** It was
+/// `advisory-pr-<pid>`, and two of these are alive at once: [`Forge::send_json`] holds one for the
+/// request body while the [`Forge::curl_status`] it calls makes another for the curl
+/// configuration. Both were the same directory, so the inner one's `Drop` deleted the outer one's
+/// files and the outer `Drop` printed "could not remove" on every pull request opened. A random
+/// name created exclusively also stops a predictable path in a shared temp directory from being
+/// claimed first by someone else.
+///
+/// 0700 from the `mkdir` itself (`Builder::permissions`, which `tempfile` passes to `DirBuilder`'s
+/// mode), not a `chmod` after it: there is no moment where the directory exists with the umask's
+/// mode, and no failed `chmod` that leaves a kept directory behind.
 struct Scratch {
     dir: PathBuf,
 }
 
 impl Scratch {
     fn new() -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("advisory-pr-{}", std::process::id()));
-        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("make {} unreadable to anyone else", dir.display()))?;
+        // `keep`, because removal is this type's `Drop`, which says when it fails; `TempDir`'s own
+        // would not.
+        let dir = tempfile::Builder::new()
+            .prefix("advisory-pr-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .context("create a private temporary directory")?
+            .keep();
         Ok(Self { dir })
     }
 }
@@ -397,6 +558,41 @@ struct Pull {
     #[serde(default)]
     body: String,
     html_url: String,
+    /// The index, for the maintainer-edit `PATCH` a dedupe hit may still owe
+    /// ([`needs_maintainer_edit`]).
+    #[serde(default)]
+    number: u64,
+    #[serde(default)]
+    allow_maintainer_edit: bool,
+    /// Where the branch lives. `repo` is null when the head repository was deleted.
+    #[serde(default)]
+    head: Option<PullHead>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullHead {
+    #[serde(default)]
+    repo: Option<RepoName>,
+}
+
+/// Does this already-open pull request still owe the maintainer-edit flag?
+///
+/// The `PATCH` after the create is checked only on the night that opens the pull request. If it
+/// failed that night (a 502, a timeout), every later night is a dedupe hit that exits green, and
+/// nobody else can set the flag: `SetAllowEdits` refuses anyone but the poster. So a hit re-sends
+/// it, but only for a pull request whose head is the bot's own fork, `{login}/{repo}`, compared
+/// case-insensitively, because the forge compares names that way. A same-repository head from
+/// before RT-122 is never patched: the bot has read on the base now, so the `PATCH` would 403
+/// every night on a pull request it can no longer fix. Neither is anyone else's pull request that
+/// happens to cover the set.
+fn needs_maintainer_edit(pull: &Pull, login: &str, repo: &str) -> bool {
+    let fork = format!("{login}/{repo}");
+    !pull.allow_maintainer_edit
+        && pull
+            .head
+            .as_ref()
+            .and_then(|head| head.repo.as_ref())
+            .is_some_and(|head| head.full_name.eq_ignore_ascii_case(&fork))
 }
 
 /// Does this pull request cover every advisory in the set?
@@ -407,6 +603,184 @@ struct Pull {
 fn covers(pull: &Pull, advisories: &[String]) -> bool {
     let text = format!("{}\n{}", pull.title, pull.body);
     advisories.iter().all(|id| text.contains(id))
+}
+
+/// The `login` out of `GET /api/v1/user`'s answer.
+fn parse_login(text: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct User {
+        #[serde(default)]
+        login: String,
+    }
+    let user: User = serde_json::from_str(text)
+        .context("the forge's answer to `GET /api/v1/user` is not the shape this reads")?;
+    if user.login.is_empty() {
+        bail!(
+            "the forge's answer to `GET /api/v1/user` names no login: {}",
+            clipped(text, 500)
+        );
+    }
+    Ok(user.login)
+}
+
+/// The pull request's `head`: the branch, on the fork.
+///
+/// One colon, owner first. Forgejo 15 splits `head` on `:` (`parseCompareInfo` in
+/// `routers/api/v1/repo/pull.go`): one part is a branch of the base repository, two are
+/// `<user>:<branch>`, and more is a 404. The user part names an *account*, not a repository: the
+/// forge then takes that account's fork of the base, whatever it is called, which is why
+/// [`fork_problem`] checks the fork's parent and not just that something answers at the URL the
+/// push uses.
+fn pull_head(login: &str, branch: &str) -> String {
+    format!("{login}:{branch}")
+}
+
+/// The create call's body: the branch on the fork ([`pull_head`]) into `base` on this repository.
+///
+/// A function of its own, and the one [`run`] sends, so that the tests assert on what goes over
+/// the wire rather than on a helper the wire might stop using.
+fn pull_request_payload(
+    base: &str,
+    login: &str,
+    branch: &str,
+    title: &str,
+    body: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "head": pull_head(login, branch),
+        "base": base,
+        "title": title,
+        "body": body,
+    })
+}
+
+/// What the create call answered, as far as the run needs it.
+#[derive(Debug, Deserialize)]
+struct Opened {
+    /// The pull request's index, which the maintainer-edit `PATCH` addresses.
+    number: u64,
+    html_url: String,
+}
+
+/// The created pull request out of the forge's answer. Without a number there is no way to make
+/// it editable, so that is an error naming what came back rather than a quiet half-success.
+fn parse_opened(text: &str) -> Result<Opened> {
+    serde_json::from_str(text).with_context(|| {
+        format!(
+            "the forge created a pull request and answered without the number and URL this needs: \
+             {}",
+            clipped(text, 500)
+        )
+    })
+}
+
+/// The open pull request that already covers this set, read a page at a time.
+///
+/// Pages are numbered from 1, each asked for at `page_size`, the forge's own maximum. A page
+/// shorter than that is the last one. Past [`MAX_OPEN_PULLS`] this fails instead of answering
+/// "none": the push after a "none" is forced, and a wrong one would rewrite an open pull request's
+/// branch.
+fn find_open_pull(
+    advisories: &[String],
+    page_size: usize,
+    mut fetch: impl FnMut(usize) -> Result<Vec<Pull>>,
+) -> Result<Option<Pull>> {
+    let mut read = 0;
+    let mut page = 0;
+    loop {
+        page += 1;
+        let pulls = fetch(page)?;
+        let count = pulls.len();
+        if let Some(found) = pulls.into_iter().find(|pull| covers(pull, advisories)) {
+            return Ok(Some(found));
+        }
+        read += count;
+        if count < page_size {
+            return Ok(None);
+        }
+        if read >= MAX_OPEN_PULLS {
+            bail!(
+                "nothing is published: the dedupe read {read} open pull requests and the list goes \
+                 on. Past {MAX_OPEN_PULLS} it cannot say this set is not already open, and the \
+                 push that follows a \"not open\" is forced — it would rewrite a missed pull \
+                 request's branch"
+            );
+        }
+    }
+}
+
+/// What the forge says about one repository, as far as the fork check cares.
+#[derive(Debug, Deserialize)]
+struct RepoInfo {
+    #[serde(default)]
+    fork: bool,
+    #[serde(default)]
+    parent: Option<RepoName>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepoName {
+    full_name: String,
+}
+
+/// Why the bot's fork cannot carry the branch, or `None` when it can.
+///
+/// The fork has to be there, and it has to be a fork of *this* repository. The second half is
+/// not pedantry. The push goes to `{login}/{repo}` by name, and the forge reads the pull request's
+/// head from `{login}`'s fork of the base by relationship ([`pull_head`]). A user has at most one
+/// fork of a repository (Forgejo refuses a second: `ErrForkAlreadyExist`), so when the repository
+/// at that name is that fork, the two are one repository. When it is a plain repository, or a fork
+/// of something else, the push lands in one place and the forge looks in another, and the pull
+/// request fails with "could not find … in the head repository", which names neither.
+///
+/// Case-insensitive, because the forge matches owner and repository names that way.
+fn fork_problem(forge: &Forge, login: &str, status: u16, body: &str) -> Option<String> {
+    let base = format!("{}/{}", forge.owner, forge.repo);
+    let fork = format!("{login}/{}", forge.repo);
+    let server = forge.server.trim_end_matches('/');
+    let setup = format!(
+        "The bot publishes from its own fork (ADR 0023, the RT-122 amendment). Once, as {login}: \
+         fork {server}/{base} under the same name (the Fork button, or `POST \
+         /api/v1/repos/{base}/forks` with {login}'s token), and give {login} read, not write, on \
+         {base}."
+    );
+    if status == 404 {
+        // The rename case is the one the setup line alone gets wrong: forking again fails with
+        // "already exists" when {login} has a fork of the base under another name, or kept the
+        // old name when the base was renamed after it.
+        return Some(format!(
+            "{fork} does not exist. {setup} If {login} already has a fork of {base} under another \
+             name, rename that fork to {} instead.",
+            forge.repo
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Some(format!(
+            "looking up {fork} answered {status} — {}",
+            clipped(body, 2000)
+        ));
+    }
+    let info: RepoInfo = match serde_json::from_str(body) {
+        Ok(info) => info,
+        Err(error) => {
+            return Some(format!(
+                "the forge's answer about {fork} is not the shape this reads: {error}"
+            ));
+        }
+    };
+    let parent = info.parent.map(|parent| parent.full_name);
+    match parent {
+        Some(parent) if info.fork && parent.eq_ignore_ascii_case(&base) => None,
+        Some(parent) if info.fork => Some(format!(
+            "{fork} is a fork of {parent}, not of {base}: the push would land there while the \
+             forge looks for the branch in {login}'s fork of {base}. {setup}"
+        )),
+        _ => Some(format!(
+            "{fork} exists but is not a fork of {base}: the forge reads a pull request's head \
+             from {login}'s fork of the base, so a branch pushed there can never be one. Rename or \
+             delete it, then: {setup}"
+        )),
+    }
 }
 
 /// The branch, named for the set of advisories it clears.
@@ -463,8 +837,10 @@ fn body(artefact: &BumpArtefact) -> String {
          than a merge: **the advisories gate is the only check that has run against this lockfile.** \
          `cargo update` moves semver-compatible versions, and a semver-compatible version can still \
          break a build or a test. Everything the push pipeline runs — build, clippy, tests, the \
-         contract check, the Android build — runs against this branch as soon as it is pushed, and \
-         that is the check that has not happened yet.\n\n\
+         contract check, the Android build — runs on this pull request once it is allowed to, and \
+         that is the check that has not happened yet. The bot opens this from its fork with read \
+         access here, so the forge may hold that run for approval: if no checks are running, \
+         approve the run from this page.\n\n\
          ## What this is not\n\n\
          Nothing here merges, and nothing here will merge this. The automation opens and a person \
          decides (ADR 0023). Closing this is not the end of the advisory: the vulnerable version is \
@@ -483,7 +859,7 @@ fn body(artefact: &BumpArtefact) -> String {
 /// **Alone, and that is the point.** The artefact it was derived from is under `target/`, which is
 /// ignored, so the only thing this checkout can stage is `Cargo.lock` — and a bump that also
 /// committed its own record would be a bump whose record a later run cannot regenerate.
-fn commit(branch: &str, lock: &str, artefact: &BumpArtefact) -> Result<()> {
+fn commit(branch: &str, lock: &str, artefact: &BumpArtefact, login: &str) -> Result<()> {
     fs::write("Cargo.lock", lock).context("write Cargo.lock in the checkout")?;
 
     git(&["checkout", "-B", branch], &[])?;
@@ -495,25 +871,49 @@ fn commit(branch: &str, lock: &str, artefact: &BumpArtefact) -> Result<()> {
         artefact.advisories.join(", "),
         indent(&artefact.report),
     );
-    git(
-        &[
-            // The runner's checkout has no identity of its own, and git refuses a commit without
-            // one. `.invalid` is RFC 2606 reserved, so this address reaches nobody: the pull
-            // request is attributed to the token's user by the forge, not by this line.
-            "-c",
-            "user.name=advisory-bot",
-            "-c",
-            "user.email=advisory-bot@noreply.invalid",
-            "commit",
-            "-m",
-            &message,
-        ],
-        &[],
-    )?;
+    // The runner's checkout has no identity of its own, and git refuses a commit without one.
+    // The token's account, so a product whose bot has another name does not commit as this one.
+    // `.invalid` is RFC 2606 reserved, so this address reaches nobody: the pull request is
+    // attributed to the token's user by the forge, not by this line.
+    let name = format!("user.name={login}");
+    let email = format!("user.email={login}@noreply.invalid");
+    git(&["-c", &name, "-c", &email, "commit", "-m", &message], &[])?;
     Ok(())
 }
 
-/// Push the branch.
+/// Push the branch to the token owner's fork ([`Forge::fork_git_url`]).
+///
+/// **Forced, for this one ref and nothing else** (`+HEAD:refs/heads/<branch>`), and only ever
+/// reached when the dedupe found no open pull request for this advisory set. The branch name is a
+/// function of the set ([`branch_name`]), and the dedupe reads only *open* pull requests. So a pull
+/// request closed without merging leaves its branch in the fork, the next run reports the same set,
+/// finds nothing open, and builds the same branch name again on a newer base. That is not a
+/// fast-forward of what is there, and without the `+` every night after a close would fail at this
+/// push until somebody deleted a branch in the bot's fork by hand.
+///
+/// What the force can overwrite, then, and what that costs:
+///
+/// - **The branch of a closed or merged pull request: nothing is lost.** The base repository keeps
+///   `refs/pull/<n>/head` for every pull request, and a push to a head branch updates only *open*
+///   pull requests (`GetUnmergedPullRequestsByHeadInfo` filters on `is_closed = false`), so the
+///   closed one's recorded head, maintainers' commits included, stays where it was. (Not "its
+///   commits are in the base": a squash or rebase merge leaves them out.)
+/// - **The branch of an open pull request the dedupe missed: its commits are lost.** Maintainers
+///   can push to the bump branch ([`Forge::allow_maintainer_edit`]), so this is the one case where
+///   a person's commit is overwritten — the open pull request's head moves to the rebuilt bump, and
+///   the `POST` that follows fails with the forge's "pull request already exists". It happens only
+///   on a dedupe miss: the ids edited out of that pull request's title and body, or a pull request
+///   for the same set opened between the dedupe and the push. A list too long to read is not a
+///   miss; [`find_open_pull`] fails the run past [`MAX_OPEN_PULLS`] instead.
+///
+/// A plain push would refuse that last case, and would also fail every night after any close. The
+/// close is the common case and the miss is the rare one, so the force wins, and this paragraph is
+/// where the rare one is written down.
+///
+/// **No fork sync first.** git sends whatever objects the fork lacks, however stale its default
+/// branch is, and the forge computes the pull request against the base repository's branch, not
+/// the fork's (`GetCompareInfo` adds the base as a temporary remote). What does matter is
+/// [`ensure_full_history`].
 ///
 /// The token reaches git through `GIT_ASKPASS`, not through an argument. `git push
 /// https://user:token@host/…` is the obvious way and it is worse than it looks: the token lands in
@@ -526,7 +926,7 @@ fn commit(branch: &str, lock: &str, artefact: &BumpArtefact) -> Result<()> {
 ///
 /// `credential.helper=` with an empty value disables whatever helper the runner configured, so the
 /// credentials git uses are the ones this names.
-fn push(forge: &Forge, branch: &str) -> Result<()> {
+fn push(forge: &Forge, login: &str, branch: &str) -> Result<()> {
     let scratch = Scratch::new()?;
     let askpass = scratch.dir.join("askpass.sh");
     fs::write(
@@ -538,22 +938,80 @@ fn push(forge: &Forge, branch: &str) -> Result<()> {
         .with_context(|| format!("make {} executable", askpass.display()))?;
 
     let askpass_path = askpass.display().to_string();
+    let args = push_args(forge, login, branch);
+    let env = push_env(&askpass_path, login, &forge.token);
     let result = git(
-        &[
-            "-c",
-            "credential.helper=",
-            "push",
-            &forge.git_url(),
-            &format!("HEAD:refs/heads/{branch}"),
-        ],
-        &[
-            ("GIT_ASKPASS", askpass_path.as_str()),
-            ("ADVISORY_GIT_USERNAME", forge.actor.as_str()),
-            ("ADVISORY_GIT_PASSWORD", forge.token.as_str()),
-        ],
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        &env.iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect::<Vec<_>>(),
     );
     // `Scratch::drop` removes the script; the push's outcome must not depend on that.
     println!("{}", result?.trim());
+    Ok(())
+}
+
+/// The push's argv after `git`: no helper, the fork's URL, the one forced ref. Nothing here may
+/// carry the token, which a test asserts against this function, the one [`push`] runs.
+fn push_args(forge: &Forge, login: &str, branch: &str) -> Vec<String> {
+    vec![
+        "-c".to_owned(),
+        "credential.helper=".to_owned(),
+        "push".to_owned(),
+        forge.fork_git_url(login),
+        push_refspec(branch),
+    ]
+}
+
+/// The push's extra environment: where the token goes instead of argv, read by the askpass
+/// script.
+fn push_env(askpass: &str, login: &str, token: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("GIT_ASKPASS", askpass.to_owned()),
+        ("ADVISORY_GIT_USERNAME", login.to_owned()),
+        ("ADVISORY_GIT_PASSWORD", token.to_owned()),
+    ]
+}
+
+/// The one ref the push writes, forced. See [`push`] for why the `+` is safe here.
+fn push_refspec(branch: &str) -> String {
+    format!("+HEAD:refs/heads/{branch}")
+}
+
+/// Refuse to publish from a shallow checkout.
+///
+/// `actions/checkout` fetches one commit unless told otherwise, so the bump commit's parent is a
+/// shallow tip. The push to the base repository never noticed: the base always had that tip. A
+/// fork whose default branch is behind does not, so the push has to carry a commit whose parents
+/// this clone does not have, and the receiving side refuses that unless `receive.shallowUpdate` is
+/// set — which Forgejo 15 never sets. The forge's answer (`shallow update not allowed`) names
+/// nothing useful, and whether it happens depends on how stale the fork is that night: a failure
+/// that comes and goes. Refusing every shallow checkout makes it a setting instead —
+/// `fetch-depth: 0` in `advisories.yaml`, which `cargo xtask check` also asserts.
+///
+/// `dir` is the checkout: the working directory in [`run`], a throwaway clone in the tests.
+fn ensure_full_history(dir: &Path) -> Result<()> {
+    // Not through `git()`, which returns stderr: the answer is on stdout.
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--is-shallow-repository"])
+        .output()
+        .context("`git rev-parse` could not be run — is git in the dev shell?")?;
+    if !output.status.success() {
+        bail!(
+            "`git rev-parse --is-shallow-repository` exited {}: {}",
+            output.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if String::from_utf8_lossy(&output.stdout).trim() == "true" {
+        bail!(
+            "nothing is published: the checkout is shallow, and a shallow clone cannot push the \
+             bump to a fork that is behind the base (the forge refuses with `shallow update not \
+             allowed`). Check out with `fetch-depth: 0`, or run `git fetch --unshallow` first."
+        );
+    }
     Ok(())
 }
 
@@ -617,7 +1075,58 @@ mod tests {
             title: title.to_owned(),
             body: body.to_owned(),
             html_url: "https://forge.invalid/pulls/1".to_owned(),
+            number: 1,
+            allow_maintainer_edit: false,
+            head: None,
         }
+    }
+
+    /// A dedupe hit re-sends the maintainer-edit flag only for the bot's own fork head that lacks
+    /// it: never for a legacy same-repository head (the bot has read there, so it would 403 every
+    /// night), never for someone else's pull request, never twice.
+    #[test]
+    fn a_dedupe_hit_re_sends_the_maintainer_edit_only_for_the_bots_fork_head() {
+        let parsed: Pull = serde_json::from_str(
+            r#"{"number":161,"title":"t","body":"b","html_url":"u","allow_maintainer_edit":false,
+                "head":{"ref":"refs/pull/161/head","repo":{"full_name":"advisory-bot/rust-app-template"}}}"#,
+        )
+        .expect("the list's shape");
+        assert_eq!(parsed.number, 161);
+        assert!(needs_maintainer_edit(
+            &parsed,
+            "advisory-bot",
+            "rust-app-template"
+        ));
+
+        let with_head = |full_name: Option<&str>, editable: bool| Pull {
+            allow_maintainer_edit: editable,
+            head: Some(PullHead {
+                repo: full_name.map(|name| RepoName {
+                    full_name: name.to_owned(),
+                }),
+            }),
+            ..pull("t", "b")
+        };
+        let owes = |pull: &Pull| needs_maintainer_edit(pull, "advisory-bot", "rust-app-template");
+
+        // The forge compares names case-insensitively, and so does this.
+        assert!(owes(&with_head(
+            Some("Advisory-Bot/Rust-App-Template"),
+            false
+        )));
+        // Already editable: nothing to send.
+        assert!(!owes(&with_head(
+            Some("advisory-bot/rust-app-template"),
+            true
+        )));
+        // A pull request from before RT-122, its head in the base: never patched.
+        assert!(!owes(&with_head(Some("manjo/rust-app-template"), false)));
+        // Someone else's fork, a deleted head repository, no head at all.
+        assert!(!owes(&with_head(Some("hermes/rust-app-template"), false)));
+        assert!(!owes(&with_head(None, false)));
+        assert!(!owes(&pull("t", "b")));
+        // The bot's fork of something else is not this fork.
+        assert!(!owes(&with_head(Some("advisory-bot/pilot"), false)));
     }
 
     /// The dedupe is the thing that decides whether a nightly writes to the repository, and it is
@@ -710,19 +1219,12 @@ mod tests {
     /// halves of the property, pinned rather than left to a reader noticing.
     #[test]
     fn the_token_reaches_curl_through_its_configuration_and_not_its_arguments() {
-        let forge = Forge {
-            server: "https://forge.invalid".to_owned(),
-            owner: "manjo".to_owned(),
-            repo: "rust-app-template".to_owned(),
-            actor: "advisory-bot".to_owned(),
-            token: "sekrit".to_owned(),
-            base: "master".to_owned(),
-        };
+        let forge = forge();
 
         assert_eq!(
             forge.curl_config(),
-            "user = \"advisory-bot:sekrit\"\n",
-            "curl reads `user = \"name:password\"` from its -K file; a change here changes how the \
+            "header = \"Authorization: token sekrit\"\n",
+            "curl reads `header = \"…\"` from its -K file; a change here changes how the \
              credential is delivered"
         );
 
@@ -730,30 +1232,372 @@ mod tests {
         // round trip rather than terminating the value early.
         let quoted = Forge {
             token: r#"a"b\c"#.to_owned(),
-            ..Forge {
-                server: "https://forge.invalid".to_owned(),
-                owner: "manjo".to_owned(),
-                repo: "rust-app-template".to_owned(),
-                actor: "advisory-bot".to_owned(),
-                token: "sekrit".to_owned(),
-                base: "master".to_owned(),
-            }
+            ..self::forge()
         };
         assert_eq!(
             quoted.curl_config(),
-            "user = \"advisory-bot:a\\\"b\\\\c\"\n",
+            "header = \"Authorization: token a\\\"b\\\\c\"\n",
             "an unescaped quote would end the value and leave the rest of the token as a curl \
              option"
         );
+    }
 
-        // And the URL builder, which is the other half of what a call is made of.
+    /// The push `run` makes, as argv and environment: to the fork, one forced ref, no credential
+    /// helper, and the token in the askpass variable and nowhere in argv.
+    #[test]
+    fn the_push_argv_goes_to_the_fork_and_never_carries_the_token() {
+        let forge = forge();
+        let args = push_args(
+            &forge,
+            "advisory-bot",
+            "chore/advisories-RUSTSEC-2026-0111-abc",
+        );
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "credential.helper=",
+                "push",
+                "https://forge.invalid/advisory-bot/rust-app-template.git",
+                "+HEAD:refs/heads/chore/advisories-RUSTSEC-2026-0111-abc",
+            ]
+        );
+        for arg in &args {
+            assert!(!arg.contains(&forge.token), "argv carries the token: {arg}");
+            assert!(!arg.contains("/manjo/"), "the push goes to the base: {arg}");
+        }
+
+        let env = push_env("/tmp/askpass.sh", "advisory-bot", &forge.token);
+        let carrying: Vec<_> = env
+            .iter()
+            .filter(|(_, value)| value.contains(&forge.token))
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(carrying, ["ADVISORY_GIT_PASSWORD"]);
+        assert!(env.contains(&("ADVISORY_GIT_USERNAME", "advisory-bot".to_owned())));
+        assert!(env.contains(&("GIT_ASKPASS", "/tmp/askpass.sh".to_owned())));
+    }
+
+    /// The create call `run` sends: the head on the fork, into the base branch, with the title
+    /// and body it was given.
+    #[test]
+    fn the_pull_request_payload_names_the_fork_head_and_the_base() {
+        let payload = pull_request_payload(
+            "master",
+            "advisory-bot",
+            "chore/advisories-x",
+            "Advisory bump: x",
+            "body",
+        );
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "head": "advisory-bot:chore/advisories-x",
+                "base": "master",
+                "title": "Advisory bump: x",
+                "body": "body",
+            })
+        );
+    }
+
+    /// The maintainer-edit `PATCH` needs the index, so an answer without one is an error.
+    #[test]
+    fn the_created_pull_request_must_carry_its_number() {
+        let opened = parse_opened(
+            r#"{"number":161,"html_url":"https://forge.invalid/manjo/r/pulls/161","state":"open"}"#,
+        )
+        .expect("a created pull request");
+        assert_eq!(opened.number, 161);
+        assert_eq!(opened.html_url, "https://forge.invalid/manjo/r/pulls/161");
+        assert!(parse_opened(r#"{"html_url":"https://forge.invalid/x"}"#).is_err());
+        assert!(parse_opened("not json").is_err());
+    }
+
+    /// Pages of `size` pull requests, numbered from `first`, none of which covers anything.
+    fn page(first: usize, size: usize) -> Vec<Pull> {
+        (first..first + size)
+            .map(|n| pull(&format!("PR {n}"), ""))
+            .collect()
+    }
+
+    /// The dedupe reads until a short page, finds a match on any page, and refuses to answer
+    /// "not open" past its bound rather than let a forced push run on a guess.
+    #[test]
+    fn the_dedupe_pages_until_a_short_page_and_fails_past_its_bound() {
+        let ids = vec!["RUSTSEC-2026-0111".to_owned()];
+
+        // Two full pages and a short one: three reads, nothing found.
+        let mut asked = Vec::new();
+        let found = find_open_pull(&ids, 50, |n| {
+            asked.push(n);
+            Ok(page(n * 100, if n < 3 { 50 } else { 7 }))
+        })
+        .expect("a short page ends the walk");
+        assert!(found.is_none());
+        assert_eq!(asked, [1, 2, 3]);
+
+        // An empty first page: one read.
+        let mut reads = 0;
+        assert!(
+            find_open_pull(&ids, 50, |_| {
+                reads += 1;
+                Ok(Vec::new())
+            })
+            .expect("empty")
+            .is_none()
+        );
+        assert_eq!(reads, 1);
+
+        // A match on the second page is found, and the walk stops there.
+        let mut asked = Vec::new();
+        let found = find_open_pull(&ids, 50, |n| {
+            asked.push(n);
+            let mut pulls = page(n * 100, 50);
+            if n == 2 {
+                pulls[10] = pull("Advisory bump", "cleared RUSTSEC-2026-0111");
+            }
+            Ok(pulls)
+        })
+        .expect("found");
+        assert_eq!(found.expect("a match").body, "cleared RUSTSEC-2026-0111");
+        assert_eq!(asked, [1, 2]);
+
+        // Full pages forever: it stops at the bound, as an error, not as "none".
+        let mut reads = 0;
+        let error = find_open_pull(&ids, 50, |n| {
+            reads += 1;
+            Ok(page(n * 100, 50))
+        })
+        .expect_err("past the bound is a failure");
+        assert_eq!(reads, MAX_OPEN_PULLS / 50);
+        assert!(error.to_string().contains("forced"), "{error}");
+
+        // And a failed read is the run's failure, not an empty list.
+        assert!(find_open_pull(&ids, 50, |_| bail!("500")).is_err());
+    }
+
+    /// A shallow clone is refused and a full one is not, against real git, because the property is
+    /// git's answer, not this function's logic.
+    #[test]
+    fn a_shallow_checkout_is_refused_and_a_full_one_is_not() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@noreply.invalid",
+                    "-c",
+                    "init.defaultBranch=master",
+                    "-c",
+                    "protocol.file.allow=always",
+                ])
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .expect("git runs");
+            assert!(
+                status.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        };
+        run(&["init", "-q", "source"]);
+        for message in ["one", "two"] {
+            run(&[
+                "-C",
+                "source",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ]);
+        }
+        let url = format!("file://{}", root.path().join("source").display());
+        run(&["clone", "-q", "--depth", "1", &url, "shallow"]);
+        run(&["clone", "-q", &url, "full"]);
+
+        let error = ensure_full_history(&root.path().join("shallow"))
+            .expect_err("a --depth 1 clone is shallow");
+        assert!(error.to_string().contains("fetch-depth: 0"), "{error}");
+        ensure_full_history(&root.path().join("full")).expect("a full clone is not shallow");
+    }
+
+    /// Two scratch directories alive at once are two directories, and dropping the inner one
+    /// leaves the outer one's files alone — the nesting `send_json` and `curl_status` have.
+    #[test]
+    fn nested_scratch_directories_do_not_share_a_path() {
+        let outer = Scratch::new().expect("outer");
+        let payload = outer.dir.join("payload.json");
+        fs::write(&payload, "{}").expect("payload");
+        let outer_dir = outer.dir.clone();
+        {
+            let inner = Scratch::new().expect("inner");
+            assert_ne!(inner.dir, outer.dir);
+            let mode = fs::metadata(&inner.dir)
+                .expect("inner")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        }
+        assert!(
+            payload.exists(),
+            "the inner scratch removed the outer one's file"
+        );
+        drop(outer);
+        assert!(!outer_dir.exists(), "the outer scratch removes itself");
+    }
+
+    /// A forge whose base is `manjo/rust-app-template`.
+    fn forge() -> Forge {
+        Forge {
+            server: "https://forge.invalid/".to_owned(),
+            owner: "manjo".to_owned(),
+            repo: "rust-app-template".to_owned(),
+            token: "sekrit".to_owned(),
+            base: "master".to_owned(),
+        }
+    }
+
+    /// The whole of RT-122 in two URLs: the API (dedupe, pull request) is the base's, and the push
+    /// is the fork's. The fork is named after the base repository and owned by the token's
+    /// account, never `manjo` and never a hard-coded repository name.
+    #[test]
+    fn the_push_goes_to_the_fork_and_the_pull_request_to_the_base() {
+        let forge = forge();
         assert_eq!(
             forge.api("/pulls"),
             "https://forge.invalid/api/v1/repos/manjo/rust-app-template/pulls"
         );
         assert_eq!(
-            forge.git_url(),
-            "https://forge.invalid/manjo/rust-app-template.git"
+            forge.fork_git_url("advisory-bot"),
+            "https://forge.invalid/advisory-bot/rust-app-template.git"
         );
+        let product = Forge {
+            owner: "acme".to_owned(),
+            repo: "pilot".to_owned(),
+            ..forge
+        };
+        assert_eq!(
+            product.fork_git_url("acme-bot"),
+            "https://forge.invalid/acme-bot/pilot.git"
+        );
+        // Forced, and for exactly one ref: never a bare `+HEAD` or a pattern.
+        assert_eq!(
+            push_refspec("chore/advisories-RUSTSEC-2026-0111-abc123"),
+            "+HEAD:refs/heads/chore/advisories-RUSTSEC-2026-0111-abc123"
+        );
+    }
+
+    /// The cross-repository head, spelled the way Forgejo 15's `parseCompareInfo` splits it: one
+    /// colon, the account first. A bare branch would be read as a branch of the base, where the
+    /// bot can no longer push.
+    #[test]
+    fn the_pull_request_head_names_the_fork_owner_and_the_branch() {
+        let head = pull_head("advisory-bot", "chore/advisories-RUSTSEC-2026-0111-abc123");
+        assert_eq!(
+            head,
+            "advisory-bot:chore/advisories-RUSTSEC-2026-0111-abc123"
+        );
+        assert_eq!(head.matches(':').count(), 1, "{head}");
+    }
+
+    #[test]
+    fn the_login_is_the_forges_answer_and_an_empty_one_is_an_error() {
+        assert_eq!(
+            parse_login(r#"{"id":7,"login":"advisory-bot","full_name":""}"#).expect("login"),
+            "advisory-bot"
+        );
+        assert!(parse_login(r#"{"id":7}"#).is_err());
+        assert!(parse_login(r#"{"login":""}"#).is_err());
+        assert!(parse_login("not json").is_err());
+    }
+
+    /// The fork check is what turns a missing setup step into a message that says how to do it,
+    /// rather than a push or a `POST` failing with the forge's words. Every branch of it.
+    #[test]
+    fn the_fork_must_exist_and_be_a_fork_of_the_base() {
+        let forge = forge();
+        let answer = |fork: bool, parent: Option<&str>| {
+            serde_json::json!({
+                "full_name": "advisory-bot/rust-app-template",
+                "fork": fork,
+                "parent": parent.map(|name| serde_json::json!({ "full_name": name })),
+            })
+            .to_string()
+        };
+
+        // The fork of the base: nothing to say. Case does not matter, as it does not to the forge.
+        assert_eq!(
+            fork_problem(
+                &forge,
+                "advisory-bot",
+                200,
+                &answer(true, Some("manjo/rust-app-template"))
+            ),
+            None
+        );
+        assert_eq!(
+            fork_problem(
+                &forge,
+                "advisory-bot",
+                200,
+                &answer(true, Some("Manjo/Rust-App-Template"))
+            ),
+            None
+        );
+
+        // Missing: say how to create it, and that the base access is read.
+        let missing = fork_problem(&forge, "advisory-bot", 404, r#"{"message":"not found"}"#)
+            .expect("a missing fork is a problem");
+        assert!(
+            missing.contains("advisory-bot/rust-app-template does not exist"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("POST /api/v1/repos/manjo/rust-app-template/forks"),
+            "{missing}"
+        );
+        assert!(missing.contains("read, not write"), "{missing}");
+        // A fork already there under another name cannot be forked again; it is renamed.
+        assert!(
+            missing.contains("rename that fork to rust-app-template"),
+            "{missing}"
+        );
+
+        // A repository of that name that is not a fork at all.
+        let plain = fork_problem(&forge, "advisory-bot", 200, &answer(false, None))
+            .expect("a plain repository is a problem");
+        assert!(
+            plain.contains("is not a fork of manjo/rust-app-template"),
+            "{plain}"
+        );
+
+        // A fork of something else: the push and the forge would disagree about where the head is.
+        let elsewhere = fork_problem(
+            &forge,
+            "advisory-bot",
+            200,
+            &answer(true, Some("hermes/rust-app-template")),
+        )
+        .expect("a fork of another repository is a problem");
+        assert!(
+            elsewhere.contains("is a fork of hermes/rust-app-template"),
+            "{elsewhere}"
+        );
+
+        // Any other answer is carried, not guessed at.
+        let denied = fork_problem(
+            &forge,
+            "advisory-bot",
+            403,
+            "token does not have read:repository",
+        )
+        .expect("a 403 is a problem");
+        assert!(denied.contains("403"), "{denied}");
+        assert!(denied.contains("read:repository"), "{denied}");
+        assert!(fork_problem(&forge, "advisory-bot", 200, "<html>").is_some());
     }
 }

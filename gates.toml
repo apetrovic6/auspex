@@ -202,6 +202,13 @@ path = ["typos"]
 local = true
 ci = ["ci-pure"]
 
+# TOML formatting, against `taplo.toml` (RT-88). The same shape as `typos`: fast, offline, and a
+# question about the commit, so it runs in both places and needs no reason.
+[[gate]]
+path = ["taplo"]
+local = true
+ci = ["ci-pure"]
+
 # Rustdoc with warnings denied. Whole-workspace, `--no-deps`; a broken intra-doc link failed no
 # gate before AUS-49, and the same command runs locally (`doc`, in `just ci`) and as `ci-doc`.
 [[gate]]
@@ -227,7 +234,6 @@ path = ["deny"]
 local = false
 ci = ["ci-impure", "advisories"]
 reason = "its result depends on today's advisory database as much as on the commit, and fetching that needs the network; an advisory published overnight is information, not a reason to fail the gate someone runs before pushing. The scheduled job runs it with `--fix` for the other half of the same reason: the bump it produces is a change to a committed lockfile, and the only honest way to make one is a pull request somebody reviews"
-
 
 
 # Publishing (decision 5). The template never pushes its own images.

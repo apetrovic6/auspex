@@ -495,13 +495,13 @@ impl IdentityContext for RequestContext {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::convert::Infallible;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, Once};
 
     use connectrpc::ErrorCode;
     use http::{HeaderValue, Response};
-    use tracing::subscriber::DefaultGuard;
     use tracing::{Level, Subscriber};
 
     use super::*;
@@ -666,11 +666,68 @@ mod tests {
     }
 
     impl LoggedEvents {
-        /// A handle to the recording, taken before the recorder is installed: `set_default` moves
-        /// it, and the assertion is made afterwards.
+        /// A handle to the recording the assertions read.
         #[must_use]
         fn handle(&self) -> Logged {
             Arc::clone(&self.events)
+        }
+    }
+
+    thread_local! {
+        /// The recording of events emitted on this thread, while a log test is running.
+        ///
+        /// Thread-local because tests run in parallel and assert on disjoint recordings; the
+        /// *subscriber* in front of it cannot be, for the reason [`Router`] gives.
+        static CURRENT: RefCell<Option<Logged>> = const { RefCell::new(None) };
+    }
+
+    /// The one subscriber this test binary installs, which routes each event to the recording of
+    /// the thread that emitted it.
+    ///
+    /// A process-wide subscriber rather than `subscriber::set_default`, because callsite interest
+    /// is cached process-wide: whichever dispatcher registers `resolve`'s `debug!`/`warn!` first
+    /// decides, for every thread, whether those callsites are ever dispatched. A parallel run's
+    /// first registration is usually a test with no subscriber, caching `never` and making every
+    /// later recording empty — and a thread-local `rebuild_interest_cache` only narrows the race,
+    /// because another thread's registration overwrites the global answer again. With one
+    /// subscriber installed before any test emits, there is one answer, `always`, and the
+    /// recordings stay per-thread.
+    struct Router;
+
+    impl Subscriber for Router {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            // Every event, at every level: the assertion is about *which* level each arm chose,
+            // and a filter here would be the thing that decides the answer.
+            true
+        }
+
+        // The span half is empty on purpose. `Subscriber` has no defaults for it, and this crate
+        // emits events, not spans — the spans on a request belong to `RpcLayer` and
+        // `telemetry::http_layer`, in a nest this crate's tests do not build.
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            // Events from a thread with no recording are dropped: another test owns them, or no
+            // test does. This is also why installing one subscriber globally is safe.
+            let Some(events) = CURRENT.with(|current| current.borrow().clone()) else {
+                return;
+            };
+            let mut capture = Capture(None);
+            event.record(&mut capture);
+            events
+                .lock()
+                .expect("no test poisons this")
+                .push((*event.metadata().level(), capture.0.unwrap_or_default()));
         }
     }
 
@@ -695,46 +752,30 @@ mod tests {
         }
     }
 
-    impl Subscriber for LoggedEvents {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            // Every event, at every level: the assertion is about *which* level each arm chose,
-            // and a filter here would be the thing that decides the answer.
-            true
-        }
+    /// Restores "this thread records nothing" when the test ends.
+    struct Recording;
 
-        // The span half is empty on purpose. `Subscriber` has no defaults for it, and this crate
-        // emits events, not spans — the spans on a request belong to `RpcLayer` and
-        // `telemetry::http_layer`, in a nest this crate's tests do not build.
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut capture = Capture(None);
-            event.record(&mut capture);
-            self.events
-                .lock()
-                .expect("no test poisons this")
-                .push((*event.metadata().level(), capture.0.unwrap_or_default()));
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            CURRENT.with(|current| *current.borrow_mut() = None);
         }
     }
 
-    /// Install `recorder` as this thread's subscriber for the rest of the test.
+    /// Record this thread's events into `recorder` for the rest of the test.
     ///
-    /// Thread-local, and `#[tokio::test]` runs the whole future on the test thread, which is where
-    /// `resolve` emits its event. The guard restores the previous subscriber on drop.
-    fn record_logging(recorder: LoggedEvents) -> (Logged, DefaultGuard) {
+    /// The subscriber is installed process-wide, once, before the recording starts: interest is
+    /// global, so a per-thread install leaves the callsites' answer to whichever test arrives
+    /// first. The recording is thread-local, so parallel tests cannot read each other's events.
+    /// `#[tokio::test]` runs the whole future on the test thread, which is where `resolve` emits.
+    fn record_logging(recorder: &LoggedEvents) -> (Logged, Recording) {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            tracing::subscriber::set_global_default(Router)
+                .expect("the crate's tests install no other global subscriber");
+        });
         let events = recorder.handle();
-        let guard = tracing::subscriber::set_default(recorder);
-        (events, guard)
+        CURRENT.with(|current| *current.borrow_mut() = Some(recorder.handle()));
+        (events, Recording)
     }
 
     /// The lines logged at `level`, out of a recording.
@@ -878,7 +919,7 @@ mod tests {
         // complaint this whole change answers is that a product's own outage left nothing in a log
         // a deployment actually emits: `debug` is below what anybody runs at, so the line this arm
         // replaced was not a place anybody could look.
-        let (events, _guard) = record_logging(LoggedEvents::default());
+        let (events, _guard) = record_logging(&LoggedEvents::default());
         through_layer(
             request_with(&format!("Bearer {GUESSED_TOKEN}")),
             Arc::new(FakeVerifier::unavailable()),
@@ -911,7 +952,7 @@ mod tests {
         // production log, which turns refusing them cheaply into a denial of service on the log
         // itself. That is why this arm keeps `debug` and why keeping it has to be asserted rather
         // than left alone because nobody touched it.
-        let (events, _guard) = record_logging(LoggedEvents::default());
+        let (events, _guard) = record_logging(&LoggedEvents::default());
         through_layer(
             request_with(&format!("Bearer {GUESSED_TOKEN}")),
             Arc::new(FakeVerifier::rejecting()),

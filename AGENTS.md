@@ -17,7 +17,7 @@ checkout rather than a missing shell. Enter it once with `devenv shell`, or pref
 command with `devenv shell -- `.
 
 ```sh
-just ci        # what CI runs: check-repo, check, build, test, typos, doc, cross-check
+just ci        # what CI runs: check-repo, check, build, test, typos, taplo, doc, cross-check
 ```
 
 If that passes, the change is structurally sound. If you change only Rust,
@@ -193,4 +193,7 @@ Match the surrounding code. Specific to this repository:
 - Commit messages carry the reasoning for everything smaller, including the option that
   lost.
 - Justfiles are thin delegations to `just/*.just`. Shared logic goes in the module.
+- TOML is formatted by taplo, configured in `taplo.toml`: four-space indents, arrays left in the
+  layout they were written in. `just fmt` applies it and `just taplo` checks it (`just ci`,
+  ci-pure). The dependency snapshot is excluded, and the config says why.
 - Prefer a check in `tools/xtask` over a sentence in a README when a rule can be enforced.

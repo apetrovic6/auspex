@@ -2,6 +2,12 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-24
+- **Amended:** 2026-11-27 — the bot publishes from its own fork (RT-122). The branch goes to
+  `{login}/{repo}` and the pull request is opened here with `head = "{login}:{branch}"`, so the bot
+  needs only read on this repository, the token gains `read:user` to learn `{login}`, and the pull
+  request is made editable by maintainers, so they can still push fixes to it. Amended
+  rather than superseded: one scoped token, never merging, the dedupe on open pull requests, and
+  branch protection all stand. See the amendment at the end.
 
 ## Context
 
@@ -87,6 +93,10 @@ next paragraph exists. `write:issue` is not needed: a pull request is created th
 a human account that happens to have the rights; a human's token carries every repository that
 human can reach, and the blast radius of a leak should be one lockfile.
 
+*(Since the 2026-11-27 amendment the scope is `write:repository` and `read:user`, and the
+`write:repository` half reaches the bot's own fork, not this repository: the bot has read here.
+See the amendment at the end.)*
+
 **A token that can push to `master` is the thing to avoid, and Forgejo's branch protection on
 `master` is how that is enforced rather than hoped.** `write:repository` is a repository-wide
 scope — it does not come in a per-branch flavour — so the push target cannot be narrowed by
@@ -160,3 +170,164 @@ default for the actor that triggered the run, which for a `schedule` event is no
 repository controls or can see from its own files, and a credential whose scope is decided
 elsewhere is the opposite of what this record is for. If it turns out to be exactly
 `write:repository` on this instance, that is a measurement and an amendment, not an assumption.
+
+## Amendment, 2026-11-27: the bot publishes from its fork (RT-122)
+
+**Context.** The homelab's trusted-CI dispatcher (HOM-32) gives a `master` push run the CI upload
+credentials (ncps and sccache) only when no account outside its trust list can write to the
+repository. `advisory-bot` was a write collaborator here for one reason: `cargo xtask advisory-pr`
+pushed its bump branch into this repository. That alone made every trusted run on `master` fall
+back to untrusted. The write was never needed for what the bot does. It proposes, and anyone who
+can read a repository can propose to it from a fork, the way `hermes` already does (Forgejo
+`flow: 0`, head repository `hermes/rust-app-template`).
+
+**Decision.** The bot has **read** on this repository and owns a fork of it under the same name.
+The step:
+
+- asks the forge which account the token is (`GET /api/v1/user`), not `GITHUB_ACTOR`. In a
+  scheduled run that variable names the job's actor, and the fork is the token's;
+- checks that `{login}/{repo}` exists and is a fork of *this* repository, and fails naming the
+  setup below when it is not;
+- pushes the branch to `{server}/{login}/{repo}.git`, with `GIT_ASKPASS` and no token in argv, as
+  before;
+- opens the pull request here, `POST /repos/{owner}/{repo}/pulls` with
+  `head = "{login}:{branch}"`, and deduplicates against this repository's open pull requests,
+  as before, but now reading every page of them;
+- marks the pull request editable by maintainers
+  (`PATCH /repos/{owner}/{repo}/pulls/{index}`, `{"allow_maintainer_edit": true}`). When the
+  branch was in this repository, a maintainer could push a fix to it. On the bot's fork only this
+  flag allows that, and the create call cannot set it (`CreatePullRequestOption` has no such
+  field, and the column defaults to false). A failure here comes after the pull request exists,
+  so the run says the pull request is open but not maintainer-editable, and fails. Only the
+  poster can set the flag (`SetAllowEdits`), so the next nights fix it themselves. A dedupe hit
+  whose head is the bot's fork and which is still not editable gets the `PATCH` again. A legacy
+  pull request with its head in this repository never does, because the bot has only read here
+  and the `PATCH` would 403 every night.
+
+All of it was measured against the Forgejo source the forge runs (now **15.0.12**), not assumed:
+
+- **The head spelling.** `parseCompareInfo` (`routers/api/v1/repo/pull.go`) splits `head` on `:`.
+  One part is a branch of the base, two are `<user>:<branch>`, more is a 404. The user part names
+  an account: the forge then takes that account's fork of the base by relationship
+  (`GetForkedRepo`), whatever it is called. A user has at most one fork of a repository
+  (`ErrForkAlreadyExist`). So the check that the repository at `{login}/{repo}` is that fork is
+  what makes the URL the push uses and the repository the forge reads the same one.
+- **Read is enough to open it.** The same function asks for read on the base's code and pull
+  requests, and read on the head's code. The route adds `reqToken()` and nothing that needs write.
+- **Who may make it editable.** `SetAllowEdits` (`services/pull/edits.go`) allows the pull
+  request's poster when it can write the head repository: the bot, on its own fork.
+- **The scope.** The pulls endpoints and the fork lookup sit under
+  `tokenRequiresScopes(Repository)` (`routers/api/v1/api.go`). The `POST` and the `PATCH` on this
+  repository need `write:repository`, the `GET`s need read, and write implies read. The git push
+  checks the same category (`CheckRepoScopedToken`, `routers/web/repo/githttp.go`), so pushing to
+  the bot's own fork is `write:repository` too. **`GET /api/v1/user` is under
+  `tokenRequiresScopes(User)`,** so the token needs `read:user` as well. Without it the answer is
+  403 `token does not have at least one of required scope(s): [read:user]`. `write:issue` is still
+  not needed: `/pulls` is not in the issue group. `read:user` is the price of not trusting
+  `GITHUB_ACTOR`, and it buys more than the profile, emails and settings: every `GET` in the
+  `/user` group answers to it. That includes `GET /user/actions/runners/registration-token`,
+  which returns the bot's active runner registration token and **creates one** if there is none
+  (`routers/api/v1/shared/runners.go`), so a leaked token can register a runner for the bot's
+  own repositories, its forks. It also covers the bot's user-level Actions variables, with their
+  values, its runners' jobs, and its hooks. The reach is small, because the forks hold no secrets,
+  the bot keeps Actions off on them (setup, below), and this repository's fork-PR CI runs on this
+  repository's runners. But it is real, which is why it is written here.
+- **The API credential is the token header.** curl's `-K` file carries
+  `Authorization: token …`, not `user = "name:token"`. The first call is the one that learns the
+  name, and Forgejo ignores a basic-auth username when the password is a token
+  (`services/auth/method/basic.go`), so the old label only looked like an identity.
+
+Three consequences of pushing somewhere that is not the base, all in the code with their
+reasoning:
+
+- **The checkout fetches the whole history** (`fetch-depth: 0`). With one commit, the bump's parent
+  is a shallow tip. A fork behind the base lacks it, and git refuses to receive from a shallow
+  clone unless `receive.shallowUpdate` is set, which Forgejo never sets. So the nightly would
+  have failed exactly on the nights the fork was stale. `advisory-pr` refuses a shallow checkout,
+  and `cargo xtask check` asserts the setting. No fork sync is needed: git sends what the fork
+  lacks, and the forge compares the pull request against the base's branch (`GetCompareInfo` adds
+  the base as a temporary remote), not the fork's.
+- **The push is forced for its one ref** (`+HEAD:refs/heads/<branch>`), and it runs only when the
+  dedupe found no open pull request for this advisory set. The branch name is a function of the
+  advisory set, and the dedupe reads only open pull requests. So after a close without merging,
+  the next night rebuilds the same name on a newer base, which is not a fast-forward. Without the
+  `+`, every night after a close would fail until somebody deleted the branch in the fork. What
+  the force overwrites:
+  - **A closed or merged pull request's branch: nothing is lost.** This repository keeps
+    `refs/pull/<n>/head` for every pull request, and a push to a head branch updates only open
+    pull requests (`GetUnmergedPullRequestsByHeadInfo` filters on `is_closed = false`), so the
+    closed one's recorded head stays. "Its commits are already in the base" would not be the
+    reason: a squash or rebase merge leaves them out.
+  - **An open pull request's branch, when the dedupe missed it: a maintainer's commit on it is
+    lost.** Maintainers can push to that branch now, so this is the one way a person's work is
+    overwritten. It takes a miss: the ids edited out of that pull request's title and body, or a
+    pull request for the same set opened between the dedupe and the push. The `POST` after it then
+    fails with the forge's "pull request already exists", so the run is red when it happens.
+- **The dedupe reads every page.** The forge caps a page at its `MAX_RESPONSE_ITEMS` (50 here,
+  from `GET /api/v1/settings/api`), whatever `limit` asks for. The old single request of "100" was
+  50, and anything past it was invisible. The dedupe now reads pages until a short one. Past 1000
+  open pull requests it fails rather than answer "not open", because the push after that answer is
+  forced.
+
+**What stands.** One scoped secret, in the nightly, on one step. Never merging. Deduplicating on
+open pull requests. Branch protection on `master`, which is now belt and braces twice over: the
+token cannot reach this repository's branches at all.
+
+**One-time setup**, per repository that runs the nightly (the template and every product):
+
+1. As the bot, fork the repository under the same name: the Fork button, or
+   `POST /api/v1/repos/{owner}/{repo}/forks` with the bot's token. If the bot already has a fork
+   under another name, or the base was renamed after the fork was made, rename that fork. Forking
+   again fails, because a user has one fork of a repository.
+2. Disable Actions on the fork. The fork never needs them, because fork-PR CI runs in this
+   repository. Left on, `advisories.yaml` can start running in the fork at 06:17. Forking
+   registers no schedules, but saving the fork's unit settings with Actions enabled does, and so
+   does a push to its default branch (`services/repository/setting.go`,
+   `services/actions/notifier_helper.go`). It would then fail every night where nobody looks.
+3. Mint the bot's token with `write:repository` and `read:user`, set an expiry, and store it as
+   `ADVISORY_PR_TOKEN`.
+4. Set the bot's collaborator access on the base repository to **read**.
+5. Expect the bot's CI runs to wait for approval, and approve them from the pull request. A fork
+   pull request is implicitly trusted to run workflows only when its poster can write the Actions
+   unit of the base (`services/actions/trust.go`). With read, a run needs an explicit "always
+   trust", and that is **not** permanent. The trust row is deleted after 90 days without a run
+   that checked it (`RevokeInactiveActionUser`, `models/actions/user.go`, swept weekly), and the bot
+   opens pull requests only when a fixable advisory lands. A bump months after the last one will
+   wait for approval again. The nightly stays green meanwhile ("already covers"), so the pull
+   request page is the only place that shows it. Whether HOM-32 counts that per-repository trust
+   flag as anything is that ticket's question. It is not write access to the repository.
+
+**Rollout order.** The forge-side steps come first and the code merges last. The new code
+refuses to run without the fork and without `read:user`, so merging before either fails loudly
+from the first night with a bump: the fork check names the setup, or `/user` answers 403. A night
+with nothing to publish exits 0 before either check runs, so the failure waits for the first
+bump. The live estate did it this way: the
+fork, the read grant and the new token through tofunix, then this change. Between the read grant
+and the merge, a night with a bump fails at the old code's push to this repository, which read
+now refuses. That is red, not quiet, and it ends with the merge. An estate that wants no such
+night can do the read grant last instead: fork, token, merge, read.
+
+**Not taken, and not measured: a repository-restricted token.** Forgejo 15 can limit a token to
+named repositories (`models/auth/access_token_resource.go`, enforced through a permission reducer,
+`models/repo/authz.go`). A token limited to the bot's fork could not write here even if the
+collaborator setting regressed, and the base, being public, would still be readable. Nobody has
+checked whether the pull-request `POST` passes the reducer with such a token, so it is recorded as
+a possible narrowing, not a requirement.
+
+**What was rejected.**
+
+- **Keeping write and adding the bot to the trust list.** That spends the property HOM-32 exists
+  for on an account whose only need was one branch a night.
+- **A workflow variable naming the bot's login.** No new scope, but it is a second record of the
+  account that can disagree with the token, and the step would push to a fork the token does not
+  own and fail with the forge's words, not its own.
+- **Syncing the fork before pushing** (`POST /repos/{login}/{repo}/sync_fork`). A second write,
+  and a race with `master` moving, to fix a problem the full history fixes without either.
+- **Finding the fork through `GET /repos/{owner}/{repo}/forks` instead of `/user`.** Repository
+  scope only, so no `read:user`, and the listing gives the fork's real name. It was kept as an
+  option and not taken. The fork is identified by `permissions.admin` across a paginated list of
+  every fork of the base, which picks "a fork this token administers", not "the token's fork".
+  `/user` answers who the token is directly, and its cost is the reach written down above.
+- **Telling maintainers to refresh after merging, rather than making the branch editable.**
+  This leaves the bump branch writable by the bot alone. But a semver-compatible bump that breaks
+  a build, which the body says can happen, could then only be fixed in a second pull request.

@@ -37,8 +37,8 @@ shared := "nixpkgs crane rust-overlay connectrpc"
 # branch says today, which is exactly how the two locks drifted apart in the first place.
 #
 # `devenv update <name>` one input at a time, never bare `devenv update`: devenv's own inputs
-# (devenv, git-hooks, android-nixpkgs, rustfs) are not part of this agreement, and moving them
-# here would ride an unrelated upgrade along with a lock fix.
+# (devenv, git-hooks) are not part of this agreement, and moving them here would ride an
+# unrelated upgrade along with a lock fix.
 [script('bash')]
 sync:
     set -euo pipefail
@@ -55,8 +55,8 @@ sync:
     text = open("devenv.yaml").read()
     for name in shared:
         node = nodes[root["inputs"][name]]["locked"]
-        # devenv spells a pinned github input `github:owner/repo/rev` (the rustfs input already
-        # does), which is the same reference Nix records in a lock.
+        # devenv spells a pinned github input `github:owner/repo/rev` (devenv.yaml's git-hooks
+        # input is the unpinned form of it), which is the same reference Nix records in a lock.
         url = f"github:{node['owner']}/{node['repo']}/{node['rev']}"
         # Two-space input, four-space `url:`. Literal spaces rather than a counted regex: just
         # interpolates anything inside double braces, so a `{2}` quantifier would arrive here
