@@ -140,7 +140,7 @@ struct FacetName {
 /// feedback loop for this defect class is "someone opens the project on a Mac, months
 /// later", which is the shape invariant checks in this repository exist to close. `bea8c4f` renamed
 /// one such variant after the fact and recorded the reason in the core's own doc comment;
-/// this is what stops the next one being a matter of memory. [ADR 0007](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0007-identifiers-stay-literal.md) has a name written
+/// this is what stops the next one being a matter of memory. [ADR 0007](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0007-identifiers-stay-literal.md) has a name written
 /// once in Rust reaching every platform and ADR 0009 has a platform project derive from an
 /// app rather than be written by hand; both assume the name is one every generator can say,
 /// and this is the only place that assumption is checked.

@@ -18,7 +18,7 @@
     # The template this product was instantiated from, at the revision it was
     # created at. `nix flake lock --update-input template` writes the node, and
     # `nix/template-pin.nix` reads that node's revision back out for `just add`.
-    template.url = "git+https://forge.ugalabugala.org/manjo/rust-app-template?rev=9a40690b725310f872572c0b9450c35da9615e1f";
+    template.url = "git+https://forge.ugalabugala.org/manjo/rust-app-template?rev=28bc0e2f5c6c18ef6b26530dd379c38680c6468e";
     # The template's own inputs are this product's, so pinning the origin adds one
     # node rather than a second nixpkgs, crane, rust-overlay and connectrpc.
     template.inputs.nixpkgs.follows = "nixpkgs";
@@ -34,7 +34,7 @@
   };
 
   outputs =
-    { self, nixpkgs, crane, rust-overlay, connectrpc, ... }:
+    inputs@{ self, nixpkgs, crane, rust-overlay, connectrpc, ... }:
     let
       # Nixpkgs 26.11 dropped Intel Darwin; listing it made --all-systems fail (RT-85).
       systems = [
@@ -264,6 +264,8 @@ exec cli ${cmd} "$@"'';
             add = mkApp "add" [ cli toolchain ] "";
             add-client = mkApp "add-client" [ cli toolchain ] "";
             add-shell = mkApp "add-shell" [ cli toolchain ] "";
+            # Replay must use the pinned template's CLI and source, not this product's tree.
+            inherit (inputs.template.apps.${system}) replay;
             cli = asApp cli;
           };
           clashes = builtins.attrNames (builtins.intersectAttrs cliApps releaseApps);

@@ -138,7 +138,7 @@ bundle prefix — are substituted as they are copied. From a donor that is the `
 code path; from the skeleton it is the sentinels. Either way the copy then reconciles with
 the organisation prefix the app's own `boltffi.toml` declares — the same adoption
 `just add crux-app` performs on the core it writes, and an invariant in `cargo xtask check`
-fails if the two ever disagree ([ADR 0010](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0010-the-org-prefix-is-adopted-on-use.md)). The app's Justfile discovers `platforms/*` at
+fails if the two ever disagree ([ADR 0010](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0010-the-org-prefix-is-adopted-on-use.md)). The app's Justfile discovers `platforms/*` at
 runtime, so it needs no edit.
 
 Either source can be the wrong shape for the core, and it says which way round: a donor

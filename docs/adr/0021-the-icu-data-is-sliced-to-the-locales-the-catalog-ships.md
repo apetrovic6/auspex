@@ -194,7 +194,7 @@ not the first thing in the pipeline to need the internet. The other option open 
 job of its own, was never taken: a job is a schedule, a runner and a cache policy, and one
 recipe does not outweigh that.
 
-*(Since [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) neither job exists. The CLDR release is pinned, so `nix/cldr.nix` fetches it
+*(Since [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) neither job exists. The CLDR release is pinned, so `nix/cldr.nix` fetches it
 once as a fixed-output derivation and `icu4x-datagen` runs offline against the store path —
 which made the gate a derivation, `outputs.ci-i18n-data`, and the network excuse along with the
 job it belonged to went away. The gap this record names is closed by a check that now runs on

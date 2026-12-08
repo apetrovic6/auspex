@@ -97,7 +97,7 @@
 //! - **Giving `xtask` a lib target** so a pipeline driver could `use xtask::deny::triage` is
 //!   typed and parse-free, and it makes the thing that runs the gate depend on repository tooling
 //!   as a library, for nothing the next option does not give. (There is no driver any more —
-//!   [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) replaced it with derivations and `devenv shell -- just` — and the rejection stands
+//!   [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) replaced it with derivations and `devenv shell -- just` — and the rejection stands
 //!   anyway: the workflows invoke this subcommand, which is the option below.)
 //! - **So the subcommand does the whole job.** `cargo xtask deny --fix` runs the gate, folds the
 //!   verdict, runs the updates, re-runs the gate and leaves the result on disk. The predicate

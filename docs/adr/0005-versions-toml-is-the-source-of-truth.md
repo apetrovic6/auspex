@@ -28,7 +28,7 @@ documentation: they name the file, the key, both values and often why they must 
 Every new cross-tool version belongs there with a check, or the arrangement decays into a
 file that is merely usually right. The dagger CLI and the `dagger-sdk` crate were added on
 exactly that basis — they speak a session protocol versioned together, and a mismatch fails
-at connect time naming neither side. Both pins left with the pipeline that needed them (ADR [0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md)), which is the other half of the rule: a version nothing depends on is a version nothing
+at connect time naming neither side. Both pins left with the pipeline that needed them (ADR [0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md)), which is the other half of the rule: a version nothing depends on is a version nothing
 can disagree with, and keeping it is a check that can only ever pass.
 
 ## What was rejected, and why

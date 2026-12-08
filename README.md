@@ -59,7 +59,26 @@ CLI's own rename, drops the template-only machinery, and records the revision it
 as the product's `template` input. `just add` inside the product then fetches the CLI from
 that pinned revision, so an old product's scaffolder is the version its revision pinned —
 the same property a lockfile gives a dependency graph. See
-[ADR 0026](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0026-the-front-end-is-a-binary-and-products-pin-it.md).
+[ADR 0026](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0026-the-front-end-is-a-binary-and-products-pin-it.md).
+
+Regenerate auspex from the recorded answers and generator history into an empty directory
+outside the checkout:
+
+```sh
+rev=$(nix eval --raw --impure -f nix/template-pin.nix)
+nix run .#replay -- --recipe .template/recipe.toml \
+    --into /path/to/empty-output --template-rev "$rev" --no-pin
+```
+
+`--no-pin` writes the exact origin without relocking the scratch copy. Replay uses the
+recorded product name and authors, not the output directory name or your git config,
+and verifies that the regenerated recipe matches. Keep `.template/inputs/` with the
+recipe if a generator captures entity sources. Migrations record their resolved
+`--timestamp YYYYMMDD_HHMMSS`. Legacy version-1 recipes need their original
+`[new].name` supplied by hand before replay.
+
+Replay only trusted recipes: recorded `cargo xtask` steps run the generated product's
+Rust code, not a sandbox.
 
 Identifiers stay literal and renaming is code with tests, so a product is renamed the same
 way any time afterwards, not only at instantiation:
@@ -272,11 +291,9 @@ Without `apps/*/platforms/android` (auspex today), `ci-android` logs a generatio
 runs any `devenv` command, and its platform loops do no work; `just pipeline` omits
 `outputs.ci-android-generated` too.
 
-The template CLI's half of that fix arrives with the next move of the template pin (to
-`5dd58a1` or later). `just add` runs the CLI at the pinned `9a40690`, where `just add crux-app`
-restores the `app-gates: generate-android` block in `gates.toml` even with no Android platform,
-and `cargo xtask check` then fails. Until the pin moves, empty that block by hand after `just add
-crux-app`, and put it back if the app later gets `just add platform-android`.
+The pinned CLI still predates its half of RT-75 (`5dd58a1`). After `just add crux-app`
+without an Android platform, empty the `app-gates: generate-android` block in `gates.toml`
+so `cargo xtask check` passes. Restore the block if the app later gets `just add platform-android`.
 
 Because a stage is a derivation, its cache is the binary cache every machine already
 substitutes from — `https://ncps.noosphere.uk` — rather than a directory on whichever runner
@@ -299,7 +316,7 @@ rather than of the commit. The nightly is also the only thing that writes back t
 turns a bump into a pull request from the bot's own fork, and never merges it (ADR 0023).
 
 Where every gate runs is written down in `gates.toml` and checked, because a recipe nothing
-reaches reads exactly like a recipe everything reaches (ADR 0022). [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) records why the
+reaches reads exactly like a recipe everything reaches (ADR 0022). [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) records why the
 pipeline has this shape.
 
 ## Adding something new
@@ -310,11 +327,11 @@ appends its tool and arguments in order (xtask's check-only `--breakdown` is omi
 This permanent file is generator-written; failed/refused commands and disposable build
 output are not recorded. Concurrent recipe writes fail fast rather than lose history.
 If an older product has no recipe, reconstruct it once by hand from its history:
-`version = 1`, `[new]` fields `authors`, `repository`, `license`, `description`, `app`,
+`version = 1`, `[new]` fields `name`, `authors`, `repository`, `license`, `description`, `app`,
 `org`, `drop_example`, then earlier `[[step]]` entries in order. If recording fails after
-a generator succeeds, its error prints the exact entry to append once after fixing the
-error; do not rerun the generator.
-The template itself has no recipe. See [ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0030-products-update-by-regenerating-and-merging.md).
+a generator succeeds, it prints recovery instructions; follow them once after fixing the
+error. Do not rerun the generator.
+The template itself has no recipe. See [ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0030-products-update-by-regenerating-and-merging.md).
 
 | `just add …` | Creates | Notes |
 |---|---|---|

@@ -1,4 +1,4 @@
-//! Generator-written product history ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/9a40690b725310f872572c0b9450c35da9615e1f/docs/adr/0030-products-update-by-regenerating-and-merging.md)).
+//! Generator-written product history ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0030-products-update-by-regenerating-and-merging.md)).
 //!
 //! Kept in xtask's library, which the CLI depends on: products retain `tools/xtask`
 //! but strip `tools/cli`. A library target shares the format without another crate.
@@ -22,19 +22,35 @@
 //! `.template/recipe.lock` through read, parse, write and atomic rename. A contender
 //! errors rather than silently losing a step. Keep the gitignored lock file: unlinking
 //! it would let processes lock different inodes. Earlier recipe bytes remain verbatim.
-
+//!
+//! Version 1 gains optional `new.name` and default-empty step `inputs`. Old recipes
+//! still parse unchanged; replay requires the name rather than guessing identity.
+//! Each input names a workspace-relative file stored verbatim under
+//! `.template/inputs/<zero-based-step-index>/<path>`. Non-template generator inputs
+//! are captured when read, not reconstructed from a later database or working tree.
+//! Only `services/<svc>/src/entities/<file>.rs` may be snapshotted; record, read
+//! (including invariants), and restore enforce that allow-list independently.
+//! Reading preflights every command and argument before replay creates a product:
+//! only the generators listed above are accepted, and escaping paths are refused.
+//! Replay still executes the product's own xtask code, so recipes must be trusted.
+mod inputs;
+mod steps;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+pub use inputs::{Source, append_with_inputs, restore_inputs};
 use serde::{Deserialize, Serialize};
+pub use steps::validate_timestamp;
 
 pub const PATH: &str = ".template/recipe.toml";
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct New {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub authors: String,
     pub repository: String,
     pub license: String,
@@ -49,6 +65,8 @@ pub struct New {
 pub struct Step {
     pub tool: Tool,
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -58,7 +76,7 @@ pub enum Tool {
     Xtask,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     version: u32,
@@ -72,7 +90,21 @@ pub struct Recipe {
 /// # Errors
 /// Returns an error for unreadable, malformed, incomplete or unsupported recipes.
 pub fn read(root: &Path) -> Result<Recipe> {
-    parse(&read_text(root)?)
+    let recipe = parse(&read_text(root)?)?;
+    inputs::validate(&recipe, &root.join(".template/inputs"))?;
+    Ok(recipe)
+}
+
+/// Read a recipe and its adjacent `inputs/` sidecar.
+///
+/// # Errors
+/// Refuses invalid recipes, missing snapshots, orphan files or unsafe input paths.
+pub fn read_file(path: &Path) -> Result<Recipe> {
+    let recipe = parse(
+        &std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
+    )?;
+    inputs::validate(&recipe, &path.with_file_name("inputs"))?;
+    Ok(recipe)
 }
 
 fn read_text(root: &Path) -> Result<String> {
@@ -115,6 +147,11 @@ fn parse(text: &str) -> Result<Recipe> {
         "unsupported recipe version {}",
         recipe.version
     );
+    steps::argument(&recipe.new.app, false)?;
+    steps::argument(&recipe.new.org, false)?;
+    for (index, step) in recipe.steps.iter().enumerate() {
+        steps::validate(step).with_context(|| format!("invalid recipe step {index}"))?;
+    }
     Ok(recipe)
 }
 
@@ -144,35 +181,7 @@ pub fn create(root: &Path, new: New) -> Result<()> {
 /// Refuses locked, unreadable, malformed or unsupported history, or reports write failures.
 /// The error includes the exact entry to add by hand after a successful generator.
 pub fn append(root: &Path, tool: Tool, args: Vec<String>) -> Result<()> {
-    let entry = entry(tool, args)?;
-    append_entry(root, &entry).with_context(|| {
-        format!(
-            "generator succeeded, but recording in {PATH} failed; do not rerun the generator.\n\
-             Resolve the error, then append this exact TOML entry once by hand:\n\n{entry}"
-        )
-    })
-}
-
-fn entry(tool: Tool, args: Vec<String>) -> Result<String> {
-    #[derive(Serialize)]
-    struct Entry {
-        step: [Step; 1],
-    }
-    toml::to_string(&Entry {
-        step: [Step { tool, args }],
-    })
-    .context("serializing recipe entry")
-}
-
-fn append_entry(root: &Path, entry: &str) -> Result<()> {
-    let _lock = lock(root)?;
-    let mut text = read_text(root)?;
-    parse(&text)?;
-    // Serialize only the new entry: comments, quoting and whitespace of every
-    // earlier entry must survive byte for byte.
-    text.push('\n');
-    text.push_str(entry);
-    replace(&root.join(PATH), text.as_bytes())
+    append_with_inputs(root, tool, args, &[])
 }
 
 fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -223,8 +232,13 @@ pub fn check(root: &Path, checked: &mut usize, problems: &mut Vec<String>) {
         if let Err(error) = read(root) {
             problems.push(format!("{PATH}: {error:#}"));
         }
-    } else if root.join(PATH).exists() {
-        problems.push(format!("{PATH}: recipe must be absent in the template"));
+    } else {
+        if root.join(PATH).exists() {
+            problems.push(format!("{PATH}: recipe must be absent in the template"));
+        }
+        if root.join(".template/inputs").exists() {
+            problems.push(".template/inputs: snapshots must be absent in the template".into());
+        }
     }
 }
 
@@ -232,8 +246,9 @@ pub fn check(root: &Path, checked: &mut usize, problems: &mut Vec<String>) {
 mod tests {
     use super::*;
 
-    fn answers() -> New {
+    pub(super) fn answers() -> New {
         New {
+            name: None,
             authors: "A <a@example.org>".into(),
             repository: "https://example.org".into(),
             license: "MIT".into(),
@@ -278,11 +293,13 @@ mod tests {
             vec![
                 Step {
                     tool: Tool::Cli,
-                    args
+                    args,
+                    inputs: Vec::new(),
                 },
                 Step {
                     tool: Tool::Xtask,
-                    args: vec!["add-database".into(), "billing".into()]
+                    args: vec!["add-database".into(), "billing".into()],
+                    inputs: Vec::new(),
                 },
             ]
         );
@@ -304,7 +321,14 @@ mod tests {
             "version = 1\n".to_owned(),
         ] {
             std::fs::write(dir.path().join(PATH), &text).expect("write");
-            assert!(append(dir.path(), Tool::Cli, vec!["add".into()]).is_err());
+            assert!(
+                append(
+                    dir.path(),
+                    Tool::Cli,
+                    vec!["add".into(), "lib-crate".into(), "probe".into()]
+                )
+                .is_err()
+            );
             assert!(create(dir.path(), answers()).is_err());
             assert_eq!(
                 std::fs::read_to_string(dir.path().join(PATH)).expect("unchanged"),
@@ -351,7 +375,8 @@ mod tests {
             recovery.step,
             vec![Step {
                 tool: Tool::Cli,
-                args: args.clone()
+                args: args.clone(),
+                inputs: Vec::new(),
             }]
         );
         assert_eq!(
@@ -364,7 +389,8 @@ mod tests {
             read(dir.path()).expect("read").steps,
             vec![Step {
                 tool: Tool::Cli,
-                args
+                args,
+                inputs: Vec::new(),
             }]
         );
     }

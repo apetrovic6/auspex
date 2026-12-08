@@ -2,6 +2,7 @@
 version = 1
 
 [new]
+name = "auspex"
 authors = "apetrovic <petrovicante6@gmail.com>"
 repository = "https://forge.noosphere.uk/manjo/auspex"
 license = "MIT OR Apache-2.0"

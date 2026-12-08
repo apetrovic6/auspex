@@ -1656,3 +1656,139 @@ async fn a_refresh_with_no_configured_usable_key_keeps_the_old_cache() {
     // Two fetches: the initial one and the (failed) refresh.
     assert_eq!(idp.jwks_hits(), 2);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The local key set (`Verifier::local`, ADR 0031): an issuer verifying its own tokens
+// ---------------------------------------------------------------------------------------------
+
+/// The issuer a local verifier is configured with. Never contacted: nothing listens there, and
+/// a verifier that tried would fail these tests by answering `Unavailable`.
+const LOCAL_ISSUER: &str = "http://127.0.0.1:1";
+
+fn local_config() -> Config {
+    Config {
+        issuer: LOCAL_ISSUER.to_owned(),
+        audience: AUDIENCE.to_owned(),
+        algorithms: crate::AlgorithmSet::from_strs(&["ES256".to_owned()]).expect("ES256"),
+    }
+}
+
+fn local_verifier(keys: &[(&str, SigningKey)]) -> Verifier {
+    let jwks = json!({
+        "keys": keys.iter().map(|(kid, key)| key.jwk(kid)).collect::<Vec<_>>(),
+    });
+    Verifier::local(&local_config(), &jwks).expect("a usable local key set")
+}
+
+#[tokio::test]
+async fn a_local_verifier_accepts_a_token_signed_by_its_own_key() {
+    let verifier = local_verifier(&[("own", SigningKey::Ec)]);
+    let token = testing::sign(SigningKey::Ec, "own", &testing::claims(LOCAL_ISSUER));
+    let principal = verifier.verify_token(&token).await.expect("its own token");
+    assert_eq!(principal.subject, SUBJECT);
+}
+
+#[tokio::test]
+async fn a_local_verifier_never_answers_unavailable_for_an_unknown_kid() {
+    // The remote verifier would try to fetch for this; a local one has nothing to ask, so
+    // an unknown `kid` is a statement about the token.
+    let verifier = local_verifier(&[("own", SigningKey::Ec)]);
+    let token = testing::sign(SigningKey::Ec, "elsewhere", &testing::claims(LOCAL_ISSUER));
+    assert_rejected(verifier.verify_token(&token).await, "an unknown kid");
+}
+
+#[tokio::test]
+async fn a_local_verifier_keeps_every_other_check() {
+    let verifier = local_verifier(&[("own", SigningKey::Ec)]);
+    let mut claims = testing::claims(LOCAL_ISSUER);
+
+    claims["iss"] = json!("https://someone-else.example");
+    let token = testing::sign(SigningKey::Ec, "own", &claims);
+    assert_rejected(verifier.verify_token(&token).await, "a foreign issuer");
+
+    let mut claims = testing::claims(LOCAL_ISSUER);
+    claims["aud"] = json!("another-audience");
+    let token = testing::sign(SigningKey::Ec, "own", &claims);
+    assert_rejected(verifier.verify_token(&token).await, "another audience");
+
+    let mut claims = testing::claims(LOCAL_ISSUER);
+    claims["exp"] = json!(testing::now() - 120);
+    let token = testing::sign(SigningKey::Ec, "own", &claims);
+    assert_rejected(verifier.verify_token(&token).await, "an expired token");
+
+    let mut claims = testing::claims(LOCAL_ISSUER);
+    claims["sub"] = json!(" ");
+    let token = testing::sign(SigningKey::Ec, "own", &claims);
+    assert_rejected(verifier.verify_token(&token).await, "a blank subject");
+
+    // The allow-list is read from the header: an RS256 token is refused by an ES256 verifier
+    // whatever key it names.
+    let token = testing::sign(SigningKey::A, "own", &testing::claims(LOCAL_ISSUER));
+    assert_rejected(
+        verifier.verify_token(&token).await,
+        "an algorithm not configured",
+    );
+}
+
+#[tokio::test]
+async fn a_local_verifier_accepts_every_published_key() {
+    // Rotation (ADR 0031): the old key stays published while tokens it signed are alive.
+    let verifier = local_verifier(&[("new", SigningKey::Ec), ("old", SigningKey::Ed25519)]);
+    let token = testing::sign(SigningKey::Ec, "new", &testing::claims(LOCAL_ISSUER));
+    verifier
+        .verify_token(&token)
+        .await
+        .expect("the signing key");
+    // An `EdDSA` key under "old" is not usable for ES256, so a token naming it is refused by
+    // the key-fit rule, not accepted because the kid is known.
+    let token = testing::sign(SigningKey::Ec, "old", &testing::claims(LOCAL_ISSUER));
+    assert_rejected(
+        verifier.verify_token(&token).await,
+        "a kid whose key does not fit",
+    );
+}
+
+#[test]
+fn a_local_key_set_with_nothing_usable_is_refused() {
+    let only_rsa = json!({ "keys": [SigningKey::A.jwk("k1")] });
+    assert!(matches!(
+        Verifier::local(&local_config(), &only_rsa),
+        Err(ConfigError::NoLocalKeys)
+    ));
+    assert!(matches!(
+        Verifier::local(&local_config(), &json!({ "keys": [] })),
+        Err(ConfigError::NoLocalKeys)
+    ));
+    assert!(matches!(
+        Verifier::local(&local_config(), &json!({})),
+        Err(ConfigError::NoLocalKeys)
+    ));
+}
+
+#[tokio::test]
+async fn a_local_kid_published_twice_is_trusted_for_neither_key() {
+    let jwks = json!({
+        "keys": [SigningKey::Ec.jwk("own"), SigningKey::Ec.jwk("own"), SigningKey::Ec.jwk("other")],
+    });
+    let verifier = Verifier::local(&local_config(), &jwks).expect("one usable kid remains");
+    let token = testing::sign(SigningKey::Ec, "own", &testing::claims(LOCAL_ISSUER));
+    assert_rejected(verifier.verify_token(&token).await, "an ambiguous kid");
+    let token = testing::sign(SigningKey::Ec, "other", &testing::claims(LOCAL_ISSUER));
+    verifier
+        .verify_token(&token)
+        .await
+        .expect("the unambiguous kid");
+}
+
+#[test]
+fn a_local_verifier_is_held_to_the_issuer_rule() {
+    let jwks = json!({ "keys": [SigningKey::Ec.jwk("own")] });
+    let config = Config {
+        issuer: "http://id.example.com".to_owned(),
+        ..local_config()
+    };
+    assert!(matches!(
+        Verifier::local(&config, &jwks),
+        Err(ConfigError::InsecureIssuer)
+    ));
+}

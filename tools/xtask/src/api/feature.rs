@@ -83,7 +83,11 @@ use crate::repo;
 /// Returns an error if the service has no schema plumbing, the table's entity has not been
 /// generated yet, the feature already exists, or the slice cannot be mounted in
 /// `startup.rs`.
-pub fn new_feature(service: &str, name: &str, table: Option<&str>) -> Result<()> {
+pub fn new_feature(
+    service: &str,
+    name: &str,
+    table: Option<&str>,
+) -> Result<Vec<crate::recipe::Source>> {
     let service = Service::open(service)?;
     service.require_database()?;
 
@@ -97,7 +101,7 @@ pub fn new_feature(service: &str, name: &str, table: Option<&str>) -> Result<()>
     report(&service, &outcome.written, &amended)?;
 
     next_steps(&service, &outcome.fields, &outcome.entity, &outcome.methods);
-    Ok(())
+    Ok(outcome.inputs)
 }
 
 /// What one slice produced, so the reporting can stay outside the generation.
@@ -116,6 +120,7 @@ pub(super) struct Outcome {
     entity: String,
     /// The methods the slice declares, as `tests/<svc>/auth.rs` names them.
     methods: Vec<String>,
+    inputs: Vec<crate::recipe::Source>,
 }
 
 /// The generation itself, and the half a test can drive.
@@ -165,11 +170,16 @@ pub(super) fn scaffold_slice(
         );
     };
 
+    let entity_bytes = std::fs::read(&entity)?;
     let schema::Entity {
         fields,
         infrastructure,
-    } = schema::fields_from_entity(&std::fs::read_to_string(&entity)?)?;
+    } = schema::fields_from_entity(std::str::from_utf8(&entity_bytes)?)?;
     let source = service.rel(&entity);
+    let inputs = vec![crate::recipe::Source {
+        path: source.clone(),
+        bytes: entity_bytes,
+    }];
 
     if let Some(repeated) = fields.iter().find(|field| field.repeated) {
         bail!(
@@ -190,7 +200,20 @@ pub(super) fn scaffold_slice(
     let methods = routed_methods(&names);
 
     let writes = slice_files(service, &names, &fields, &infrastructure);
-    let planned = plan_mount(service, &names, &methods)?;
+    let mut planned = plan_mount(service, &names, &methods)?;
+    let module = service.src("entities/mod.rs");
+    let registered = read_for_edit(service, &module)?;
+    let declaration = format!("pub mod {};", names.table);
+    if !registered.lines().any(|line| line.trim() == declaration) {
+        // The parsed entity may have been restored without sea-orm-cli's registry.
+        // Register only this table; never snapshot or replace other entities.
+        let updated = if registered.lines().any(|line| line.starts_with("pub mod ")) {
+            rustedit::insert_mod(&registered, &declaration, "")?
+        } else {
+            format!("{registered}\n{declaration}\n")
+        };
+        planned.push((module, updated));
+    }
 
     let written = writes.commit(service)?;
     write_planned(service, &planned)?;
@@ -201,6 +224,7 @@ pub(super) fn scaffold_slice(
         fields,
         entity: source,
         methods,
+        inputs,
     })
 }
 
@@ -1583,6 +1607,33 @@ mod tests {
     use crate::api::fixtures::{service_with_entities, tree};
 
     const FEATURE: &str = "probe-lake";
+
+    #[test]
+    fn only_the_parsed_entity_is_snapshotted_and_other_sources_are_untouched() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let service = service_with_entities(directory.path(), FEATURE);
+        let entity = service.src("entities/probe_lakes.rs");
+        let bytes = std::fs::read(&entity).expect("entity");
+        let unrelated = service.src("entities/counters.rs");
+        std::fs::write(&unrelated, "unrelated template-owned entity").expect("counter");
+        std::fs::write(service.src("entities/mod.rs"), "//! Table modules.\n").expect("registry");
+        let result = scaffold_slice(&service, FEATURE, None).expect("generate");
+        assert_eq!(
+            result
+                .inputs
+                .iter()
+                .map(|input| (&input.path, &input.bytes))
+                .collect::<Vec<_>>(),
+            vec![(&service.rel(&entity), &bytes)]
+        );
+        assert_eq!(
+            std::fs::read_to_string(unrelated).expect("counter"),
+            "unrelated template-owned entity"
+        );
+    }
 
     /// The seven files a slice is made of, as this test expects to find them.
     fn slice_files(service: &Service) -> Vec<std::path::PathBuf> {

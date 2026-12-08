@@ -446,6 +446,15 @@ fn implement(source: &str, method: &Method) -> Result<String> {
 }
 
 /// The handler, gate and all.
+///
+/// It calls `{Dto}::from(..)` and never `try_from`, because the conversion `domain::body`
+/// renders for this method is always a `From` (RT-45). That conversion is a `TryFrom` only when
+/// the request has a message-typed field, and this generator cannot produce one: the request's
+/// fields come from `--field`, whose type parser refuses a message (`FieldType::parse`), and a
+/// request message already in the contract is refused in `Plan::resolve` — the way to give a
+/// method one is to hand-edit the proto and run `new-domain`, which writes the DTO but no
+/// handler. If `--field` ever accepts a message type, this must match the conversion's
+/// fallibility, with the error mapped through the feature's `ConnectError` conversion.
 fn handler(method: &Method) -> String {
     let Method {
         feature_snake,
@@ -465,6 +474,7 @@ fn handler(method: &Method) -> String {
          \x20       request: ServiceRequest<'_, {pascal}Request>,\n\
          \x20   ) -> ServiceResult<{pascal}Response> {{\n\
          {gate}\
+         \x20       // `From`, not `try_from`: the generator's `handler` says why it is always a `From`.
          \x20       // Owned and converted where every other handler in this slice does it, so\n\
          \x20       // the generated `From` is wired up rather than merely written.\n\
          \x20       let dto = {dto}::from(request.to_owned_message());\n\
