@@ -1,9 +1,9 @@
-# Seven gate jobs run on separate runners; a trusted push first warms the shared host dependency
+# CI jobs run on separate runners; a trusted push first warms the shared host dependency
 # layers for the jobs that use them.
 #
 #   ci-pure-check — pure check/lint/packaging derivations (`devenv build outputs.ci-pure-check`):
-#                fmt, clippy, xtask/cli checks, typos, taplo, nixfmt, proto check, i18n check-data,
-#                trunk build, service packages and image validation.
+#                fmt, clippy, rustdoc, xtask checks, typos, taplo, nixfmt, proto and i18n checks,
+#                auspex release and consumer checks.
 #   ci-pure-test  — pure build and test derivations (`devenv build outputs.ci-pure-test`):
 #                `ci-build` → `ci-test`, split out of the old ci-pure job so checks and tests run
 #                in parallel on separate slots (RT-159).
@@ -13,10 +13,10 @@
 #   ci-changes — PR-only fingerprints for ci-vm and ci-android.
 #
 # Each host step names its job's profile (nix/profiles.nix), never the bare `devenv shell`. The
-# bare shell is the developer's: 17.1 GiB with Android Studio, the emulator and its system image,
-# and the desktop, web and `devenv up` stacks. ci-impure's profile is 3.5 GiB of it and
-# ci-android's 9.1 GiB, measured in RT-105. `cargo xtask check` refuses a bare `devenv shell`
-# step here, or one naming a profile nix/profiles.nix doesn't define.
+# bare shell is the developer's: 18.8 GiB with Android Studio, the emulator and its system image,
+# and the desktop, web and `devenv up` stacks. AUS-50 measured the ci-impure profile at 5.8 GiB.
+# `cargo xtask check` refuses a bare `devenv shell` step here or in `advisories.yaml`, or one
+# naming a profile different from the one assigned to its job.
 #
 # Runner prerequisites, all provided via hostPackages on the NixOS runners:
 # `nix`, `devenv`, `git`, `bash`, coreutils, `jq`, `cargo`/`rustc`, `cacert`. Four runners

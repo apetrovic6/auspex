@@ -199,6 +199,8 @@ let
 
       # The `xtask` alias every `cargo xtask` invocation resolves through.
       (maybe "/.cargo/config.toml")
+      # nextest reads its test groups from here (the deploylog multi-process tests run alone).
+      (maybe "/.config/nextest.toml")
 
       # Root files the build/test/check read.
       (maybe "/README.md")
@@ -2103,7 +2105,7 @@ let
       ]
       ++ map craneLib.fileset.commonCargoSources crateDirs
       ++ map maybe (map (m: "/" + m.dir + "/src") disc.members)
-    )) buildJunk;
+    )) (lib.fileset.unions ([ buildJunk ] ++ map (m: maybe "/${m.dir}/tests") disc.members));
   };
 
   # The crate's own version for the package's name (`nix profile list` shows it), read from its
@@ -2651,7 +2653,14 @@ let
       craneLib.cargoNextest (
         hostArgs
         // {
-          src = testSrc;
+          src =
+            if
+              lib.pathExists (src + "/.config/nextest.toml")
+              && !lib.pathExists (testSrc + "/.config/nextest.toml")
+            then
+              throw "ci-test: testSrc omits the checkout's .config/nextest.toml"
+            else
+              testSrc;
           # `advisory_pr::tests::the_refresh_runs_in_the_template_and_in_no_product`
           # tests whether the snapshot directory exists, not its contents. Filesets
           # cannot carry an empty directory: preserve just this fact, including absence
