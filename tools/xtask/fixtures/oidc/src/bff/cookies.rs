@@ -5,8 +5,9 @@
 //! - **Flow cookie** `__Host-login-flow`: `State` + PKCE verifier. `SameSite=Lax`,
 //!   `Path=/`, `Max-Age=600`, encrypted. The `__Host-` prefix requires `Secure` and no
 //!   `Domain` (RFC 6265bis §5.5.8).
-//! - **Session cookie** `__Host-session`: the refresh token. `SameSite=Strict`, `Path=/`,
-//!   encrypted. No max-age, so it lasts until the browser closes or logout clears it.
+//! - **Session cookie** `__Host-session`: the refresh token — the `IdP`'s, or, on a service that
+//!   is its own issuer (`crates/accounts`), the product's own opaque one. `SameSite=Strict`,
+//!   `Path=/`, encrypted. No max-age, so it lasts until the browser closes or logout clears it.
 //!
 //! # Key
 //!
@@ -17,8 +18,8 @@
 use std::fmt;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use axum::http::{HeaderMap, header};
 use base64::Engine;
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
 /// 32 bytes for AES-256-GCM.
@@ -32,6 +33,13 @@ const NONCE_LEN: usize = 12;
 pub struct CookieKeySetting(String);
 
 impl CookieKeySetting {
+    /// Wrap configured text, for a caller whose settings type holds the key itself
+    /// (`accounts::AuthSettings::cookie_key`).
+    #[must_use]
+    pub const fn new(text: String) -> Self {
+        Self(text)
+    }
+
     /// Decode a configured AES-256-GCM key.
     ///
     /// # Errors
@@ -89,7 +97,7 @@ impl CookieKey {
             UnboundKey::new(&AES_256_GCM, &self.0).expect("a 32-byte key is valid"),
         );
         let mut nonce = [0_u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        aws_lc_rs::rand::fill(&mut nonce).expect("the system CSPRNG is available");
         let mut output = Vec::with_capacity(NONCE_LEN + plaintext.len() + 16);
         output.extend_from_slice(&nonce);
         output.extend_from_slice(plaintext);
@@ -167,10 +175,21 @@ pub struct InvalidCookie;
 // -------------------------------------------------------------------------------------------------
 
 /// The encrypted value stored in `__Host-session`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionValue {
-    /// The OIDC refresh token.
+    /// The refresh token: the OIDC provider's, or the product's own issuer's (`crates/accounts`).
     pub refresh_token: String,
+}
+
+// Redacted: the refresh token is the session itself, and a `?session` in a log line must not be
+// a usable copy of it (design §3.1: no log yields a usable token). `RefreshToken` and
+// `AccessToken` in `crates/accounts` redact theirs the same way.
+impl fmt::Debug for SessionValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionValue")
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl SessionValue {
@@ -202,10 +221,46 @@ impl SessionValue {
         let json = key.open(&sealed).map_err(|_| InvalidCookie)?;
         serde_json::from_slice(&json).map_err(|_| InvalidCookie)
     }
+
+    /// The session a request carries in `__Host-session`, if there is one and it opens with
+    /// `key`.
+    ///
+    /// Reads **every** `Cookie` field: HTTP/2 lets a client send its cookies as several header
+    /// fields (RFC 9113 §8.2.3), and reading only the first loses a session that sits in another.
+    /// The first `__Host-session` found, in field order, is the one opened, as it was when only
+    /// one field was read.
+    #[must_use]
+    pub fn from_headers(headers: &HeaderMap, key: &CookieKey) -> Option<Self> {
+        let value = cookie_value(headers, "__Host-session")?;
+        Self::from_cookie_value(value, key).ok()
+    }
+}
+
+/// The value of the first cookie called `name`, across every `Cookie` header field in order.
+///
+/// A field that is not visible ASCII is skipped rather than ending the search: it cannot carry a
+/// sealed value, which is base64url, and the cookie may still be in a later field.
+pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|field| field.to_str().ok())
+        .find_map(|field| parse_cookie(field, name))
+}
+
+fn parse_cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(value) = trimmed.strip_prefix(&prefix) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// The encrypted value stored in `__Host-login-flow`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FlowValue {
     /// The `OAuth2` `state` parameter — a random string checked on callback.
     pub state: String,
@@ -213,6 +268,18 @@ pub struct FlowValue {
     pub code_verifier: String,
     /// The PKCE code challenge method (S256).
     pub code_challenge_method: String,
+}
+
+// Redacted for `SessionValue`'s reason: `state` and the verifier are short-lived, but they are
+// what a callback checks, so neither belongs in a log. The method is public.
+impl fmt::Debug for FlowValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlowValue")
+            .field("state", &"[REDACTED]")
+            .field("code_verifier", &"[REDACTED]")
+            .field("code_challenge_method", &self.code_challenge_method)
+            .finish()
+    }
 }
 
 impl FlowValue {
@@ -267,12 +334,17 @@ pub(crate) fn clear_flow_cookie() -> String {
 }
 
 /// Build a `Set-Cookie` header value for the session cookie.
-pub(crate) fn set_session_cookie(value: &str) -> String {
+///
+/// Public so a service that is its own issuer sets the same cookie, byte for byte, as the OIDC
+/// BFF does (ADR 0029's attributes).
+#[must_use]
+pub fn set_session_cookie(value: &str) -> String {
     format!("__Host-session={value}; HttpOnly; Secure; SameSite=Strict; Path=/")
 }
 
 /// Build a `Set-Cookie` header value to clear the session cookie.
-pub(crate) fn clear_session_cookie() -> String {
+#[must_use]
+pub fn clear_session_cookie() -> String {
     "__Host-session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0".to_owned()
 }
 
@@ -430,5 +502,150 @@ mod tests {
         let header = super::clear_session_cookie();
         assert!(header.contains("Max-Age=0"));
         assert!(header.contains("__Host-session="));
+    }
+
+    // Moved from `routes.rs` with `parse_cookie`, unchanged.
+    #[test]
+    fn parse_cookie_extracts_value() {
+        assert_eq!(
+            parse_cookie("__Host-session=abc123; Path=/", "__Host-session"),
+            Some("abc123")
+        );
+        assert_eq!(
+            parse_cookie("a=1; __Host-session=abc123; b=2", "__Host-session"),
+            Some("abc123")
+        );
+        assert_eq!(parse_cookie("a=1; b=2", "__Host-session"), None);
+    }
+
+    /// The exact strings, now that another crate builds its cookie with them: a change to an
+    /// attribute is a change to ADR 0029's contract for every service that sets it.
+    #[test]
+    fn the_session_cookie_strings_are_0029s() {
+        assert_eq!(
+            set_session_cookie("val"),
+            "__Host-session=val; HttpOnly; Secure; SameSite=Strict; Path=/"
+        );
+        assert_eq!(
+            super::clear_session_cookie(),
+            "__Host-session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+        );
+    }
+
+    fn cookie_fields(fields: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for field in fields {
+            headers.append(header::COOKIE, field.parse().unwrap());
+        }
+        headers
+    }
+
+    /// W19: over HTTP/2 a browser may send its cookies as several `Cookie` fields.
+    #[test]
+    fn the_session_is_found_in_a_second_cookie_header() {
+        let key = CookieKey::fixed(7);
+        let sealed = SessionValue::new("rt_second".to_owned()).to_cookie_value(&key);
+        let headers = cookie_fields(&["theme=dark; lang=hr", &format!("__Host-session={sealed}")]);
+        let session =
+            SessionValue::from_headers(&headers, &key).expect("found in the second field");
+        assert_eq!(session.refresh_token, "rt_second");
+    }
+
+    #[test]
+    fn from_headers_reads_one_field_as_before() {
+        let key = CookieKey::fixed(7);
+        let sealed = SessionValue::new("rt_one".to_owned()).to_cookie_value(&key);
+        let headers = cookie_fields(&[&format!("a=1; __Host-session={sealed}; b=2")]);
+        let session = SessionValue::from_headers(&headers, &key).expect("found");
+        assert_eq!(session.refresh_token, "rt_one");
+        assert!(
+            SessionValue::from_headers(&HeaderMap::new(), &key).is_none(),
+            "no Cookie field"
+        );
+        assert!(
+            SessionValue::from_headers(&cookie_fields(&["a=1", "b=2"]), &key).is_none(),
+            "no session cookie in any field"
+        );
+    }
+
+    #[test]
+    fn from_headers_opens_the_first_session_cookie_only() {
+        let key = CookieKey::fixed(7);
+        let sealed = SessionValue::new("rt_later".to_owned()).to_cookie_value(&key);
+        // The first one found is the one opened, as when one field was read: a later valid one
+        // does not rescue an earlier bad one.
+        let headers = cookie_fields(&[
+            "__Host-session=garbage",
+            &format!("__Host-session={sealed}"),
+        ]);
+        assert!(SessionValue::from_headers(&headers, &key).is_none());
+        // A cookie under another key does not open.
+        let headers = cookie_fields(&[&format!("__Host-session={sealed}")]);
+        assert!(SessionValue::from_headers(&headers, &CookieKey::fixed(42)).is_none());
+    }
+
+    #[test]
+    fn a_field_that_is_not_visible_ascii_is_skipped() {
+        let key = CookieKey::fixed(7);
+        let sealed = SessionValue::new("rt_after".to_owned()).to_cookie_value(&key);
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::COOKIE,
+            axum::http::HeaderValue::from_bytes(b"name=\xff").unwrap(),
+        );
+        headers.append(
+            header::COOKIE,
+            format!("__Host-session={sealed}").parse().unwrap(),
+        );
+        let session =
+            SessionValue::from_headers(&headers, &key).expect("found after the opaque field");
+        assert_eq!(session.refresh_token, "rt_after");
+    }
+
+    /// The values a cookie seals never reach a log through `Debug`.
+    #[test]
+    fn cookie_values_redact_their_secrets_in_debug() {
+        let session = SessionValue::new("rt_secret_refresh_token".to_owned());
+        let flow = FlowValue::new("state_secret".to_owned(), "verifier_secret".to_owned());
+        for formatted in [
+            format!("{session:?}"),
+            format!("{session:#?}"),
+            format!("{flow:?}"),
+            format!("{flow:#?}"),
+            format!("{:?}", Some(&session)),
+        ] {
+            assert!(formatted.contains("[REDACTED]"), "{formatted}");
+            for secret in ["rt_secret_refresh_token", "state_secret", "verifier_secret"] {
+                assert!(!formatted.contains(secret), "{secret} in {formatted}");
+            }
+        }
+        assert!(
+            format!("{flow:?}").contains("S256"),
+            "the method is not a secret"
+        );
+    }
+
+    #[test]
+    fn a_setting_built_with_new_decodes_as_a_configured_one() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode([9_u8; KEY_LEN]);
+        let key = CookieKeySetting::new(encoded).decode().expect("32 bytes");
+        assert_eq!(key.0, [9_u8; KEY_LEN]);
+        assert!(matches!(
+            CookieKeySetting::new(String::new()).decode(),
+            Err(KeyError::Missing)
+        ));
+    }
+
+    /// W15: the two cookies are sealed with the same key, so a flow cookie's value replayed as
+    /// `__Host-session` must not open as a session. The JSON shapes differ, so it does not.
+    #[test]
+    fn a_flow_value_does_not_open_as_a_session() {
+        let key = CookieKey::fixed(7);
+        let flow = FlowValue::new("state".to_owned(), "verifier".to_owned()).to_cookie_value(&key);
+        assert!(SessionValue::from_cookie_value(&flow, &key).is_err());
+        let headers = cookie_fields(&[&format!("__Host-session={flow}")]);
+        assert!(SessionValue::from_headers(&headers, &key).is_none());
+        let session = SessionValue::new("rt".to_owned()).to_cookie_value(&key);
+        assert!(FlowValue::from_cookie_value(&session, &key).is_err());
     }
 }

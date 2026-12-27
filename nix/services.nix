@@ -14,14 +14,14 @@
   lib,
   config,
   ...
-}: let
+}:
+let
   discovery = import ./pipeline/discovery.nix { inherit lib; } ../.;
 
   # Services that own a schema (their config declares a [database] section).
   dbServices = lib.filter (s: s.database != null) discovery.services;
 
-  pgPort =
-    if dbServices == [ ] then 5432 else (lib.head dbServices).database.port;
+  pgPort = if dbServices == [ ] then 5432 else (lib.head dbServices).database.port;
 
   initialDatabases = map (s: { name = s.database.name; }) dbServices;
 
@@ -41,8 +41,12 @@
     env = lib.optionalAttrs config.services.opentelemetry-collector.enable {
       APP__TELEMETRY__OTLP__ENDPOINT = config.observability.endpoint;
     };
+    # The object store (nix/object-storage.nix) counts as ready once its buckets exist, so a
+    # service never starts against a missing one. Gated on its enable for the same reason.
+    after = lib.optional config.services.rustfs.enable "devenv:processes:rustfs";
   };
-in {
+in
+{
   # https://devenv.sh/services/
   services.postgres = {
     enable = config.toolset.processes && dbServices != [ ];
@@ -54,8 +58,12 @@ in {
     inherit initialDatabases initialScript;
   };
 
-  processes = lib.mkIf config.toolset.processes (lib.listToAttrs (map (s: {
-    name = s.name;
-    value = serviceProcess s;
-  }) discovery.services));
+  processes = lib.mkIf config.toolset.processes (
+    lib.listToAttrs (
+      map (s: {
+        name = s.name;
+        value = serviceProcess s;
+      }) discovery.services
+    )
+  );
 }

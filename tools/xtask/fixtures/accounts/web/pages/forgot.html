@@ -1,0 +1,9 @@
+{{notice}}
+<p>{{forgot_intro}}</p>
+{{error}}
+<form method="post" action="/auth/password/forgot">
+<label for="forgot-email">{{email}}</label>
+<input id="forgot-email" name="email" type="email" autocomplete="email" required value="{{value}}" aria-invalid="{{invalid}}" aria-describedby="{{described}}">
+<button type="submit">{{forgot_button}}</button>
+</form>
+<p><a href="/auth/login">{{back_to_sign_in}}</a></p>

@@ -1,44 +1,77 @@
 { packages }:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   inherit (lib) mkOption types;
   cfg = config.programs.auspex;
-  optional = type: description: mkOption {
-    type = types.nullOr type;
-    default = null;
-    inherit description;
-  };
+  optional =
+    type: description:
+    mkOption {
+      type = types.nullOr type;
+      default = null;
+      inherit description;
+    };
   toml = pkgs.formats.toml { };
-  table = options: types.submodule {
-    freeformType = toml.type;
-    inherit options;
-  };
-  section = options: mkOption { type = table options; default = { }; };
+  table =
+    options:
+    types.submodule {
+      freeformType = toml.type;
+      inherit options;
+    };
+  section =
+    options:
+    mkOption {
+      type = table options;
+      default = { };
+    };
   seconds = description: optional types.ints.unsigned description;
   # auspex refuses a timeout of 0 or over a day (the shell's config loader, `MAX_TIMEOUT`); the
   # module refuses the same, so a home-manager switch fails rather than auspex.
   timeout = description: optional (types.ints.between 1 86400) description;
   colors = config.lib.stylix.colors or null;
   slots = map (n: "base${n}") [
-    "00" "01" "02" "03" "04" "05" "06" "07"
-    "08" "09" "0A" "0B" "0C" "0D" "0E" "0F"
+    "00"
+    "01"
+    "02"
+    "03"
+    "04"
+    "05"
+    "06"
+    "07"
+    "08"
+    "09"
+    "0A"
+    "0B"
+    "0C"
+    "0D"
+    "0E"
+    "0F"
   ];
   hasColors = colors != null && builtins.all (slot: builtins.hasAttr slot colors) slots;
-  theme = toml.generate "auspex-theme.toml"
-    (lib.genAttrs slots (slot: "#${lib.removePrefix "#" colors.${slot}}"));
+  theme = toml.generate "auspex-theme.toml" (
+    lib.genAttrs slots (slot: "#${lib.removePrefix "#" colors.${slot}}")
+  );
   # Null is an option-level sentinel only: omit it and empty sections from TOML. A list is pruned
   # item by item (`[[runners.forge]]` entries are tables with optional keys), and a list with
   # nothing in it is omitted like an empty table: `runners.forge` defaults to `[ ]`, and writing
   # `[runners]` with `forge = []` into every config would say something nobody did.
-  prune = value:
+  prune =
+    value:
     if builtins.isAttrs value then
       lib.filterAttrs (_: v: v != null && v != { } && v != [ ]) (lib.mapAttrs (_: prune) value)
-    else if builtins.isList value then map prune value
-    else value;
+    else if builtins.isList value then
+      map prune value
+    else
+      value;
   # Except inside `rolling`: a tag with no keys is the rule "these machines update one at a time",
   # with the defaults, and pruning it away (as an empty section is) silently made its machines
   # free, updated `update.parallel` at a time. It is written as `[rolling.<tag>]`.
-  pruned = prune cfg.settings
+  pruned =
+    prune cfg.settings
     // lib.optionalAttrs (cfg.settings.rolling != { }) {
       rolling = lib.mapAttrs (_: prune) cfg.settings.rolling;
     };
@@ -61,37 +94,48 @@ let
   repoPart = "([A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98})";
   # The runners' forges are a list, each with a token file of its own: the same, per entry.
   hasRunnerForges = (pruned.runners or { }) ? forge;
-  runnerTokenFiles = lib.optionals hasRunnerForges
-    (map (f: toString f.token_file) (builtins.filter (f: f ? token_file) pruned.runners.forge));
+  runnerTokenFiles = lib.optionals hasRunnerForges (
+    map (f: toString f.token_file) (builtins.filter (f: f ? token_file) pruned.runners.forge)
+  );
   # `https` without credentials, whitespace or a character a host cannot hold; what only the
   # parser can see (a port out of range, an unmatched bracket) is refused by auspex at start.
   httpsUrl = types.strMatching "https://[^@/?#<>^|%\\[:space:][:cntrl:]]+([/?#][^[:space:][:cntrl:]]*)?";
-  expandHome = path: if lib.hasPrefix "~/" path
-    then "${config.home.homeDirectory}/${lib.removePrefix "~/" path}"
-    else path;
-  settings = pruned
+  expandHome =
+    path:
+    if lib.hasPrefix "~/" path then
+      "${config.home.homeDirectory}/${lib.removePrefix "~/" path}"
+    else
+      path;
+  settings =
+    pruned
     // lib.optionalAttrs (pruned ? flake) {
       flake = expandHome flakePath;
     }
     // lib.optionalAttrs hasKubeconfig {
-      kubernetes = pruned.kubernetes // { kubeconfig = expandHome kubeconfigPath; };
+      kubernetes = pruned.kubernetes // {
+        kubeconfig = expandHome kubeconfigPath;
+      };
     }
     // lib.optionalAttrs hasTokenFile {
-      forge = pruned.forge // { token_file = expandHome tokenFilePath; };
+      forge = pruned.forge // {
+        token_file = expandHome tokenFilePath;
+      };
     }
     // lib.optionalAttrs hasRunnerForges {
       runners = pruned.runners // {
-        forge = map
-          (f: f // lib.optionalAttrs (f ? token_file) { token_file = expandHome (toString f.token_file); })
-          pruned.runners.forge;
+        forge = map (
+          f: f // lib.optionalAttrs (f ? token_file) { token_file = expandHome (toString f.token_file); }
+        ) pruned.runners.forge;
       };
     };
   themePath = "${config.xdg.configHome}/auspex/theme.toml";
   selectedThemePath =
-    if cfg.settings.theme.file != null && lib.hasPrefix "~/" cfg.settings.theme.file
-    then "${config.home.homeDirectory}/${lib.removePrefix "~/" cfg.settings.theme.file}"
-    else cfg.settings.theme.file;
-in {
+    if cfg.settings.theme.file != null && lib.hasPrefix "~/" cfg.settings.theme.file then
+      "${config.home.homeDirectory}/${lib.removePrefix "~/" cfg.settings.theme.file}"
+    else
+      cfg.settings.theme.file;
+in
+{
   _file = toString ./home-manager.nix;
   options.programs.auspex = {
     enable = lib.mkEnableOption "auspex fleet terminal UI";
@@ -201,43 +245,46 @@ in {
     stylix.enable = lib.mkEnableOption "a Base16 theme from Stylix colours";
   };
 
-  config = lib.mkIf cfg.enable (lib.mkMerge [
-    {
-      home.packages = [ cfg.package ];
-      assertions = [{
-        assertion = !cfg.stylix.enable || hasColors;
-        message = "programs.auspex.stylix.enable requires Stylix with config.lib.stylix.colors (base00 through base0F).";
-      }
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
       {
-        assertion = !(settings ? flake) || !lib.hasPrefix "${builtins.storeDir}/" settings.flake;
-        message = "programs.auspex.settings.flake is a ${builtins.storeDir} path, a frozen copy of the fleet (a relative path literal in a flake is evaluated from the flake's store copy). Use an absolute path or a string such as \"~/clan/fleet\".";
+        home.packages = [ cfg.package ];
+        assertions = [
+          {
+            assertion = !cfg.stylix.enable || hasColors;
+            message = "programs.auspex.stylix.enable requires Stylix with config.lib.stylix.colors (base00 through base0F).";
+          }
+          {
+            assertion = !(settings ? flake) || !lib.hasPrefix "${builtins.storeDir}/" settings.flake;
+            message = "programs.auspex.settings.flake is a ${builtins.storeDir} path, a frozen copy of the fleet (a relative path literal in a flake is evaluated from the flake's store copy). Use an absolute path or a string such as \"~/clan/fleet\".";
+          }
+          {
+            assertion = (settings.update.poll_interval or 0) <= (settings.update.ready_timeout or 600);
+            message = "programs.auspex.settings.update.poll_interval must not be more than update.ready_timeout (default 600): auspex refuses the file.";
+          }
+          {
+            assertion = !hasKubeconfig || !lib.hasPrefix "${builtins.storeDir}/" kubeconfigPath;
+            message = "programs.auspex.settings.kubernetes.kubeconfig is a ${builtins.storeDir} path, a frozen copy of a credentials file (a relative path literal in a flake is evaluated from the flake's store copy). Use an absolute path or a string such as \"~/.kube/config\".";
+          }
+          {
+            assertion = !hasTokenFile || !lib.hasPrefix "${builtins.storeDir}/" tokenFilePath;
+            message = "programs.auspex.settings.forge.token_file is a ${builtins.storeDir} path, which is world-readable (a relative path literal in a flake is evaluated from the flake's store copy, and so is a token file added to the flake). Use a path outside the store that only you can read, such as \"~/.config/auspex/forge-token\" or a secrets manager's runtime path.";
+          }
+          {
+            assertion = builtins.all (p: !lib.hasPrefix "${builtins.storeDir}/" p) runnerTokenFiles;
+            message = "programs.auspex.settings.runners.forge[].token_file is a ${builtins.storeDir} path, which is world-readable (a relative path literal in a flake is evaluated from the flake's store copy, and so is a token file added to the flake). Use a path outside the store that only you can read, such as \"~/.config/auspex/forge-admin-token\" or a secrets manager's runtime path.";
+          }
+        ];
+        xdg.configFile = lib.mkIf (settings != { }) {
+          "auspex/config.toml".source = toml.generate "auspex-config.toml" settings;
+        };
       }
-      {
-        assertion = (settings.update.poll_interval or 0) <= (settings.update.ready_timeout or 600);
-        message = "programs.auspex.settings.update.poll_interval must not be more than update.ready_timeout (default 600): auspex refuses the file.";
-      }
-      {
-        assertion = !hasKubeconfig || !lib.hasPrefix "${builtins.storeDir}/" kubeconfigPath;
-        message = "programs.auspex.settings.kubernetes.kubeconfig is a ${builtins.storeDir} path, a frozen copy of a credentials file (a relative path literal in a flake is evaluated from the flake's store copy). Use an absolute path or a string such as \"~/.kube/config\".";
-      }
-      {
-        assertion = !hasTokenFile || !lib.hasPrefix "${builtins.storeDir}/" tokenFilePath;
-        message = "programs.auspex.settings.forge.token_file is a ${builtins.storeDir} path, which is world-readable (a relative path literal in a flake is evaluated from the flake's store copy, and so is a token file added to the flake). Use a path outside the store that only you can read, such as \"~/.config/auspex/forge-token\" or a secrets manager's runtime path.";
-      }
-      {
-        assertion = builtins.all (p: !lib.hasPrefix "${builtins.storeDir}/" p) runnerTokenFiles;
-        message = "programs.auspex.settings.runners.forge[].token_file is a ${builtins.storeDir} path, which is world-readable (a relative path literal in a flake is evaluated from the flake's store copy, and so is a token file added to the flake). Use a path outside the store that only you can read, such as \"~/.config/auspex/forge-admin-token\" or a secrets manager's runtime path.";
-      }
-      ];
-      xdg.configFile = lib.mkIf (settings != { }) {
-        "auspex/config.toml".source = toml.generate "auspex-config.toml" settings;
-      };
-    }
-    (lib.mkIf (cfg.stylix.enable && hasColors) {
-      xdg.configFile."auspex/theme.toml" = lib.mkIf (selectedThemePath == themePath) {
-        source = theme;
-      };
-      programs.auspex.settings.theme.file = lib.mkDefault themePath;
-    })
-  ]);
+      (lib.mkIf (cfg.stylix.enable && hasColors) {
+        xdg.configFile."auspex/theme.toml" = lib.mkIf (selectedThemePath == themePath) {
+          source = theme;
+        };
+        programs.auspex.settings.theme.file = lib.mkDefault themePath;
+      })
+    ]
+  );
 }

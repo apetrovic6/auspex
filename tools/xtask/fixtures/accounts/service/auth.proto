@@ -1,0 +1,153 @@
+syntax = "proto3";
+
+// The service's own accounts: email/password sign-in, and the refresh tokens that keep a session
+// (docs/adr/0031). Written by `cargo xtask add-auth-accounts`.
+//
+// For clients with no cookie jar — the native shells. Every response that starts or renews a
+// session carries the refresh token IN THE BODY and never sets a cookie; the web's `/auth/*`
+// routes (`--web`) do the reverse. One path, one way to carry the credential, so fishing's
+// body-and-cookie overlap cannot recur.
+//
+// Every method here is public (`tests/<service>/auth.rs`) except `ChangePassword` and
+// `SignOutEverywhere`, which act on the signed-in account and need its access token. A caller
+// signing in has no access token yet, and `Logout` must work after the access token has expired
+// — the refresh token it revokes is the proof.
+package auth.v1;
+
+message RegisterAccountRequest {
+  // Trim, Unicode NFKC, full lowercase, then NFKC again: one value for storage, mail and lookup.
+  // Full casefold is deliberately not used (final sigma and sharp s retain lowercase semantics).
+  string email = 1;
+  // 8 to 128 characters, no composition rules (NIST SP 800-63B).
+  string password = 2;
+  string display_name = 3;
+}
+
+// With `require_email_verification` (the default) this is the same answer whether or not the
+// address was already taken or replacement suppressed: `verification_required` and no tokens.
+message RegisterAccountResponse {
+  bool verification_required = 1;
+  // The session, only when verification is not required.
+  string access_token = 2;
+  // Seconds until `access_token` expires.
+  int64 expires_in = 3;
+  string refresh_token = 4;
+}
+
+message LoginRequest {
+  // Uses the same canonical-address contract as registration.
+  string email = 1;
+  // No minimum length here: refusing a short password before checking it tells an attacker
+  // the policy, and locks out an account whose password predates a policy change.
+  string password = 2;
+}
+
+message LoginResponse {
+  string access_token = 1;
+  int64 expires_in = 2;
+  string refresh_token = 3;
+}
+
+message RefreshRequest {
+  string refresh_token = 1;
+}
+
+message RefreshResponse {
+  string access_token = 1;
+  int64 expires_in = 2;
+  // The successor. The token presented is spent.
+  string refresh_token = 3;
+}
+
+message LogoutRequest {
+  // Signs out the session this token belongs to: its whole family.
+  string refresh_token = 1;
+}
+
+message LogoutResponse {}
+
+message VerifyEmailRequest {
+  // From the link in the verification mail.
+  string token = 1;
+  // The password the account was registered with. The link proves the mailbox, and the password
+  // proves the person who chose it, so someone who clicks a mail they never asked for cannot
+  // verify an account a stranger registered with their address. A wrong password gets the same
+  // answer as a bad link, and leaves the link usable.
+  string password = 2;
+}
+
+// Following the link, with the password, starts the first session.
+message VerifyEmailResponse {
+  string access_token = 1;
+  int64 expires_in = 2;
+  string refresh_token = 3;
+}
+
+message ChangePasswordRequest {
+  // The password the account has now. An access token alone is not enough to change it: a wrong
+  // one is `permission_denied`, and is charged to the same failure budgets as a wrong password at
+  // `Login`, so a stolen access token buys no extra guesses.
+  string current_password = 1;
+  // 8 to 128 characters, as at registration.
+  string new_password = 2;
+}
+
+// Every session of the account has ended, this device's included, and this is a fresh one minted
+// in the same step: keep it in place of the old pair. The old session is not kept, so a stolen
+// copy of its refresh token dies with it.
+message ChangePasswordResponse {
+  string access_token = 1;
+  // Seconds until `access_token` expires.
+  int64 expires_in = 2;
+  string refresh_token = 3;
+}
+
+message SignOutEverywhereRequest {}
+
+// Every session of the account has ended, this device's included: discard both tokens. Access
+// tokens already issued elsewhere work until they expire (at most `access_token_ttl_seconds`).
+message SignOutEverywhereResponse {}
+
+message RequestPasswordResetRequest {
+  // The same canonical-address contract as `Login`.
+  string email = 1;
+}
+
+// The same answer for every address: no field says whether an account exists, and the work
+// behind it is the same. An address with an account that is not deactivated gets a mail with a
+// reset link; any other address gets nothing.
+message RequestPasswordResetResponse {}
+
+message ResetPasswordRequest {
+  // From the link in the reset mail; at most 64 bytes.
+  string token = 1;
+  // 8 to 128 characters, as at registration.
+  string new_password = 2;
+}
+
+// The password was replaced, the address marked verified, and every session of the account
+// ended. No session is returned: sign in with the new password (`Login`).
+message ResetPasswordResponse {}
+
+service AuthService {
+  // Not `Register`: connectrpc generates `AuthServiceExt::register(router)` for every service,
+  // and an RPC of that name collides with it in the generated code.
+  rpc RegisterAccount(RegisterAccountRequest) returns (RegisterAccountResponse);
+  rpc Login(LoginRequest) returns (LoginResponse);
+  rpc Refresh(RefreshRequest) returns (RefreshResponse);
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+  rpc VerifyEmail(VerifyEmailRequest) returns (VerifyEmailResponse);
+  // Protected: needs an access token. Errors: `invalid_argument` (sizes, the password policy),
+  // `failed_precondition` (the account has no password), `resource_exhausted`,
+  // `permission_denied` ("the current password is not correct").
+  rpc ChangePassword(ChangePasswordRequest) returns (ChangePasswordResponse);
+  // Protected: needs an access token.
+  rpc SignOutEverywhere(SignOutEverywhereRequest) returns (SignOutEverywhereResponse);
+  // Errors: `invalid_argument` (too long, not an address — never anything about accounts),
+  // `resource_exhausted`. Everything else is the same empty answer.
+  rpc RequestPasswordReset(RequestPasswordResetRequest) returns (RequestPasswordResetResponse);
+  // Errors: `invalid_argument` (sizes, the password policy), `resource_exhausted`,
+  // `unauthenticated` ("the link is invalid, used or expired; request a new one") for any link
+  // that does not work, whatever the reason.
+  rpc ResetPassword(ResetPasswordRequest) returns (ResetPasswordResponse);
+}

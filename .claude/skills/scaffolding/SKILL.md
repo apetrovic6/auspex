@@ -35,6 +35,10 @@ cargo check -p <name>            # single crates
 A `service` also needs `just proto::generate` before it compiles — it ships a `.proto` and
 the generated code is committed, not built on demand.
 
+`lib-crate`, `cli-app`, `web-app`, `service` and `worker` leave a `TODO` placeholder as the
+manifest's `description` and as the README's opening line, because only you know the answer.
+`cargo xtask check` (and so `just ci`) names the crate until both say what it is for.
+
 ## Growing a service from the inside
 
 `just add service` creates a service. These create what it grows afterwards — and every one
@@ -72,11 +76,11 @@ mechanical about the method is generated, and what it *does* is not.
 binary and so needs the crate to compile:
 
 ```sh
-cargo xtask new-migration api create_lakes --table lakes --field name:string --field note:string?
-just services/api/migrate
-just services/api/entities        # sea-orm-cli reads the live schema
-cargo xtask new-feature api lake  # fields come from src/entities/lakes.rs
-just proto::generate              # the slice will not compile until you do
+cargo xtask new-migration <svc> create_lakes --table lakes --field name:string --field note:string?
+just services/<svc>/migrate
+just services/<svc>/entities        # sea-orm-cli reads the live schema
+cargo xtask new-feature <svc> lake  # fields come from src/entities/lakes.rs
+just proto::generate                # the slice will not compile until you do
 ```
 
 Generate the slice first and it names an entity that does not exist, which breaks the
@@ -102,8 +106,9 @@ Response` out. Written by hand that is four impls, each one a place to drop a fi
 silently — the conversion still compiles and the column is simply never written.
 Generating them from one field list is what makes all four agree.
 
-`services/api/src/counter/` is the worked example in-repo. It has no `From<Model>`, and the
-comment there says why: its reads and writes are single upserts so concurrent increments
+If the product kept the template's example service (`cli new --drop-example --no-service`
+removes it), its `counter` feature is the worked example in-repo. It has no `From<Model>`, and
+the comment there says why: its reads and writes are single upserts so concurrent increments
 cannot be lost, so no `Model` is ever materialised.
 
 ### After generating a feature
@@ -138,8 +143,10 @@ bundle prefix — are substituted as they are copied. From a donor that is the `
 code path; from the skeleton it is the sentinels. Either way the copy then reconciles with
 the organisation prefix the app's own `boltffi.toml` declares — the same adoption
 `just add crux-app` performs on the core it writes, and an invariant in `cargo xtask check`
-fails if the two ever disagree ([ADR 0010](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0010-the-org-prefix-is-adopted-on-use.md)). The app's Justfile discovers `platforms/*` at
-runtime, so it needs no edit.
+fails if the two ever disagree ([ADR 0010](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0010-the-org-prefix-is-adopted-on-use.md)). A scaffolded app's Justfile has
+no typegen/pack recipes (`generate-*`, `android`, `apple`, `native`) until its first platform,
+which writes them in from the skeleton; after that it discovers `platforms/*` at runtime, so it
+needs no edit.
 
 Either source can be the wrong shape for the core, and it says which way round: a donor
 whose core has an API effect brings a client naming types your core never defines; the
@@ -154,9 +161,11 @@ effect is additive; see the `crux-shells` skill and `apps/counter` for the worke
 
 ## Workspace globs — the part that bites
 
-`crates/*`, `services/*`, `tools/*`, `apps/*/core` and `apps/*/shells/*` ship in
-`Cargo.toml`. `apps/*/app` and `apps/*/client` are **conditional**: Cargo rejects a glob
-matching nothing, so they may only be present once something matches.
+`crates/*` and `tools/*` are always in `Cargo.toml`. The rest are **conditional**, because
+Cargo rejects a glob matching nothing: `services/*` while `services/` exists (`cli new
+--no-service` removes both, `just add service` or `worker` restores them), `apps/*/core` and
+`apps/*/shells/*` while a Crux app does (`--drop-example` removes them with the example app),
+and `apps/*/app` and `apps/*/client` once something matches them.
 
 `just new` adds a glob on first use. The corollary it prints, and that you should believe:
 **deleting the last crate matching a conditional glob stops the workspace loading** — which

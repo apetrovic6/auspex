@@ -44,10 +44,11 @@ icu4x-datagen = "2.3.0"
 # `cargo xtask check-versions` asserts its major.minor against `sea-orm` and
 # `sea-orm-migration`, and `nix/sea-orm-cli.nix` builds exactly this release.
 #
-# Raising it means re-running `just services/<svc>/entities` against a real schema and
-# diffing the result against `tools/xtask/fixtures/entities/`, whose shape is what
-# `check-template` feeds the generators offline. No gate runs sea-orm-cli, so that
-# diff is the instruction the bump cannot skip.
+# Raising it is checked rather than instructed (RT-51): `check-archetypes` (the `ci-archetypes`
+# stage) runs this release against the probe's migrated table and fails with the diff unless it
+# writes `tools/xtask/fixtures/entities/`, the shape it feeds the generators offline. Bump the
+# two hashes in `nix/sea-orm-cli.nix`, run `just check-archetypes`, and follow the diff into the
+# fixture. The example service's own `services/api/src/entities/` is not covered; see there.
 #
 # 1.1.20 rather than the 2.x line: moving the crate to sea-orm 2 is a migration of every
 # service's entities and queries, which is a separate ticket. The CLI was pinned back to the
@@ -167,6 +168,9 @@ gradle = "8.13"
 # so a product never publishes into the template's project by accident.
 #
 # `registry` is read by `just publish::push`; the image tag is the git revision being built,
-# because that is the one thing every deployment, log line and rollback can name.
-registry = "harbor.noosphere.uk"
+# because that is the one thing every deployment, log line and rollback can name. The image
+# lands at `<registry>/<project>/<service>:<rev>`. On zot a product's REGISTRY_USERNAME is its
+# own `<project>-ci` push user, which may write only under `<project>/**` — so `project` is
+# also the boundary of what the product's credentials can touch, not just a naming choice.
+registry = "zot.noosphere.uk"
 project = "auspex"

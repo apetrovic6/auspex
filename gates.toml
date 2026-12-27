@@ -25,9 +25,9 @@
 #              file there.
 #   local    — does `just ci` reach it?
 #   ci       — which CI jobs reach it, spelled as the job's key in the workflows above:
-#              `ci-pure`, `ci-impure`, `ci-android`, `advisories`. Required of an entry rather
-#              than offered by one: a job that invokes a recipe with no entry fails, so an
-#              entry is what a new step costs.
+#              `ci-pure-check`, `ci-pure-test`, `ci-impure`, `ci-android`, `advisories`.
+#              Required of an entry rather than offered by one: a job
+#              that invokes a recipe with no entry fails, so an entry is what a new step costs.
 #   reason   — required unless it runs both locally and in CI. That is what the file is for:
 #              every exclusion says why it is one.
 #   terminal — stop at it. What runs inside belongs to another workspace, so following its
@@ -36,7 +36,7 @@
 # A job reaches a recipe either by running it — a `devenv --profile <job> shell -- just <recipe>`
 # step — or by building a derivation that stands in for it, which is what `DERIVATION_GATES` in
 # `tools/xtask/src/gates.rs` records. The second kind is why an entry below can name a job that
-# never types `just`: `ci-pure` covers `rust::clippy` through `outputs.ci-clippy`.
+# never types `just`: `ci-pure-check` covers `rust::clippy` through `outputs.ci-pure-check`.
 #
 # Keep the entries in the order the gates are reached: the local gate first, then the ones
 # only a job runs.
@@ -48,9 +48,10 @@
 # The three aggregates, and the per-module dispatch under them, run locally and in no CI job.
 #
 # That is a change in shape rather than a loss of coverage, and the distinction is the whole
-# reason it is written down. `just check` is `rust-check` plus `_each "check"`, which walks every
-# module and runs its own clippy; `just build` and `just test` are the same shape. CI no longer
-# invokes any of them. It runs the cargo commands they dispatch to, once over the whole workspace
+# reason it is written down. `just check` formats once in `rust-check`, then `_each` walks
+# every module and runs its own clippy. `just test` also walks the modules, with an opt-out
+# for binaries confirmed to have no test entry points. The main CI job does not
+# invoke these aggregates. It runs the cargo commands they dispatch to over the workspace
 # instead of once per crate, as derivations — `outputs.ci-fmt`, `ci-clippy`, `ci-build`,
 # `ci-test` — which is what the entries further down claim.
 #
@@ -122,29 +123,30 @@ reason = "`ci-build` compiles the tui and desktop shells and `ci-trunk-build` bu
 # These four are where the claim about CI's Rust coverage actually lives now. Each is the
 # recipe a derivation reproduces — `ci-fmt` runs `rust::fmt-check`'s command, `ci-clippy`
 # runs `rust::clippy`'s with the repository's exact flags, and so on — so `DERIVATION_GATES`
-# names them and `ci-pure` reaches them. They are listed even though none is gate-shaped
+# names them and the two pure jobs reach them. They are listed even though none is gate-shaped
 # (`is_gate` reads the bare recipe name, so `check`/`build`/`test` are what the manifest
 # demands entries for), because a leaf nothing records is where a claim about a gate stops
 # being traceable.
 [[gate]]
 path = ["rust::build"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-test"]
 
 [[gate]]
 path = ["rust::clippy"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-check"]
 
 [[gate]]
 path = ["rust::fmt-check"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-check"]
 
 [[gate]]
 path = ["rust::test"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-test"]
+reason = "the root test walk can ask this leaf to skip a test-free binary; standalone and uncertain cases run nextest, and ci-test calls it directly"
 
 # `check-repo` runs it, and `just ci` runs `check-repo`. CI runs the same regeneration as a
 # derivation: `outputs.ci-proto-check` lints, formats, regenerates with the local plugins and
@@ -153,7 +155,7 @@ ci = ["ci-pure"]
 [[gate]]
 path = ["proto::check"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-check"]
 
 # The CLDR slice, and the one gate ADR 0021 named as running locally but nowhere else. It is
 # in `check-repo`, hence local. CI runs it as `outputs.ci-i18n-data`, which is a derivation
@@ -162,7 +164,7 @@ ci = ["ci-pure"]
 [[gate]]
 path = ["i18n::check-data"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-check"]
 
 # --------------------------------------------------------------------------
 # Gates only a CI job runs
@@ -185,6 +187,14 @@ local = false
 ci = ["ci-impure"]
 reason = "it compares against a base ref in history, which `just ci` has no opinion about"
 
+# The upgrade notes are append-only against the same base, for the same reason: `cargo xtask
+# check` holds the half that needs no history (the file parses), this the half that does.
+[[gate]]
+path = ["upgrade-notes"]
+local = false
+ci = ["ci-impure"]
+reason = "it compares docs/upgrading.md against a base ref in history, which `just ci` has no opinion about"
+
 # Behavioral recipe tests need git history and buf, like the compatibility check itself.
 [[gate]]
 path = ["proto::breaking-test"]
@@ -200,21 +210,28 @@ reason = "isolated history regression tests run beside proto::breaking in the im
 [[gate]]
 path = ["typos"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-check"]
 
 # TOML formatting, against `taplo.toml` (RT-88). The same shape as `typos`: fast, offline, and a
 # question about the commit, so it runs in both places and needs no reason.
 [[gate]]
 path = ["taplo"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-check"]
+
+# Nix formatting follows the same shape as taplo (RT-123): fast, offline, and a
+# question about the commit, so it runs in both places and needs no reason.
+[[gate]]
+path = ["nixfmt"]
+local = true
+ci = ["ci-pure-check"]
 
 # Rustdoc with warnings denied. Whole-workspace, `--no-deps`; a broken intra-doc link failed no
 # gate before AUS-49, and the same command runs locally (`doc`, in `just ci`) and as `ci-doc`.
 [[gate]]
 path = ["doc"]
 local = true
-ci = ["ci-pure"]
+ci = ["ci-pure-check"]
 
 # Advisories, licences, bans, sources. Split from `typos` above because the reason the two
 # shared was only ever true of this one: an advisory published overnight makes this fail with
@@ -235,19 +252,18 @@ local = false
 ci = ["ci-impure", "advisories"]
 reason = "its result depends on today's advisory database as much as on the commit, and fetching that needs the network; an advisory published overnight is information, not a reason to fail the gate someone runs before pushing. The scheduled job runs it with `--fix` for the other half of the same reason: the bump it produces is a change to a committed lockfile, and the only honest way to make one is a pull request somebody reviews"
 
-
 # Publishing (decision 5). The template never pushes its own images.
 #
 # The archive is validated on every push as a derivation per service — `<svc>-image-validate`,
-# built by `ci-pure` — so the validation is covered by the derivation entry keyed on the
-# template-only stages above rather than by a recipe invocation. `publish::validate` is the
+# built by `ci-pure-check` — so the validation is covered by the derivation entry keyed on the
+# pure check aggregate rather than by a recipe invocation. `publish::validate` is the
 # local spelling of the same inspection: `publish::push` depends on it, and a person runs it
 # before a manual push.
 [[gate]]
 path = ["publish::validate"]
 local = false
 ci = []
-reason = "the archive is validated by ci-pure as `<svc>-image-validate` on every push; this recipe is the local spelling of that inspection, a dependency of `publish::push` and a thing a person runs before a manual push — `just ci` does not reach it, and a dependency is not an invocation the graph follows"
+reason = "the archive is validated by ci-pure-check as `<svc>-image-validate` on every push; this recipe is the local spelling of that inspection, a dependency of `publish::push` and a thing a person runs before a manual push — `just ci` does not reach it, and a dependency is not an invocation the graph follows"
 
 # The push itself: master only, and a no-op with a notice when the registry credentials are
 # unset. The template has no registry of its own, so on this repository the step validates and
@@ -256,7 +272,7 @@ reason = "the archive is validated by ci-pure as `<svc>-image-validate` on every
 path = ["publish::push"]
 local = false
 ci = ["ci-impure"]
-reason = "a master-only step: it publishes the images a product configured a registry for, and skips with a notice when HARBOR_USERNAME/HARBOR_PASSWORD are unset — the state this repository is in, so it must not be a red build"
+reason = "a master-only step: it publishes the images a product configured a registry for, and skips with a notice when REGISTRY_USERNAME/REGISTRY_PASSWORD are unset — auspex has no service images to publish"
 
 # The foreign systems of the flake, type-checked. `just ci` runs it, and the `ci-impure` job runs
 # the same recipe, so a green local gate predicts a green pipeline. A host step rather than a

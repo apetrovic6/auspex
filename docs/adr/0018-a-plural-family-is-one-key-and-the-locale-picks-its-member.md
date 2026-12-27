@@ -251,6 +251,26 @@ Amending it adds zero, because the file was already counted and already indexed.
 that reaches a screen is not an invariant; it is a call site in a shell, and only the
 shells' six are new.
 
+## Amendment (RT-86): a product owes the demonstrator nothing
+
+The check above held every app to every family, `apples` included, and so held every product to
+the template's sentence. auspex, English-only and with no plural message of its own, kept a test
+in its TUI shell calling `Key::Apples` for no other reason. The family cannot simply leave a
+product's catalogue: the skeleton's shells and `crates/i18n`'s own tests name it.
+
+So `plural_families_reach_a_shell` now asks which shells **owe** a family:
+
+- a family in an app's namespace (`<app>.*`) is owed by that app and no other;
+- a shared family is owed by every app, except `apples` in a product (a repository without
+  `templates/`), which owes it nowhere;
+- the skeleton owes every shared family, `apples` included.
+
+In the template nothing changes: the example app and the skeleton still have to render `apples`,
+so the demonstration stays live where it is the point. A family a product writes, shared or
+namespaced, is held to a call site exactly as before. Rejected: dropping `apples` from `common/`
+(it breaks the skeleton and the i18n tests), and requiring a shared family of only *some* app (a
+one-app product would still owe the demonstrator).
+
 ## What was rejected, and why
 
 **A variant per category — `Key::ApplesOne`, `Key::ApplesFew`.** It looks like the honest

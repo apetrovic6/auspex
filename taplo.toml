@@ -8,10 +8,16 @@ exclude = [
     ".direnv/**",
     # A second checkout of the repository (AGENTS.md, the worktree trap), not part of it.
     ".claude/**",
-    # Byte copies written by `just deps::rebase-deps`, and the input of a dependency layer:
-    # reformatting one by hand rebuilds that layer and changes nothing it builds. The next rebase
-    # copies the formatted files anyway.
+    # Byte copies written by `just deps::rebase-deps` and `just refresh-archetypes-deps`, and
+    # the input of a dependency layer: reformatting one by hand rebuilds that layer (for
+    # `nix/deps-base`, in every product) and changes nothing it builds. The next rebase or
+    # refresh copies the formatted files anyway.
     "nix/deps-base/**",
+    "tools/cli/archetypes-deps*/**",
+    # Skeletons with unquoted placeholders (`port = __port__`), which are not TOML until the
+    # scaffolder substitutes them; what it writes is checked in the product it writes to.
+    "templates/*/apps/__name__/**/Trunk.toml",
+    "templates/service/services/__name__/config/*.toml",
 ]
 
 [formatting]

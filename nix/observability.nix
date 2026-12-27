@@ -28,7 +28,8 @@
   lib,
   config,
   ...
-}: let
+}:
+let
   versions = import ./versions.nix;
   cfg = config.observability;
   # recursiveUpdate replaces lists, so the traces pipeline's exporter list is built here in
@@ -37,8 +38,9 @@
   # for the gRPC exporter and warns on every start, and a devenv-nixpkgs bump that drops
   # the alias would turn that warning into a failure. The current name is verified against
   # the pinned otelcol 0.155.0.
-  traceExporters = ["debug"] ++ lib.optional cfg.jaeger.enable "otlp_grpc/jaeger";
-in {
+  traceExporters = [ "debug" ] ++ lib.optional cfg.jaeger.enable "otlp_grpc/jaeger";
+in
+{
   options.observability = {
     # Referenced by each service process (nix/services.nix) rather than duplicated in
     # their env literals, so :4318 lives in this one file, beside the receiver binding it
@@ -83,7 +85,8 @@ in {
           receivers.otlp.protocols.http.endpoint = "localhost:4318";
           exporters = {
             debug.verbosity = "detailed";
-          } // lib.optionalAttrs cfg.jaeger.enable {
+          }
+          // lib.optionalAttrs cfg.jaeger.enable {
             # The opt-in forward to Jaeger's OTLP/gRPC port. Jaeger v2 all-in-one listens on
             # 4317 out of the box; the container maps it below.
             "otlp_grpc/jaeger" = {
@@ -93,12 +96,12 @@ in {
           };
           service.pipelines = {
             traces = {
-              receivers = ["otlp"];
+              receivers = [ "otlp" ];
               exporters = traceExporters;
             };
             metrics = {
-              receivers = ["otlp"];
-              exporters = ["debug"];
+              receivers = [ "otlp" ];
+              exporters = [ "debug" ];
             };
           };
           # health_check (:13133) and service.extensions come from the devenv module's
@@ -115,7 +118,7 @@ in {
       # The module supplies its own podman rather than trusting host state, matching how
       # every other nix module here packages its tools. Kept inside the mkIf so the 7300
       # MiB closure is realised only when the toggle is on — never in CI, where it is off.
-      packages = [pkgs.podman];
+      packages = [ pkgs.podman ];
 
       processes.jaeger = {
         exec = ''

@@ -1,0 +1,56 @@
+# Stranice za prijavu (`src/auth/web.rs` u servisu koji ih poslužuje), koje piše
+# `cargo xtask add-auth-accounts <service> --web`. Ključevi su `auth.*`, kao u en.toml.
+[auth]
+# Prijava
+sign_in_title = "Prijava"
+email = "Adresa e-pošte"
+password = "Lozinka"
+sign_in_button = "Prijavi se"
+forgot_link = "Zaboravili ste lozinku?"
+# Registracija
+register_heading = "Otvorite račun"
+display_name = "Vaše ime (nije obavezno)"
+new_password = "Nova lozinka"
+confirm_password = "Potvrdite novu lozinku"
+password_hint = "Najmanje 8 znakova."
+register_button = "Otvori račun"
+check_mailbox = "Provjerite poštu: poslali smo poveznicu za potvrdu adrese. Ako adresa već ima račun, poruka će to reći."
+# Potvrda adrese
+verify_title = "Potvrdite adresu"
+verify_intro = "Upišite lozinku koju ste odabrali pri registraciji kako biste potvrdili adresu i prijavili se."
+verify_button = "Potvrdi i prijavi se"
+# Zaboravljena lozinka
+forgot_title = "Promjena zaboravljene lozinke"
+forgot_intro = "Upišite adresu i poslat ćemo vam poveznicu za odabir nove lozinke."
+forgot_button = "Pošalji poveznicu"
+forgot_sent = "Ako za tu adresu postoji račun, poslali smo poveznicu. Vrijedi %{minutes} minuta."
+# Nova lozinka
+reset_title = "Odaberite novu lozinku"
+reset_button = "Postavi lozinku"
+reset_done = "Lozinka je promijenjena. Prijavite se novom lozinkom."
+# Promjena lozinke
+change_title = "Promjena lozinke"
+current_password = "Trenutačna lozinka"
+change_button = "Promijeni lozinku"
+change_done = "Lozinka je promijenjena, a svi ostali uređaji su odjavljeni."
+# Pogreške
+error_title = "Nešto nije u redu"
+invalid_credentials = "Adresa e-pošte ili lozinka nisu točni. Novi račun mora potvrditi adresu prije prve prijave."
+invalid_link = "Poveznica nije valjana, već je iskorištena ili je istekla, ili lozinka nije ona s kojom je račun registriran."
+invalid_link_title = "Ova poveznica ne radi"
+invalid_reset_link = "Poveznica nije valjana, već je iskorištena ili je istekla. Zatražite novu."
+wrong_password = "Trenutačna lozinka nije točna."
+no_password = "Ovaj račun nema lozinku. Postavite je promjenom zaboravljene lozinke."
+already_registered = "Ta adresa već ima račun."
+too_many = "Previše pokušaja. Pričekajte minutu i pokušajte ponovno."
+server_error = "Nešto je pošlo po zlu kod nas. Pokušajte ponovno za trenutak."
+bad_request = "Zahtjev nije moguće pročitati. Ponovno učitajte stranicu i pokušajte opet."
+request_too_large = "Obrazac je prevelik."
+input_too_long = "Jedan od unosa je predug."
+invalid_address = "To nije adresa e-pošte."
+password_policy = "Lozinka mora imati od 8 do 128 znakova."
+name_too_long = "Ime smije imati najviše 100 znakova."
+passwords_differ = "Lozinke se ne podudaraju."
+# Navigacija
+session_ended = "Vaša sesija je završila. Prijavite se ponovno."
+back_to_sign_in = "Natrag na prijavu"

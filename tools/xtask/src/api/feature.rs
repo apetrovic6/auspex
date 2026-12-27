@@ -1498,57 +1498,46 @@ mod tests {
         if !crate::repo::root().join("templates/service").is_dir() {
             return;
         }
-        if !crate::repo::root().join("templates/service").is_dir() {
-            return;
-        }
-        // Not a fixture: the two tables that actually ship. The example service's is
-        // hand-written and commented at length; the skeleton's is what every product
-        // rendered from `just add service` inherits, sentinels and all.
+        // Keep the hand-written, heavily commented table independent of an example service.
         let root = repo::root();
-        for auth in [
-            root.join("services/api/tests/api/auth.rs"),
-            root.join("templates/service/services/__name__/tests/__name__/auth.rs"),
+        for (auth, source) in [
+            (
+                "counter auth fixture",
+                include_str!("../../fixtures/counter_auth.rs").to_owned(),
+            ),
+            (
+                "service auth skeleton",
+                std::fs::read_to_string(
+                    root.join("templates/service/services/__name__/tests/__name__/auth.rs"),
+                )
+                .expect("read the service auth skeleton"),
+            ),
         ] {
-            let source = std::fs::read_to_string(&auth)
-                .unwrap_or_else(|error| panic!("{}: {error}", repo::rel(&root, &auth)));
             let public = entries(&source, "PUBLIC");
             let protected = entries(&source, "PROTECTED");
             assert!(
                 !protected.is_empty() && !public.is_empty(),
-                "{} has no classification lists to write into",
-                repo::rel(&root, &auth)
+                "{auth} has no classification lists to write into"
             );
 
             let mut edited = source.clone();
             for method in routed_methods(&names()) {
                 edited = rustedit::insert_into_const_list(&edited, "PROTECTED", &method)
-                    .unwrap_or_else(|error| panic!("{}: {error}", repo::rel(&root, &auth)));
+                    .unwrap_or_else(|error| panic!("{auth}: {error}"));
             }
 
             // Every doc comment, in order, character for character.
             assert_eq!(
                 comments_of(&source),
                 comments_of(&edited),
-                "{} lost a comment: {}",
-                repo::rel(&root, &auth),
-                edited
+                "{auth} lost a comment: {edited}"
             );
             // What was classified before is classified still — `Ping` and `Whoami` in the
             // skeleton, the counter and health methods in the example. The four new names
             // are appended to one list; no other list and no earlier entry moves.
-            assert_eq!(
-                public,
-                entries(&edited, "PUBLIC"),
-                "{}",
-                repo::rel(&root, &auth)
-            );
+            assert_eq!(public, entries(&edited, "PUBLIC"), "{auth}");
             let after = entries(&edited, "PROTECTED");
-            assert_eq!(
-                after.len(),
-                protected.len() + 4,
-                "{}",
-                repo::rel(&root, &auth)
-            );
+            assert_eq!(after.len(), protected.len() + 4, "{auth}");
             assert_eq!(&after[..protected.len()], protected.as_slice());
         }
     }

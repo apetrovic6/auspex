@@ -22,13 +22,14 @@
 {
   pkgs,
   lib,
-}: let
+}:
+let
   versions = import ./versions.nix;
 
   composition = pkgs.androidenv.composeAndroidPackages {
     includeNDK = true;
-    platformVersions = [versions.android.compile-sdk];
-    buildToolsVersions = [versions.android.build-tools];
+    platformVersions = [ versions.android.compile-sdk ];
+    buildToolsVersions = [ versions.android.build-tools ];
   };
 
   apiLevel = versions.android.api-level;
@@ -48,9 +49,10 @@
     I686_LINUX_ANDROID = "i686-linux-android";
     X86_64_LINUX_ANDROID = "x86_64-linux-android";
   };
-in {
+in
+{
   # What to put in `nativeBuildInputs` (a derivation) or `packages` (a shell).
-  packages = [composition.ndk-bundle];
+  packages = [ composition.ndk-bundle ];
 
   inherit ndkParent apiLevel linkerTargets;
 
@@ -67,29 +69,27 @@ in {
   #
   # `$ndk_dir` and `$ndk_bin` stay shell variables on purpose — only `${...}` is Nix
   # interpolation, and `''${candidate}` is the escape that keeps the glob's own substitution.
-  exports =
-    ''
-      ndk_dir=""
-      for candidate in ${ndkParent}/*/; do
-        if [ -x "''${candidate}toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${apiLevel}-clang" ]; then
-          ndk_dir="''${candidate%/}"
-        fi
-      done
-      if [ -z "$ndk_dir" ]; then
-        echo "no usable NDK under ${ndkParent}" >&2
-        echo "  (needs toolchains/llvm/prebuilt/linux-x86_64/bin/*-android${apiLevel}-clang)" >&2
-        exit 1
+  exports = ''
+    ndk_dir=""
+    for candidate in ${ndkParent}/*/; do
+      if [ -x "''${candidate}toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${apiLevel}-clang" ]; then
+        ndk_dir="''${candidate%/}"
       fi
-      export ANDROID_NDK_HOME="$ndk_dir"
-      export ANDROID_NDK_ROOT="$ndk_dir"
-      ndk_bin="$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin"
-    ''
-    + lib.concatStringsSep "\n" (
-      lib.mapAttrsToList (
-        envSuffix: ndkPrefix:
-          ''export CARGO_TARGET_${envSuffix}_LINKER="$ndk_bin/${ndkPrefix}${apiLevel}-clang"''
-      )
-      linkerTargets
-    )
-    + "\n";
+    done
+    if [ -z "$ndk_dir" ]; then
+      echo "no usable NDK under ${ndkParent}" >&2
+      echo "  (needs toolchains/llvm/prebuilt/linux-x86_64/bin/*-android${apiLevel}-clang)" >&2
+      exit 1
+    fi
+    export ANDROID_NDK_HOME="$ndk_dir"
+    export ANDROID_NDK_ROOT="$ndk_dir"
+    ndk_bin="$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin"
+  ''
+  + lib.concatStringsSep "\n" (
+    lib.mapAttrsToList (
+      envSuffix: ndkPrefix:
+      ''export CARGO_TARGET_${envSuffix}_LINKER="$ndk_bin/${ndkPrefix}${apiLevel}-clang"''
+    ) linkerTargets
+  )
+  + "\n";
 }

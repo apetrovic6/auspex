@@ -283,17 +283,18 @@ just pipeline       # every stage, in workflow order
 devenv build outputs.ci-test    # or one stage; nix/ci.nix is the list
 ```
 
-Three jobs, split by what they need so they run in parallel on different runners rather than
-serially on one: `ci-pure` (the derivations), `ci-impure` (history and the advisory database),
-`ci-android` (Gradle). Every runner carries the `nix` label, so no stage depends on one host.
+- `ci-deps` warms the shared dependency layers on pushes. `ci-pure-check` runs lint,
+  rustdoc, repository and package checks; `ci-pure-test` builds and runs nextest. The
+  two pure jobs run in parallel. `outputs.ci-pure` remains their union for local builds.
+- `ci-impure` checks wire and upgrade compatibility, advisories, and the other Rust
+  targets. The separate `advisories` workflow also runs the scheduled advisory check.
+- On PRs, `ci-changes` skips `ci-vm` and `ci-android` when their inputs are unchanged.
+  Auspex has no service VM tests or Android app. On pushes the VM aggregate is empty
+  and Android steps exit without entering the Android shell. `just pipeline` also skips
+  Android work.
 
-Without `apps/*/platforms/android` (auspex today), `ci-android` logs a generation skip before it
-runs any `devenv` command, and its platform loops do no work; `just pipeline` omits
-`outputs.ci-android-generated` too.
-
-The pinned CLI still predates its half of RT-75 (`5dd58a1`). After `just add crux-app`
-without an Android platform, empty the `app-gates: generate-android` block in `gates.toml`
-so `cargo xtask check` passes. Restore the block if the app later gets `just add platform-android`.
+All jobs use the `nix` runner label. Closing or merging a PR cancels its superseded runs
+without cancelling the default branch's runs.
 
 Because a stage is a derivation, its cache is the binary cache every machine already
 substitutes from — `https://ncps.noosphere.uk` — rather than a directory on whichever runner

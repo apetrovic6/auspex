@@ -16,14 +16,14 @@ fix:
     @just rust::fmt
 
 # validate formatting and lint. Natively only: no shell builds this crate for wasm32.
-check:
-    @just rust::fmt-check
+check scope='standalone':
+    @just rust::fmt-check {{ quote(scope) }}
     @just rust::clippy {{ pkg }} --all-targets
 
 build:
     @just rust::build {{ pkg }}
 
-test:
+test scope='standalone':
     @just rust::test {{ pkg }}
 
 clean:

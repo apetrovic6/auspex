@@ -13,7 +13,8 @@
   lib,
   config,
   ...
-}: let
+}:
+let
   versions = import ./versions.nix;
 
   inherit (config.toolset) interactive;
@@ -44,8 +45,8 @@
   # versions, and nothing would check that they did.
   androidComposition = pkgs.androidenv.composeAndroidPackages {
     includeNDK = true;
-    platformVersions = [versions.android.compile-sdk];
-    buildToolsVersions = [versions.android.build-tools];
+    platformVersions = [ versions.android.compile-sdk ];
+    buildToolsVersions = [ versions.android.build-tools ];
 
     # The emulator and one system image, because Android Studio cannot install them
     # itself here. Its SDK Manager works by writing into the SDK root, and this SDK is a
@@ -74,8 +75,8 @@
     # All three coordinates come from versions.toml -- the API level implicitly, via
     # `platformVersions` above, and the other two explicitly -- so the image this realises
     # and the image `android-emulator` boots cannot name different things.
-    systemImageTypes = [versions.android.system-image-type];
-    abiVersions = [versions.android.system-image-abi];
+    systemImageTypes = [ versions.android.system-image-type ];
+    abiVersions = [ versions.android.system-image-abi ];
   };
 
   androidNdkParent = "${androidComposition.ndk-bundle}/libexec/android-sdk/ndk";
@@ -118,12 +119,13 @@
   # with $ndk_bin filled in at shell entry once the NDK glob has resolved.
   androidLinkerExports = lib.concatStringsSep "\n" (
     lib.mapAttrsToList (
-      envSuffix: ndkPrefix: "    export CARGO_TARGET_${envSuffix}_LINKER=\"$ndk_bin/${ndkPrefix}${androidApiLevel}-clang\""
-    )
-    androidLinkerTargets
+      envSuffix: ndkPrefix:
+      "    export CARGO_TARGET_${envSuffix}_LINKER=\"$ndk_bin/${ndkPrefix}${androidApiLevel}-clang\""
+    ) androidLinkerTargets
   );
 
-in {
+in
+{
   config = lib.mkIf config.toolset.android {
     # One SDK on PATH, and it is the composition above -- not devenv's `android` module,
     # which is deliberately not enabled. That module composes a SECOND SDK from its own
@@ -149,10 +151,12 @@ in {
     # documented floor is 17; matching what was actually in use beats matching the floor.
     #
     # Studio sits behind `interactive`: 4 GiB (an FHS environment) that no recipe runs.
-    packages =
-      [pkgs.aapt androidComposition.androidsdk]
-      ++ lib.optional interactive pkgs.android-studio
-      ++ [pkgs.jdk21];
+    packages = [
+      pkgs.aapt
+      androidComposition.androidsdk
+    ]
+    ++ lib.optional interactive pkgs.android-studio
+    ++ [ pkgs.jdk21 ];
 
     # Gradle finds a JVM through JAVA_HOME before it looks at PATH, and the Gradle daemon
     # does not inherit an interactive shell's PATH at all -- so the package above is not
@@ -189,8 +193,7 @@ in {
     # `-Dorg.gradle.project.*` system property outranks every gradle.properties, so the
     # override goes here; enterShell additionally writes it into gradle.properties, which
     # is the only channel Android Studio reads (it never sees this shell's GRADLE_OPTS).
-    env.GRADLE_OPTS =
-      "-Dorg.gradle.project.android.aapt2FromMavenOverride=${aapt2}";
+    env.GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${aapt2}";
 
     # `android-emulator [emulator args...]` -- boot the image the SDK ships, creating the
     # AVD on first use. `-no-window -no-audio` for headless.
@@ -236,75 +239,75 @@ in {
     };
 
     enterShell = ''
-      # Keep the aapt2 override pointing at the current Nix store path. Rewritten
-      # on every shell entry, so a `devenv update` that bumps pkgs.aapt cannot
-      # leave a stale path behind. See the `aapt2` binding above for the why.
-      # $HOME at runtime, not `builtins.getEnv "HOME"` at eval time -- that was this
-      # file's last impurity. Guarded, because a shell with neither variable set would
-      # otherwise write to "/.gradle" and fail somewhere less obvious.
-      gradle_home="''${GRADLE_USER_HOME:-''${HOME:+$HOME/.gradle}}"
-      if [ -z "$gradle_home" ]; then
-        echo "devenv: neither GRADLE_USER_HOME nor HOME is set -> Android Studio will not see the aapt2 override" >&2
-      elif ! grep -qxF "android.aapt2FromMavenOverride=${aapt2}" "$gradle_home/gradle.properties" 2>/dev/null; then
-        gradle_props="$gradle_home/gradle.properties"
-        mkdir -p "$gradle_home"
-        touch "$gradle_props"
-        ${pkgs.gnused}/bin/sed -i '/^android\.aapt2FromMavenOverride=/d' "$gradle_props"
-        printf '%s\n' "android.aapt2FromMavenOverride=${aapt2}" >> "$gradle_props"
-        echo "devenv: pointed Gradle's aapt2 at ${aapt2}"
-      fi
+          # Keep the aapt2 override pointing at the current Nix store path. Rewritten
+          # on every shell entry, so a `devenv update` that bumps pkgs.aapt cannot
+          # leave a stale path behind. See the `aapt2` binding above for the why.
+          # $HOME at runtime, not `builtins.getEnv "HOME"` at eval time -- that was this
+          # file's last impurity. Guarded, because a shell with neither variable set would
+          # otherwise write to "/.gradle" and fail somewhere less obvious.
+          gradle_home="''${GRADLE_USER_HOME:-''${HOME:+$HOME/.gradle}}"
+          if [ -z "$gradle_home" ]; then
+            echo "devenv: neither GRADLE_USER_HOME nor HOME is set -> Android Studio will not see the aapt2 override" >&2
+          elif ! grep -qxF "android.aapt2FromMavenOverride=${aapt2}" "$gradle_home/gradle.properties" 2>/dev/null; then
+            gradle_props="$gradle_home/gradle.properties"
+            mkdir -p "$gradle_home"
+            touch "$gradle_props"
+            ${pkgs.gnused}/bin/sed -i '/^android\.aapt2FromMavenOverride=/d' "$gradle_props"
+            printf '%s\n' "android.aapt2FromMavenOverride=${aapt2}" >> "$gradle_props"
+            echo "devenv: pointed Gradle's aapt2 at ${aapt2}"
+          fi
 
-      # Resolve the Nix-built NDK and point cargo's Android linkers at it. Done
-      # here rather than in `env.` so a `devenv update` that bumps the bundled NDK
-      # version cannot leave a stale path behind. See androidNdkParent above.
-      ndk_dir=""
-      for candidate in ${androidNdkParent}/*/; do
-        # Accept a candidate only if the clang wrapper cargo will actually invoke is
-        # present. An unvalidated path here is how this broke before: the directory
-        # looked plausible, the exports were skipped, and the failure only surfaced
-        # much later as an unreadable linker error.
-        if [ -x "''${candidate}toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${androidApiLevel}-clang" ]; then
-          ndk_dir="''${candidate%/}"
-        fi
-      done
-      if [ -z "$ndk_dir" ]; then
-        echo "devenv: ERROR: no usable NDK under ${androidNdkParent}" >&2
-        echo "devenv:        (needs toolchains/llvm/prebuilt/linux-x86_64/bin/*-android${androidApiLevel}-clang)" >&2
-        echo "devenv:        Android Rust targets will NOT link until this is fixed." >&2
-      else
-        export ANDROID_NDK_HOME="$ndk_dir"
-        export ANDROID_NDK_ROOT="$ndk_dir"
-        ndk_bin="$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin"
-  ${androidLinkerExports}
-        echo "devenv: cargo Android linkers -> $ndk_bin (API ${androidApiLevel})"
-      fi
+          # Resolve the Nix-built NDK and point cargo's Android linkers at it. Done
+          # here rather than in `env.` so a `devenv update` that bumps the bundled NDK
+          # version cannot leave a stale path behind. See androidNdkParent above.
+          ndk_dir=""
+          for candidate in ${androidNdkParent}/*/; do
+            # Accept a candidate only if the clang wrapper cargo will actually invoke is
+            # present. An unvalidated path here is how this broke before: the directory
+            # looked plausible, the exports were skipped, and the failure only surfaced
+            # much later as an unreadable linker error.
+            if [ -x "''${candidate}toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${androidApiLevel}-clang" ]; then
+              ndk_dir="''${candidate%/}"
+            fi
+          done
+          if [ -z "$ndk_dir" ]; then
+            echo "devenv: ERROR: no usable NDK under ${androidNdkParent}" >&2
+            echo "devenv:        (needs toolchains/llvm/prebuilt/linux-x86_64/bin/*-android${androidApiLevel}-clang)" >&2
+            echo "devenv:        Android Rust targets will NOT link until this is fixed." >&2
+          else
+            export ANDROID_NDK_HOME="$ndk_dir"
+            export ANDROID_NDK_ROOT="$ndk_dir"
+            ndk_bin="$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin"
+      ${androidLinkerExports}
+            echo "devenv: cargo Android linkers -> $ndk_bin (API ${androidApiLevel})"
+          fi
 
-      # ANDROID_HOME is set by `env.` above and exported again here, because the
-      # local.properties writer below reads it and one spelling in one place is what stops
-      # the file and the environment disagreeing.
-      #
-      # A store SDK used to fail here with "Failed to install ... The SDK directory is
-      # not writable", because AGP picked a build-tools version the SDK did not have and
-      # tried to install it. That is why [android].build-tools is pinned in versions.toml
-      # and asserted against every build.gradle.kts: with the version AGP wants already
-      # present, it never writes, and read-only stops mattering.
-      # There is no longer a choice to make here: one SDK, named once, whatever machine
-      # this is. A CI container and a developer laptop now run the same toolchain, which
-      # the old ~/Android/Sdk preference could not promise.
-      export ANDROID_HOME="${androidSdkRoot}"
-      export ANDROID_SDK_ROOT="$ANDROID_HOME"
-      # Every Android platform project in the monorepo gets its local.properties
-      # rewritten, discovered by glob rather than listed, so adding an app needs no edit
-      # here. local.properties is gitignored: it holds absolute, machine-specific paths.
-      shopt -s nullglob
-      for android_dir in "''${DEVENV_ROOT}"/apps/*/platforms/android; do
-        {
-          echo "# Generated on devenv shell entry; see enterShell in nix/android.nix."
-          echo "sdk.dir=$ANDROID_HOME"
-          [ -n "$ndk_dir" ] && echo "ndk.dir=$ndk_dir"
-        } > "$android_dir/local.properties"
-      done
-      shopt -u nullglob
+          # ANDROID_HOME is set by `env.` above and exported again here, because the
+          # local.properties writer below reads it and one spelling in one place is what stops
+          # the file and the environment disagreeing.
+          #
+          # A store SDK used to fail here with "Failed to install ... The SDK directory is
+          # not writable", because AGP picked a build-tools version the SDK did not have and
+          # tried to install it. That is why [android].build-tools is pinned in versions.toml
+          # and asserted against every build.gradle.kts: with the version AGP wants already
+          # present, it never writes, and read-only stops mattering.
+          # There is no longer a choice to make here: one SDK, named once, whatever machine
+          # this is. A CI container and a developer laptop now run the same toolchain, which
+          # the old ~/Android/Sdk preference could not promise.
+          export ANDROID_HOME="${androidSdkRoot}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          # Every Android platform project in the monorepo gets its local.properties
+          # rewritten, discovered by glob rather than listed, so adding an app needs no edit
+          # here. local.properties is gitignored: it holds absolute, machine-specific paths.
+          shopt -s nullglob
+          for android_dir in "''${DEVENV_ROOT}"/apps/*/platforms/android; do
+            {
+              echo "# Generated on devenv shell entry; see enterShell in nix/android.nix."
+              echo "sdk.dir=$ANDROID_HOME"
+              [ -n "$ndk_dir" ] && echo "ndk.dir=$ndk_dir"
+            } > "$android_dir/local.properties"
+          done
+          shopt -u nullglob
     '';
   };
 }

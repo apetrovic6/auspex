@@ -16,6 +16,23 @@ use anyhow::{Context as _, Result};
 
 use super::{Service, Writes, read_for_edit, report, rustedit, write_planned};
 
+/// The workspace dependencies `add-database` adds to the service manifest. One list, used by
+/// `plan_manifest` and by the workspace block below, so a dependency added to one without the
+/// other is a test failure (`every_dependency_the_manifest_gains_is_provided`) rather than a
+/// product whose workspace no longer loads.
+pub(super) const DATABASE_DEPENDENCIES: &[&str] = &["sea-orm", "sea-orm-migration"];
+
+/// The workspace entries the service manifest inherits, kept byte-identical to the block in the
+/// template's own `Cargo.toml` (`the_workspace_entries_are_the_ones_the_command_writes`).
+///
+/// A `cli new --drop-example --no-service` product pruned these entries — no member inherited
+/// them — and `cli add service` restores only what the stateless skeleton inherits, which is not
+/// these. Without them the manifest `plan_manifest` writes names a workspace entry that does not
+/// exist, cargo refuses to load the workspace, and every check in the product dies with it
+/// (RT-103). Written back here, the way `add-auth-oidc` writes back `jsonwebtoken`.
+pub(super) const WORKSPACE_DEPENDENCIES: &str =
+    include_str!("../../fixtures/database/workspace-dependencies.toml");
+
 /// Install the schema plumbing into a stateless service.
 ///
 /// # Errors
@@ -44,9 +61,10 @@ pub fn add_database(name: &str) -> Result<()> {
 
     report(&service, &outcome.written, &amended)?;
 
-    println!("\n  The readiness probe still reports ready without consulting the database.");
-    println!("  What `ready` means when Postgres is down is a decision this tool should not");
-    println!("  make for you; `services/api/src/health/service/v1.rs` is one worked answer.");
+    println!();
+    for line in readiness_note(&service.root) {
+        println!("  {line}");
+    }
 
     println!("\nNext:");
     println!("  devenv up postgres                    # or the whole stack");
@@ -57,6 +75,26 @@ pub fn add_database(name: &str) -> Result<()> {
     println!("  just services/{}/migrate", service.name);
     println!("  just services/{}/entities", service.name);
     Ok(())
+}
+
+/// The example service's readiness handler, which consults its database.
+const EXAMPLE_READINESS: &str = "services/api/src/health/service/v1.rs";
+
+/// The closing note on readiness, naming the example's answer only when the product has it.
+///
+/// A product made with `cli new --drop-example --no-service` has no `services/api`, and before
+/// RT-83 this note pointed it at that file regardless: a path to read that was not there.
+fn readiness_note(root: &std::path::Path) -> [String; 3] {
+    let example = if root.join(EXAMPLE_READINESS).is_file() {
+        format!("make for you; `{EXAMPLE_READINESS}` is one worked answer.")
+    } else {
+        "make for you, and no service in this product has answered it yet.".to_owned()
+    };
+    [
+        "The readiness probe still reports ready without consulting the database.".to_owned(),
+        "What `ready` means when Postgres is down is a decision this tool should not".to_owned(),
+        example,
+    ]
 }
 
 /// What a conversion produced, so the reporting can stay outside it.
@@ -143,7 +181,12 @@ pub(super) fn convert(service: &Service) -> Result<Outcome> {
     let local_text = read_for_edit(service, &local_toml)?;
     let justfile_text = read_for_edit(service, &justfile)?;
 
-    let edited = [
+    // Planned here, with everything else, for the RT-31 reason: a refusal (an entry this
+    // command does not provide, a manifest it cannot edit) must arrive before the service is
+    // half converted.
+    let root_planned = plan_root_manifest(service)?;
+
+    let mut edited = vec![
         (lib.clone(), plan_lib(&std::fs::read_to_string(&lib)?)?),
         (
             config.clone(),
@@ -208,25 +251,51 @@ pub(super) fn convert(service: &Service) -> Result<Outcome> {
                 .with_context(|| format!("editing {}", service.rel(&justfile)))?,
         ),
     ];
+    // The path is the only part of the plan that lives past `edited`: `amended` needs it and
+    // nothing else needs the planned text again, so the tuple is moved into `edited` and the
+    // path is taken by reference here rather than cloning the whole manifest to keep it.
+    let root_path = root_planned.as_ref().map(|(path, _)| path.clone());
+    edited.extend(root_planned);
 
     let written = writes.commit(service)?;
     write_planned(service, &edited)?;
 
-    Ok(Outcome {
-        written,
-        amended: vec![
-            lib,
-            config,
-            main,
-            startup,
-            helpers,
-            auth,
-            reflection,
-            manifest,
-            settings_toml,
-            justfile,
-        ],
-    })
+    let mut amended = vec![
+        lib,
+        config,
+        main,
+        startup,
+        helpers,
+        auth,
+        reflection,
+        manifest,
+        settings_toml,
+        justfile,
+    ];
+    amended.extend(root_path);
+    Ok(Outcome { written, amended })
+}
+
+/// The root `Cargo.toml` with the workspace dependencies the service is about to inherit, or
+/// `None` when it already has them. `main` refreshes the lock after the conversion, which only
+/// works once the workspace loads again.
+fn plan_root_manifest(service: &Service) -> Result<Option<(std::path::PathBuf, String)>> {
+    let path = service.root.join("Cargo.toml");
+    let text = read_for_edit(service, &path)?;
+    let service_dir = format!("services/{}", service.name);
+    let block = super::auth::WorkspaceBlock {
+        crate_dir: &service_dir,
+        member_glob: None,
+        needs: DATABASE_DEPENDENCIES
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        provided: &[WORKSPACE_DEPENDENCIES],
+        command: "add-database",
+    };
+    let planned = super::auth::plan_workspace_text(service, &text, &block)
+        .with_context(|| format!("editing {}", service.rel(&path)))?;
+    Ok(planned.map(|planned| (path, planned)))
 }
 
 /// `src/db.rs`, with the advisory key derived from this service's name.
@@ -372,8 +441,8 @@ fn migrations_mod(service: &str) -> String {
          //!\n\
          //! [`adopt`] is the first migration's other life: a schema that already exists (a\n\
          //! dump restored ahead of the rollout, or the system this service replaces) is\n\
-         //! adopted rather than recreated. `services/api/src/migrations/adopt.rs` is the\n\
-         //! worked example.\n\
+         //! adopted rather than recreated. Its module documentation says when, and why a\n\
+         //! partial schema is refused rather than adopted.\n\
          \n\
          use sea_orm_migration::prelude::*;\n\
          \n\
@@ -966,7 +1035,7 @@ fn plan_test_reflection(source: &str) -> Result<String> {
 
 /// `Cargo.toml`: the two sea-orm crates, from the workspace.
 fn plan_manifest(source: &str) -> Result<String> {
-    super::add_dependencies(source, &["sea-orm", "sea-orm-migration"])
+    super::add_dependencies(source, DATABASE_DEPENDENCIES)
 }
 
 /// The keys the BASE `[database]` section carries: the pool size, and nothing else.
@@ -1515,6 +1584,7 @@ fn find_recipe_colon(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::auth;
     use crate::repo;
 
     /// The stateless shapes these edits are written against, as `templates/service` renders
@@ -1533,6 +1603,26 @@ mod tests {
         pub fn load() -> Result<Settings, settings::Error> {\n\
         \x20   settings::load(CONFIG_NAME)\n\
         }\n";
+
+    /// RT-83: the note names the example's readiness handler only where it exists, and the
+    /// generated module documentation names no other service at all.
+    #[test]
+    fn nothing_printed_or_written_points_at_a_service_the_product_lacks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let without = readiness_note(dir.path()).join("\n");
+        assert!(!without.contains("services/"), "{without}");
+        assert!(without.contains("no service in this product"), "{without}");
+
+        let handler = dir.path().join(EXAMPLE_READINESS);
+        std::fs::create_dir_all(handler.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&handler, "").expect("write");
+        let with = readiness_note(dir.path()).join("\n");
+        assert!(with.contains(EXAMPLE_READINESS), "{with}");
+
+        for emitted in [migrations_mod("billing"), adopt_rs()] {
+            assert!(!emitted.contains("services/"), "{emitted}");
+        }
+    }
 
     #[test]
     fn the_config_grows_a_database_section() {
@@ -1973,7 +2063,7 @@ mod tests {
     // this same fixture further down a chain of generators.
     // -----------------------------------------------------------------
 
-    use crate::api::fixtures::{scaffolded_service, tree};
+    use crate::api::fixtures::{scaffolded_service_with_product_root, tree};
 
     #[test]
     fn a_scaffolded_service_converts() {
@@ -1987,7 +2077,7 @@ mod tests {
         // unusable rather than because the refusal is clean, and "it refused" is not by itself
         // evidence of anything.
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
 
         convert(&service).expect("the skeleton this repository ships must convert");
 
@@ -2010,7 +2100,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
         std::fs::remove_file(service.dir.join("config/demo.toml"))
             .expect("delete the settings file");
 
@@ -2042,7 +2132,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
         let manifest = service.dir.join("Cargo.toml");
         std::fs::write(
             &manifest,
@@ -2094,7 +2184,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
         let justfile = service.dir.join("Justfile");
         let original = std::fs::read_to_string(&justfile).expect("justfile");
         std::fs::write(
@@ -2144,7 +2234,7 @@ mod tests {
         // all. Both recipes were appended, and `just` then refused the file for a duplicate
         // recipe — a failure this command produced and reported as a success.
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
         let justfile = service.dir.join("Justfile");
         let original = std::fs::read_to_string(&justfile).expect("justfile");
         std::fs::write(
@@ -2186,7 +2276,7 @@ mod tests {
         // and no `migrate:` took the guard's early return and got neither recipe — or, if the
         // guard had been per-recipe, would have had `entities:` appended a second time.
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
         let justfile = service.dir.join("Justfile");
         let original = std::fs::read_to_string(&justfile).expect("justfile");
         std::fs::write(
@@ -2227,7 +2317,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
         let settings = service.dir.join("config/demo.toml");
         let original = std::fs::read_to_string(&settings).expect("settings");
         std::fs::write(
@@ -2277,7 +2367,7 @@ mod tests {
         // service that compiles, starts, and then fails on a deserialization error pointing at a
         // file the generator had decided not to touch.
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
         let settings = service.dir.join("config/demo.toml");
         let original = std::fs::read_to_string(&settings).expect("settings");
         std::fs::write(
@@ -2327,7 +2417,7 @@ mod tests {
         // the mtime reason named there, but this test cannot tell the two apart and does not
         // claim to.
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let service = scaffolded_service(dir.path());
+        let service = scaffolded_service_with_product_root(dir.path());
         let justfile = service.dir.join("Justfile");
         let original = std::fs::read_to_string(&justfile).expect("justfile");
         let pre_amended = plan_justfile(&original, "demo")
@@ -2344,6 +2434,204 @@ mod tests {
             std::fs::read_to_string(&justfile).expect("justfile"),
             pre_amended,
             "the generator must not rewrite a file that already says what it would write"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // RT-103: the workspace entries a `--no-service` product pruned.
+    // -----------------------------------------------------------------
+
+    /// The block as `convert` plans it, for the tests that re-plan over a converted root.
+    fn workspace_block() -> auth::WorkspaceBlock<'static> {
+        auth::WorkspaceBlock {
+            crate_dir: "services/demo",
+            member_glob: None,
+            needs: DATABASE_DEPENDENCIES
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            provided: &[WORKSPACE_DEPENDENCIES],
+            command: "add-database",
+        }
+    }
+
+    #[test]
+    fn the_workspace_gains_the_entries_a_no_service_product_pruned() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        // `scaffolded_service_with_product_root` writes the root manifest in the shape
+        // `cli new --no-service` leaves it: no sea-orm entries, because no member inherited
+        // them.
+        let service = scaffolded_service_with_product_root(dir.path());
+        let root_path = service.root.join("Cargo.toml");
+        let before = std::fs::read_to_string(&root_path).expect("root manifest");
+        assert!(
+            !before.contains("sea-orm"),
+            "the fixture must start pruned: {before}"
+        );
+
+        let outcome = convert(&service).expect("a pruned workspace must not stop the conversion");
+
+        let root = std::fs::read_to_string(&root_path).expect("root manifest");
+        let parsed: toml::Value = toml::from_str(&root).expect("the result still parses");
+        for name in DATABASE_DEPENDENCIES {
+            assert!(
+                parsed["workspace"]["dependencies"].get(name).is_some(),
+                "{name} was not restored: {root}"
+            );
+        }
+        let opening = "# --- added by cargo xtask add-database ---\n";
+        let closing = "# --- end added by cargo xtask add-database ---\n";
+        assert_eq!(root.matches(opening).count(), 1, "{root}");
+        assert_eq!(root.matches(closing).count(), 1, "{root}");
+        let (_, marked) = root.split_once(opening).expect("opening ownership marker");
+        let (owned, after) = marked
+            .split_once(closing)
+            .expect("closing ownership marker");
+        let owned: toml::Table = toml::from_str(owned).expect("owned dependency block");
+        let provided: toml::Table =
+            toml::from_str(WORKSPACE_DEPENDENCIES).expect("embedded dependencies");
+        assert_eq!(owned, provided, "only generated dependencies are owned");
+        assert!(!after.contains("sea-orm ="), "{after}");
+        assert!(
+            outcome.amended.iter().any(|path| path == &root_path),
+            "the root manifest must be reported as wired into"
+        );
+        // Re-planning over the converted root adds nothing: the entries are there now.
+        let replanned = auth::plan_workspace_text(&service, &root, &workspace_block())
+            .expect("replanning workspace");
+        assert!(
+            replanned.is_none(),
+            "the entries must not be inserted twice"
+        );
+    }
+
+    #[test]
+    fn a_workspace_that_already_has_the_entries_is_left_byte_identical() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let service = scaffolded_service_with_product_root(dir.path());
+        // The template's own manifest: every entry present, as in a product that kept the
+        // example service.
+        let full = std::fs::read_to_string(crate::repo::root().join("Cargo.toml"))
+            .expect("template manifest");
+        let root_path = service.root.join("Cargo.toml");
+        std::fs::write(&root_path, &full).expect("write the full manifest");
+
+        convert(&service).expect("converts");
+
+        assert_eq!(
+            std::fs::read_to_string(&root_path).expect("root manifest"),
+            full,
+            "a workspace with the entries must not be rewritten"
+        );
+    }
+
+    #[test]
+    fn a_partially_pruned_workspace_gains_only_the_missing_entry() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let service = scaffolded_service_with_product_root(dir.path());
+        // sea-orm present (the product chose its own), sea-orm-migration pruned. The entry is
+        // multi-line: a line-filtered insertion would keep only its first line and write broken
+        // TOML, which is the trap this test exists for.
+        let root_path = service.root.join("Cargo.toml");
+        let full = std::fs::read_to_string(crate::repo::root().join("Cargo.toml"))
+            .expect("template manifest");
+        let mut document: toml_edit::DocumentMut = full.parse().expect("parses");
+        document["workspace"]["dependencies"]
+            .as_table_mut()
+            .expect("dependencies")
+            .remove("sea-orm-migration");
+        let sea_orm = document["workspace"]["dependencies"]["sea-orm"].to_string();
+        std::fs::write(&root_path, document.to_string()).expect("write the partial manifest");
+
+        convert(&service).expect("converts");
+
+        let root = std::fs::read_to_string(&root_path).expect("root manifest");
+        let _: toml::Value = toml::from_str(&root).expect("the result still parses");
+        assert_eq!(root.matches("sea-orm-migration =").count(), 1, "{root}");
+        assert_eq!(
+            root.matches("sea-orm =").count(),
+            1,
+            "the product's own sea-orm entry must stand alone: {root}"
+        );
+        assert!(
+            root.contains(&sea_orm),
+            "the product's entry is untouched: {root}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_that_lists_its_services_one_by_one_converts() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let service = scaffolded_service_with_product_root(dir.path());
+        let root_path = service.root.join("Cargo.toml");
+        let mut document: toml_edit::DocumentMut = std::fs::read_to_string(&root_path)
+            .expect("root manifest")
+            .parse()
+            .expect("parses");
+        let members = document["workspace"]["members"]
+            .as_array_mut()
+            .expect("members");
+        let at = members
+            .iter()
+            .position(|member| member.as_str() == Some("services/*"))
+            .expect("the fixture lists services/*");
+        members.replace(at, "services/demo");
+        std::fs::write(&root_path, document.to_string()).expect("write the explicit member list");
+
+        convert(&service).expect("add-database creates no crate, so it needs no member glob");
+    }
+
+    #[test]
+    fn every_dependency_the_manifest_gains_is_provided() {
+        if !crate::repo::root().join("templates/service").is_dir() {
+            return;
+        }
+        // The approval's enumeration check: whatever `plan_manifest` adds as `workspace = true`
+        // must be in the block `convert` writes back, or a pruned product gets a manifest cargo
+        // refuses to load. Fails the day `add_dependencies` gains a name the fixture lacks.
+        let manifest = "[package]\nname = \"demo\"\n\n[dependencies]\nanyhow.workspace = true\n";
+        let before = auth::inherited_dependencies(manifest).expect("before");
+        let after =
+            auth::inherited_dependencies(&plan_manifest(manifest).expect("plans")).expect("after");
+        let gained: std::collections::BTreeSet<&str> = after
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !before.iter().any(|b| b == name))
+            .collect();
+        let provided: toml::Table =
+            toml::from_str(WORKSPACE_DEPENDENCIES).expect("embedded dependencies");
+        let provided: std::collections::BTreeSet<&str> =
+            provided.keys().map(String::as_str).collect();
+        assert_eq!(
+            gained, provided,
+            "the manifest gains exactly what the workspace block provides"
+        );
+    }
+
+    #[test]
+    fn the_workspace_entries_are_the_ones_the_command_writes() {
+        let manifest = crate::repo::root().join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).expect("Cargo.toml");
+        if !text.contains("# --- template-only") {
+            return; // a product: the command is the only copy
+        }
+        assert!(
+            text.contains(WORKSPACE_DEPENDENCIES),
+            "the sea-orm block in Cargo.toml is not tools/xtask/fixtures/database/workspace-dependencies.toml. \
+             Edit one, then copy it into the other: the block is what `cli new --no-service` prunes \
+             and this command writes back"
         );
     }
 }

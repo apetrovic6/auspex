@@ -16,11 +16,18 @@
 # `mkToolchain = import ./toolchain.nix nixpkgs.lib;`. `lib` is pure helper functions;
 # `pkgs` and `rust-overlay` are the caller's own pins.
 lib:
-{ pkgs, rust-overlay, channel, version, targets }:
+{
+  pkgs,
+  rust-overlay,
+  channel,
+  version,
+  targets,
+}:
 let
   rustBin = rust-overlay.lib.mkRustBin { } pkgs.buildPackages;
-  toolchain = (rustBin.${channel} or (throw "invalid rust channel '${channel}'")).${version}
-    or (throw "invalid rust version '${version}' for channel '${channel}'");
+  toolchain =
+    (rustBin.${channel} or (throw "invalid rust channel '${channel}'")).${version}
+      or (throw "invalid rust version '${version}' for channel '${channel}'");
 
   # The individual component derivations, minus the `rust` aggregate profile.
   toolchainComponents = builtins.removeAttrs toolchain [ "rust" ];
@@ -29,15 +36,25 @@ let
   # rust-overlay's private aggregation helper — the same one devenv imports.
   mkAggregatedFn = import (rust-overlay + "/lib/mk-aggregated.nix");
   mkAggregatedArgs = builtins.functionArgs mkAggregatedFn;
-  mkAggregated = mkAggregatedFn ({
-    inherit (pkgs) lib stdenv symlinkJoin bash curl;
-    inherit (pkgs.buildPackages) rustc;
-    pkgsTargetTarget = pkgs.targetPackages;
-  } // lib.optionalAttrs (mkAggregatedArgs ? makeWrapper) {
-    inherit (pkgs) makeWrapper;
-  } // lib.optionalAttrs (mkAggregatedArgs ? pkgsHostHost) {
-    inherit (pkgs) pkgsHostHost;
-  });
+  mkAggregated = mkAggregatedFn (
+    {
+      inherit (pkgs)
+        lib
+        stdenv
+        symlinkJoin
+        bash
+        curl
+        ;
+      inherit (pkgs.buildPackages) rustc;
+      pkgsTargetTarget = pkgs.targetPackages;
+    }
+    // lib.optionalAttrs (mkAggregatedArgs ? makeWrapper) {
+      inherit (pkgs) makeWrapper;
+    }
+    // lib.optionalAttrs (mkAggregatedArgs ? pkgsHostHost) {
+      inherit (pkgs) pkgsHostHost;
+    }
+  );
 
   nativeTarget = pkgs.stdenv.hostPlatform.rust.rustcTargetSpec;
   allTargets = lib.unique ([ nativeTarget ] ++ targets);
@@ -46,7 +63,8 @@ let
   availableTargets = toolchain._manifest.pkg.rust-std.target or { };
 
   # rust-std for the native target plus every discovered cross target.
-  targetComponents = map (target:
+  targetComponents = map (
+    target:
     let
       set = allComponents.${target} or { };
       rustStd = set.rust-std or null;
@@ -62,13 +80,23 @@ let
   # The components the dev shell has always carried: the compiler, the build tool, and the
   # lints/formatter/lsp. rust-src is deliberately absent — RUST_SRC_PATH falls back to
   # nixpkgs' rustPlatform.rustLibSrc, as before.
-  components = [ "rustc" "cargo" "clippy" "rustfmt" "rust-analyzer" ];
-  resolvedComponents = map (c:
+  components = [
+    "rustc"
+    "cargo"
+    "clippy"
+    "rustfmt"
+    "rust-analyzer"
+  ];
+  resolvedComponents = map (
+    c:
     let
       resolvedName =
-        if builtins.elem c availableComponents then c
-        else if builtins.elem "${c}-preview" availableComponents then "${c}-preview"
-        else throw "rust component '${c}' not found in the ${channel} manifest";
+        if builtins.elem c availableComponents then
+          c
+        else if builtins.elem "${c}-preview" availableComponents then
+          "${c}-preview"
+        else
+          throw "rust component '${c}' not found in the ${channel} manifest";
     in
     toolchainComponents.${resolvedName}
   ) components;

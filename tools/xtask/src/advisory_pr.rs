@@ -41,7 +41,7 @@
 //!
 //! The pull request is then marked editable by maintainers ([`Forge::allow_maintainer_edit`]). On
 //! the base repository a maintainer could push to the bump branch; on the bot's fork only that flag
-//! lets them push a fix if a semver-compatible bump broke a build.
+//! lets them, and the body asks them to push to it when the snapshot refresh failed.
 //!
 //! # Why `curl` rather than an HTTP client
 //!
@@ -79,6 +79,35 @@ use crate::deny::BumpArtefact;
 /// retry without noticing. The body carries every id unconditionally, and [`Forge::already_open`]
 /// reads both.
 const TITLE_IDS: usize = 4;
+
+/// The template's committed copy of the archetype products' manifests and locks, which
+/// `ci-archetypes` builds its dependency layer from (RT-93). A bump of a crate those products use
+/// changes their locks, so the copy goes stale with it: the stage then compiles what moved itself,
+/// slower and never wrong, until somebody runs `just refresh-archetypes-deps`. The bump is the one
+/// change that knows it just did that, so in the template it refreshes the copy too.
+///
+/// A product has neither the directory nor the recipe: `cli new` drops `tools/cli` with everything
+/// in it and strips the template-only recipes. [`archetypes_snapshot_here`] is the gate, and a
+/// product's run is exactly what it was before.
+const ARCHETYPES_SNAPSHOT: &str = "tools/cli/archetypes-deps";
+
+/// How long the refresh may take before the bump goes ahead without it. It is a Nix build of the
+/// generators over the template's bottom dependency layer: minutes where that layer is a cache
+/// hit, and a full dependency build on a 2-CPU runner where it is not.
+const REFRESH_TIMEOUT_SECS: &str = "3600";
+
+/// How long `timeout` waits after its SIGTERM before it sends SIGKILL. Without it a refresh that
+/// ignores or traps TERM (nothing under `just` does today) runs past [`REFRESH_TIMEOUT_SECS`]
+/// until the job's own limit kills the step, before the commit and the push: the lock pull
+/// request the bound exists to protect would be lost. Measured: `timeout 2` over a shell that
+/// traps TERM exits 124 after the child's own 6 s; `timeout -k 1 2` exits 137 after 3 s.
+///
+/// `timeout` signals its process group, but it sends the KILL only while its direct child is
+/// still alive. The bound covers the whole tree because that child is `just`, which waits for its
+/// recipe: a grandchild that traps TERM keeps `just` alive until the KILL reaches the group
+/// (measured with just 1.58: 137 after 3 s, the grandchild never finished). A direct child that
+/// exited on TERM and left such a grandchild behind would get 124 and an orphan.
+const REFRESH_KILL_AFTER_SECS: &str = "60";
 
 /// How many open pull requests the dedupe reads before it gives up and refuses to publish.
 ///
@@ -173,28 +202,184 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
-    let branch = branch_name(&artefact);
-    println!(
-        "opening a pull request for {}",
-        artefact.advisories.join(", ")
-    );
-    commit(&branch, &lock, &artefact, &login)?;
-    push(&forge, &login, &branch)?;
-    let opened = forge.open_pull_request(&pull_request_payload(
-        &forge.base,
-        &login,
-        &branch,
-        &title(&artefact),
-        &body(&artefact),
-    ))?;
-    // After the pull request exists, and loud: a failure here leaves a pull request
-    // nobody but the bot can push to, which is worth a red nightly, not a quiet one.
-    forge.allow_maintainer_edit(opened.number).with_context(|| {
-        format!(
-            "the pull request {} is open, but maintainers cannot push to its branch",
-            opened.html_url
-        )
-    })
+    // After the dedupe, so a bump that is already open costs no refresh; before the commit, which
+    // takes the snapshot with it when it moved.
+    refresh_then_publish(
+        archetypes_snapshot_here(Path::new(".")),
+        run_refresh,
+        snapshot_moved,
+        |snapshot| {
+            let branch = branch_name(&artefact);
+            println!(
+                "opening a pull request for {}",
+                artefact.advisories.join(", ")
+            );
+            commit(&branch, &lock, &artefact, snapshot, &login)?;
+            push(&forge, &login, &branch)?;
+            let opened = forge.open_pull_request(&pull_request_payload(
+                &forge.base,
+                &login,
+                &branch,
+                &title(&artefact),
+                &body(&artefact, snapshot),
+            ))?;
+            // After the pull request exists, and loud: a failure here leaves a pull request
+            // nobody but the bot can push to, which is worth a red nightly, not a quiet one.
+            forge.allow_maintainer_edit(opened.number).with_context(|| {
+                format!(
+                    "the pull request {} is open, but maintainers cannot push to its branch",
+                    opened.html_url
+                )
+            })
+        },
+    )
+}
+
+/// Refresh the snapshot, then publish the bump whatever the refresh did.
+///
+/// The refresh is never an error here: the advisory fix is the point of the run, and a refresh
+/// that fails is said in the body instead. `publish` is a parameter so that this ordering, the
+/// part that keeps a failed refresh from costing the pull request, is what the tests run, not a
+/// property read off [`run`].
+fn refresh_then_publish(
+    present: bool,
+    refresh: impl FnOnce() -> Result<()>,
+    moved: impl FnOnce() -> Result<bool>,
+    publish: impl FnOnce(&Snapshot) -> Result<()>,
+) -> Result<()> {
+    let snapshot = refresh_snapshot(present, refresh, moved);
+    if let Snapshot::Failed(reason) = &snapshot {
+        println!(
+            "note: the archetypes snapshot was not refreshed, and the pull request says so: {reason}"
+        );
+    }
+    publish(&snapshot)
+}
+
+/// What a run did about the template's archetypes snapshot ([`ARCHETYPES_SNAPSHOT`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Snapshot {
+    /// A product, or a tree without the snapshot: nothing was run, and nothing changes.
+    NotHere,
+    /// Refreshed against the bumped lock, and nothing in it moved.
+    Unchanged,
+    /// Refreshed, and it moved: it is committed with the lock.
+    Refreshed,
+    /// The refresh failed. The lock is committed alone, and the body says the snapshot is stale.
+    Failed(String),
+}
+
+/// Whether this tree is one that carries the archetypes snapshot: the template, never a product.
+///
+/// Both halves, because each is the other's safety: a product never runs a template-only recipe
+/// even if a stray directory of that name turned up in it, and a template without the directory
+/// has nothing to refresh.
+fn archetypes_snapshot_here(root: &Path) -> bool {
+    !crate::repo::is_product(root) && root.join(ARCHETYPES_SNAPSHOT).is_dir()
+}
+
+/// Refresh the snapshot when there is one, and report what that did, without ever failing.
+///
+/// The two effects are parameters so that the decision, which is what the tests pin, runs without a
+/// Nix build or a git repository.
+fn refresh_snapshot(
+    present: bool,
+    refresh: impl FnOnce() -> Result<()>,
+    moved: impl FnOnce() -> Result<bool>,
+) -> Snapshot {
+    if !present {
+        return Snapshot::NotHere;
+    }
+    if let Err(error) = refresh() {
+        return Snapshot::Failed(format!("{error:#}"));
+    }
+    match moved() {
+        Ok(true) => Snapshot::Refreshed,
+        Ok(false) => Snapshot::Unchanged,
+        Err(error) => Snapshot::Failed(format!("{error:#}")),
+    }
+}
+
+/// `just refresh-archetypes-deps`, bounded by [`REFRESH_TIMEOUT_SECS`] and, for a child that
+/// ignores the SIGTERM, by [`REFRESH_KILL_AFTER_SECS`] more. Its output goes to the job's log as it
+/// runs.
+fn run_refresh() -> Result<()> {
+    let status = refresh_command()
+        .status()
+        .context("`just refresh-archetypes-deps` could not be run — is just in the dev shell?")?;
+    if !status.success() {
+        bail!(
+            "`just refresh-archetypes-deps` exited {} (124 is the {REFRESH_TIMEOUT_SECS} s \
+             timeout, 137 the kill {REFRESH_KILL_AFTER_SECS} s after it)",
+            status.code().unwrap_or(1)
+        );
+    }
+    Ok(())
+}
+
+/// The refresh's command, built apart from running it so that a test can read what it carries.
+///
+/// Without `ADVISORY_PR_TOKEN`: this step holds the one credential in the nightly so that nothing
+/// but the push and the API calls ever sees it, and a Nix build of generators is neither.
+fn refresh_command() -> Command {
+    let mut command = Command::new("timeout");
+    command
+        .args([
+            "-k",
+            REFRESH_KILL_AFTER_SECS,
+            REFRESH_TIMEOUT_SECS,
+            "just",
+            "refresh-archetypes-deps",
+        ])
+        .env_remove("ADVISORY_PR_TOKEN");
+    command
+}
+
+/// Whether the refresh changed anything under [`ARCHETYPES_SNAPSHOT`], by git's account.
+fn snapshot_moved() -> Result<bool> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain", "--", ARCHETYPES_SNAPSHOT])
+        .output()
+        .context("`git status` could not be run — is git in the dev shell?")?;
+    if !output.status.success() {
+        bail!(
+            "`git status -- {ARCHETYPES_SNAPSHOT}` exited {}: {}",
+            output.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(!output.stdout.is_empty())
+}
+
+/// What the commit stages: the lockfile, and the snapshot when the refresh moved it.
+fn staged_paths(snapshot: &Snapshot) -> Vec<&'static str> {
+    match snapshot {
+        Snapshot::Refreshed => vec!["Cargo.lock", ARCHETYPES_SNAPSHOT],
+        Snapshot::NotHere | Snapshot::Unchanged | Snapshot::Failed(_) => vec!["Cargo.lock"],
+    }
+}
+
+/// The part of the body about the snapshot, empty where there is nothing to say.
+fn snapshot_note(snapshot: &Snapshot) -> String {
+    match snapshot {
+        Snapshot::NotHere | Snapshot::Unchanged => String::new(),
+        Snapshot::Refreshed => format!(
+            "## The archetypes snapshot\n\n\
+             The bump reaches the products `check-archetypes` generates, so this also commits \
+             `{ARCHETYPES_SNAPSHOT}` as `just refresh-archetypes-deps` rewrote it against the new \
+             lockfile. `ci-archetypes` builds its dependency layer from it.\n\n"
+        ),
+        Snapshot::Failed(reason) => format!(
+            "## The archetypes snapshot is stale\n\n\
+             `just refresh-archetypes-deps` failed on the runner, so this commits the lockfile \
+             alone:\n\n```text\n{}\n```\n\n\
+             Nothing is wrong because of it: `ci-archetypes` warns that `{ARCHETYPES_SNAPSHOT}` is \
+             stale and compiles what moved itself, which is slower. Run \
+             `just refresh-archetypes-deps` on this branch and push the result, or refresh after \
+             merging.\n\n",
+            clipped(reason, 2000)
+        ),
+    }
 }
 
 /// The forge this step publishes to, from what the workflow provides.
@@ -380,9 +565,9 @@ impl Forge {
     /// /repos/{owner}/{repo}/pulls/{index}`, which `SetAllowEdits` allows the poster when it can
     /// write the head repository: the bot, on its own fork. Repository scope, `write:repository`.
     ///
-    /// Without it, nobody but the bot can push to the branch, and the fix a reviewer is most
-    /// likely to need — a build a semver-compatible bump broke — would need a second pull request.
-    /// That is why a failure here fails the run.
+    /// Without it, nobody but the bot can push to the branch, and the fixes a reviewer is most
+    /// likely to need — the snapshot refresh the body asks for, a build a semver-compatible bump
+    /// broke — would each need a second pull request. That is why a failure here fails the run.
     fn allow_maintainer_edit(&self, number: u64) -> Result<()> {
         self.send_json(
             "PATCH",
@@ -825,13 +1010,14 @@ fn title(artefact: &BumpArtefact) -> String {
 /// lockfile, and what the bump did to it. Re-rendering either here would be a second renderer of a
 /// report `deny.rs` already settled — and the one thing a reviewer of an automated lockfile change
 /// needs is the diff's own account of what moved unasked.
-fn body(artefact: &BumpArtefact) -> String {
+fn body(artefact: &BumpArtefact, snapshot: &Snapshot) -> String {
     format!(
         "Automated dependency bump. `cargo xtask deny --fix` ran on the schedule, updated the crates \
          these advisories name, and `cargo deny check` is green against the result.\n\n\
          **Advisories cleared:** {}\n\n\
          ## What the gate said about the old lockfile\n\n> {}\n\n\
          ## What the bump did\n\n```text\n{}\n```\n\n\
+         {}\
          ## Read this before merging\n\n\
          The last line above is the report's own warning, and it is why this is a pull request rather \
          than a merge: **the advisories gate is the only check that has run against this lockfile.** \
@@ -851,22 +1037,38 @@ fn body(artefact: &BumpArtefact) -> String {
         artefact.advisories.join(", "),
         artefact.verdict.replace('\n', "\n> "),
         artefact.report,
+        snapshot_note(snapshot),
     )
 }
 
-/// Write the new lockfile on a branch and commit it, alone.
+/// Write the new lockfile on a branch and commit it, without its record.
 ///
-/// **Alone, and that is the point.** The artefact it was derived from is under `target/`, which is
-/// ignored, so the only thing this checkout can stage is `Cargo.lock` — and a bump that also
-/// committed its own record would be a bump whose record a later run cannot regenerate.
-fn commit(branch: &str, lock: &str, artefact: &BumpArtefact, login: &str) -> Result<()> {
+/// **Without the record, and that is the point.** The artefact it was derived from is under
+/// `target/`, which is ignored, and a bump that also committed its own record would be a bump whose
+/// record a later run cannot regenerate. What goes with the lock is only what the lock determines
+/// and a later run can regenerate: in the template, the archetypes snapshot when the refresh moved
+/// it ([`staged_paths`]).
+fn commit(
+    branch: &str,
+    lock: &str,
+    artefact: &BumpArtefact,
+    snapshot: &Snapshot,
+    login: &str,
+) -> Result<()> {
     fs::write("Cargo.lock", lock).context("write Cargo.lock in the checkout")?;
 
     git(&["checkout", "-B", branch], &[])?;
-    git(&["add", "Cargo.lock"], &[])?;
+    let mut add = vec!["add", "--all", "--"];
+    add.extend(staged_paths(snapshot));
+    git(&add, &[])?;
 
+    let refreshed = if *snapshot == Snapshot::Refreshed {
+        format!("\n\nAlso refreshes {ARCHETYPES_SNAPSHOT} (`just refresh-archetypes-deps`).")
+    } else {
+        String::new()
+    };
     let message = format!(
-        "chore(deps): bump {} for {}\n\n`cargo xtask deny --fix` on the schedule:\n\n{}\n",
+        "chore(deps): bump {} for {}\n\n`cargo xtask deny --fix` on the schedule:\n\n{}{refreshed}\n",
         artefact.packages.join(", "),
         artefact.advisories.join(", "),
         indent(&artefact.report),
@@ -1166,7 +1368,10 @@ mod tests {
         // The title alone cannot carry six ids, so a dedupe keyed on titles would open a duplicate
         // every night for exactly the largest bumps.
         assert!(!covers(&titled, &ids));
-        assert!(covers(&pull(&title(&artefact), &body(&artefact)), &ids));
+        assert!(covers(
+            &pull(&title(&artefact), &body(&artefact, &Snapshot::NotHere)),
+            &ids
+        ));
     }
 
     #[test]
@@ -1197,7 +1402,7 @@ mod tests {
     #[test]
     fn the_body_carries_both_halves_of_the_gate_and_the_decision_that_keeps_it_open() {
         let artefact = artefact(&["RUSTSEC-2026-0111", "RUSTSEC-2026-0112"]);
-        let text = body(&artefact);
+        let text = body(&artefact, &Snapshot::NotHere);
 
         assert!(text.contains(artefact.verdict.as_str()), "{text}");
         assert!(text.contains(artefact.report.as_str()), "{text}");
@@ -1599,5 +1804,172 @@ mod tests {
         assert!(denied.contains("403"), "{denied}");
         assert!(denied.contains("read:repository"), "{denied}");
         assert!(fork_problem(&forge, "advisory-bot", 200, "<html>").is_some());
+    }
+
+    /// The template, where the bump moved a product lock: the snapshot is committed with the lock,
+    /// and the body says why.
+    #[test]
+    fn a_refreshed_snapshot_is_committed_with_the_lock_in_the_template() {
+        let snapshot = refresh_snapshot(true, || Ok(()), || Ok(true));
+        assert_eq!(snapshot, Snapshot::Refreshed);
+        assert_eq!(staged_paths(&snapshot), ["Cargo.lock", ARCHETYPES_SNAPSHOT]);
+        let text = body(&artefact(&["RUSTSEC-2026-0111"]), &snapshot);
+        assert!(text.contains("## The archetypes snapshot\n"), "{text}");
+        assert!(text.contains(ARCHETYPES_SNAPSHOT), "{text}");
+    }
+
+    /// The template, where the bump touched nothing a product uses: the commit and the body are the
+    /// ones a run before RT-93 made.
+    #[test]
+    fn an_unchanged_snapshot_leaves_the_commit_and_the_body_as_they_were() {
+        let snapshot = refresh_snapshot(true, || Ok(()), || Ok(false));
+        assert_eq!(snapshot, Snapshot::Unchanged);
+        assert_eq!(staged_paths(&snapshot), ["Cargo.lock"]);
+        let artefact = artefact(&["RUSTSEC-2026-0111"]);
+        assert_eq!(
+            body(&artefact, &snapshot),
+            body(&artefact, &Snapshot::NotHere)
+        );
+        assert!(!body(&artefact, &snapshot).contains("archetypes"));
+    }
+
+    /// A product has no snapshot and no recipe to refresh it: nothing is run, whatever the tree
+    /// holds, and the run is exactly what it was before.
+    #[test]
+    fn a_product_never_runs_the_refresh() {
+        let product = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            product.path().join("flake.nix"),
+            "{ inputs.template.url = \"git+https://forge.invalid/t\"; }\n",
+        )
+        .expect("flake.nix");
+        assert!(!archetypes_snapshot_here(product.path()));
+        // Not even a stray directory of that name makes a product a template.
+        fs::create_dir_all(product.path().join(ARCHETYPES_SNAPSHOT)).expect("snapshot dir");
+        assert!(!archetypes_snapshot_here(product.path()));
+
+        let snapshot = refresh_snapshot(
+            archetypes_snapshot_here(product.path()),
+            || panic!("a product ran the template's refresh"),
+            || panic!("a product asked git about the template's snapshot"),
+        );
+        assert_eq!(snapshot, Snapshot::NotHere);
+        assert_eq!(staged_paths(&snapshot), ["Cargo.lock"]);
+
+        // And the template's shape, for contrast: no origin record, the directory present.
+        let template = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(template.path().join(ARCHETYPES_SNAPSHOT)).expect("snapshot dir");
+        assert!(archetypes_snapshot_here(template.path()));
+    }
+
+    /// The gate, on the tree this runs in: true in the template, false in every product generated
+    /// from it. Run in a product, this is the proof that its bot never reaches the refresh.
+    #[test]
+    fn the_refresh_runs_in_the_template_and_in_no_product() {
+        let root = crate::repo::root();
+        assert_eq!(
+            archetypes_snapshot_here(&root),
+            !crate::repo::is_product(&root),
+            "the template carries {ARCHETYPES_SNAPSHOT} and a product must not"
+        );
+    }
+
+    /// The refresh runs without the credential, and bounded twice: the token is removed from the
+    /// child's environment (and so from `just`, devenv and the Nix client under it), and `timeout`
+    /// kills what ignores its SIGTERM. `get_envs` reports a removed variable as `None`, which is
+    /// the removal itself, not the absence of a setting.
+    #[test]
+    fn the_refresh_runs_without_the_token_and_is_killed_after_its_timeout() {
+        let command = refresh_command();
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "ADVISORY_PR_TOKEN" && value.is_none()),
+            "the refresh must not inherit ADVISORY_PR_TOKEN: {:?}",
+            command.get_envs().collect::<Vec<_>>()
+        );
+        assert_eq!(command.get_program(), "timeout");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "-k",
+                REFRESH_KILL_AFTER_SECS,
+                REFRESH_TIMEOUT_SECS,
+                "just",
+                "refresh-archetypes-deps"
+            ],
+            "`-k` is what bounds a refresh that ignores SIGTERM"
+        );
+    }
+
+    /// The flow `run` uses, end to end with the effects stubbed: a refresh that fails still
+    /// reaches the publish step, once, with the lock alone and a body that says the snapshot is
+    /// stale.
+    #[test]
+    fn a_failed_refresh_still_publishes_the_lock_pull_request_with_the_stale_note() {
+        let artefact = artefact(&["RUSTSEC-2026-0111"]);
+        let mut published = Vec::new();
+        refresh_then_publish(
+            true,
+            || bail!("`just refresh-archetypes-deps` exited 137"),
+            || panic!("asked git after a failed refresh"),
+            |snapshot| {
+                published.push((staged_paths(snapshot), body(&artefact, snapshot)));
+                Ok(())
+            },
+        )
+        .expect("a failed refresh is not the run's failure");
+        assert_eq!(
+            published.len(),
+            1,
+            "the pull request is published exactly once"
+        );
+        let (staged, text) = &published[0];
+        assert_eq!(staged, &["Cargo.lock"]);
+        assert!(
+            text.contains("## The archetypes snapshot is stale"),
+            "{text}"
+        );
+        assert!(text.contains("exited 137"), "{text}");
+
+        // And a publish that fails is still the run's failure: nothing swallows it.
+        assert!(
+            refresh_then_publish(false, || Ok(()), || Ok(false), |_| bail!("push refused"))
+                .is_err()
+        );
+    }
+
+    /// A refresh that fails costs the snapshot, never the advisory fix: the lock is committed
+    /// alone, and the body says the snapshot is stale and why. (That the publish still happens is
+    /// the test above; this one pins the outcome and the body.)
+    #[test]
+    fn a_failed_refresh_commits_the_lock_alone_and_the_body_says_why() {
+        let snapshot = refresh_snapshot(
+            true,
+            || bail!("`just refresh-archetypes-deps` exited 124"),
+            || panic!("asked git after a failed refresh"),
+        );
+        assert_eq!(
+            snapshot,
+            Snapshot::Failed("`just refresh-archetypes-deps` exited 124".to_owned())
+        );
+        assert_eq!(staged_paths(&snapshot), ["Cargo.lock"]);
+        let artefact = artefact(&["RUSTSEC-2026-0111"]);
+        let text = body(&artefact, &snapshot);
+        assert!(
+            text.contains("## The archetypes snapshot is stale"),
+            "{text}"
+        );
+        assert!(text.contains("exited 124"), "{text}");
+        assert!(text.contains("just refresh-archetypes-deps"), "{text}");
+        // Everything the body said before is still there.
+        assert!(text.contains(artefact.report.as_str()), "{text}");
+        assert!(text.contains("Nothing here merges"), "{text}");
+
+        // A failing `git status` after a good refresh is the same outcome.
+        assert!(matches!(
+            refresh_snapshot(true, || Ok(()), || bail!("git status exited 128")),
+            Snapshot::Failed(_)
+        ));
     }
 }

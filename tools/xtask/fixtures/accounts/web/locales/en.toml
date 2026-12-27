@@ -1,0 +1,58 @@
+# The issuer's own sign-in pages (`src/auth/web.rs` in the service that serves them), written by
+# `cargo xtask add-auth-accounts <service> --web`. `pages` is a filing decision and names nothing,
+# so this table owns `auth.*`. The pages pick a language from `Accept-Language`; mails stay
+# English.
+[auth]
+# Sign-in
+sign_in_title = "Sign in"
+email = "Email address"
+password = "Password"
+sign_in_button = "Sign in"
+forgot_link = "Forgot your password?"
+# Registration
+register_heading = "Create an account"
+display_name = "Your name (optional)"
+new_password = "New password"
+confirm_password = "Confirm the new password"
+password_hint = "At least 8 characters."
+register_button = "Create account"
+check_mailbox = "Check your mailbox: we sent a link to confirm the address. If the address already has an account, the mail says so instead."
+# Verification
+verify_title = "Confirm your address"
+verify_intro = "Enter the password you chose when you registered, to confirm this address and sign in."
+verify_button = "Confirm and sign in"
+# Forgotten password
+forgot_title = "Reset your password"
+forgot_intro = "Enter your address and we will mail you a link to choose a new password."
+forgot_button = "Send the link"
+forgot_sent = "If an account exists for that address, we sent it a link. It works for %{minutes} minutes."
+# Reset
+reset_title = "Choose a new password"
+reset_button = "Set the password"
+reset_done = "Your password was changed. Sign in with the new one."
+# Change
+change_title = "Change your password"
+current_password = "Current password"
+change_button = "Change password"
+change_done = "Your password was changed, and every other device was signed out."
+# Errors
+error_title = "Something went wrong"
+invalid_credentials = "The email address or password is not correct. A new account has to confirm its address before it can sign in."
+invalid_link = "This link is invalid, used or expired, or the password is not the one it was registered with."
+invalid_link_title = "This link does not work"
+invalid_reset_link = "This link is invalid, used or expired. Request a new one."
+wrong_password = "The current password is not correct."
+no_password = "This account has no password. Use password reset to set one."
+already_registered = "That address already has an account."
+too_many = "Too many attempts. Wait a minute and try again."
+server_error = "Something went wrong on our side. Try again in a moment."
+bad_request = "The request could not be read. Reload the page and try again."
+request_too_large = "The form was too large to read."
+input_too_long = "An entry is too long."
+invalid_address = "That is not an email address."
+password_policy = "The password must be between 8 and 128 characters."
+name_too_long = "The name must be at most 100 characters."
+passwords_differ = "The two passwords are not the same."
+# Navigation
+session_ended = "Your session has ended. Sign in again."
+back_to_sign_in = "Back to sign in"

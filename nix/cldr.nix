@@ -24,35 +24,40 @@
 # rather than quietly serving the old release. That is the property the Swift plugin
 # fetches in nix/proto-tools.nix had to be fixed for, where a retag left the store path
 # unchanged; naming the file with the version does the same job here.
-{pkgs}: let
+{ pkgs }:
+let
   versions = import ./versions.nix;
   cldr = versions.tools.cldr-json;
-in {
+in
+{
   # The unpacked zip, which is the shape `--cldr-root` wants: a directory of `cldr-*`
   # subtrees, not the archive.
   #
   # `unzip` rather than a Python one-liner because it is the tool that owns the format and
   # it fails loudly on a truncated archive. `-q` keeps a several-thousand-file listing out
   # of the build log.
-  root = pkgs.runCommand "cldr-${cldr}-json-full" {
-    nativeBuildInputs = [pkgs.unzip];
-    # The zip is a fixed-output fetch's result, so this derivation is content-addressed by
-    # it: the same release unpacks to the same path on every machine.
-    src = pkgs.fetchurl {
-      url = "https://github.com/unicode-org/cldr-json/releases/download/${cldr}/cldr-${cldr}-json-full.zip";
-      hash = "sha256-ZDWlKcm+L5y8V7qdDld8nErKkMEJu3FWpPBX368qYm8=";
-    };
-    # Named with the version, for the reason given above: a fixed-output fetch's store path
-    # is its name plus its hash, and a generic name would let a bump reuse the old path.
-    outputHashMode = "recursive";
-  } ''
-    mkdir -p $out
-    unzip -q "$src" -d $out
-    # Fail here rather than in datagen if the archive's shape ever changes: datagen's
-    # complaint about a missing locale directory does not say "the zip layout moved".
-    test -d $out/cldr-core
-    test -d $out/cldr-numbers-full
-  '';
+  root =
+    pkgs.runCommand "cldr-${cldr}-json-full"
+      {
+        nativeBuildInputs = [ pkgs.unzip ];
+        # The zip is a fixed-output fetch's result, so this derivation is content-addressed by
+        # it: the same release unpacks to the same path on every machine.
+        src = pkgs.fetchurl {
+          url = "https://github.com/unicode-org/cldr-json/releases/download/${cldr}/cldr-${cldr}-json-full.zip";
+          hash = "sha256-ZDWlKcm+L5y8V7qdDld8nErKkMEJu3FWpPBX368qYm8=";
+        };
+        # Named with the version, for the reason given above: a fixed-output fetch's store path
+        # is its name plus its hash, and a generic name would let a bump reuse the old path.
+        outputHashMode = "recursive";
+      }
+      ''
+        mkdir -p $out
+        unzip -q "$src" -d $out
+        # Fail here rather than in datagen if the archive's shape ever changes: datagen's
+        # complaint about a missing locale directory does not say "the zip layout moved".
+        test -d $out/cldr-core
+        test -d $out/cldr-numbers-full
+      '';
 
   inherit cldr;
 }

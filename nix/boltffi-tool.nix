@@ -5,7 +5,8 @@
 # `just <app>/generate-android`) and the CI pipeline (nix/ci.nix runs it inside a sandbox to
 # cross-compile the app's native libraries). Import with
 # `import ./boltffi-tool.nix {inherit pkgs;}`.
-{pkgs}: let
+{ pkgs }:
+let
   versions = import ./versions.nix;
 
   # BoltFFI (https://github.com/boltffi/boltffi) is not packaged in nixpkgs, so build it
@@ -40,6 +41,7 @@
       mainProgram = "boltffi";
     };
   };
-in {
+in
+{
   cli = boltffi-cli;
 }

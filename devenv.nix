@@ -12,7 +12,7 @@
 #
 # nix/versions.nix is deliberately absent from this list: it is a parsed versions.toml
 # rather than a module, and the modules that need a pin import it directly.
-{...}: {
+{ ... }: {
   imports = [
     ./nix/tooling.nix
     ./nix/proto.nix
@@ -24,6 +24,7 @@
     ./nix/web.nix
     ./nix/desktop.nix
     ./nix/services.nix
+    ./nix/object-storage.nix
     ./nix/observability.nix
     ./nix/ci.nix
     ./nix/profiles.nix

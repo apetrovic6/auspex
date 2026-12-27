@@ -1,0 +1,131 @@
+/* The sign-in pages' only stylesheet, served at /auth/assets/auth.css (`style-src 'self'`).
+   Restyle freely: nothing reads these rules. Colours keep WCAG AA contrast in both schemes. */
+
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --text: #1a1a1a;
+  --muted: #4a4a4a;
+  --border: #6b6b6b;
+  --accent: #0b57d0;
+  --accent-text: #ffffff;
+  --error-background: #fdecea;
+  --error-text: #8a1c12;
+  --notice-background: #e8f0fe;
+  --notice-text: #0b3d91;
+  --focus: #0b57d0;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #121212;
+    --text: #ececec;
+    --muted: #c4c4c4;
+    --border: #9a9a9a;
+    --accent: #8ab4f8;
+    --accent-text: #0b1d3a;
+    --error-background: #3c1512;
+    --error-text: #ffb4ab;
+    --notice-background: #102a4c;
+    --notice-text: #c6dafc;
+    --focus: #8ab4f8;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+main {
+  max-width: 26rem;
+  margin: 3rem auto;
+  padding: 0 1rem;
+}
+
+h1 {
+  font-size: 1.6rem;
+}
+
+h2 {
+  font-size: 1.2rem;
+  margin-top: 2.5rem;
+}
+
+form {
+  display: grid;
+  gap: 0.4rem;
+}
+
+label {
+  font-weight: 600;
+  margin-top: 0.6rem;
+}
+
+input {
+  font: inherit;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--background);
+  color: var(--text);
+}
+
+input[aria-invalid="true"] {
+  border-color: var(--error-text);
+  border-width: 2px;
+}
+
+button {
+  font: inherit;
+  font-weight: 600;
+  margin-top: 1rem;
+  padding: 0.6rem 1rem;
+  border: 0;
+  border-radius: 0.4rem;
+  background: var(--accent);
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+a {
+  color: var(--accent);
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.error,
+.notice {
+  padding: 0.6rem 0.9rem;
+  border-radius: 0.4rem;
+}
+
+.error {
+  background: var(--error-background);
+  color: var(--error-text);
+}
+
+.notice {
+  background: var(--notice-background);
+  color: var(--notice-text);
+}
+
+.error p,
+.notice p {
+  margin: 0;
+}

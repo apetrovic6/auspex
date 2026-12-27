@@ -18,7 +18,7 @@
     # The template this product was instantiated from, at the revision it was
     # created at. `nix flake lock --update-input template` writes the node, and
     # `nix/template-pin.nix` reads that node's revision back out for `just add`.
-    template.url = "git+https://forge.ugalabugala.org/manjo/rust-app-template?rev=28bc0e2f5c6c18ef6b26530dd379c38680c6468e";
+    template.url = "git+https://forge.ugalabugala.org/manjo/rust-app-template?rev=dac18c56345f47c0413a8784080100323e63c289";
     # The template's own inputs are this product's, so pinning the origin adds one
     # node rather than a second nixpkgs, crane, rust-overlay and connectrpc.
     template.inputs.nixpkgs.follows = "nixpkgs";
@@ -34,9 +34,20 @@
   };
 
   outputs =
-    inputs@{ self, nixpkgs, crane, rust-overlay, connectrpc, ... }:
+    {
+      self,
+      # devenv's in-process product checks only need the release exports.
+      template ? null,
+      nixpkgs,
+      crane,
+      rust-overlay,
+      connectrpc,
+      ...
+    }:
     let
-      # Nixpkgs 26.11 dropped Intel Darwin; listing it made --all-systems fail (RT-85).
+      # No `x86_64-darwin`: nixpkgs 26.11 dropped it, so every derivation evaluated there failed
+      # ("Nixpkgs 26.11 has dropped support for x86_64-darwin"), and `nix flake show
+      # --all-systems` with it (RT-85).
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -49,41 +60,44 @@
       mkPipeline = import ./nix/pipeline/pipeline.nix { lib = nixpkgs.lib; };
       mkToolchain = import ./nix/pipeline/toolchain.nix nixpkgs.lib;
       discover = import ./nix/pipeline/discovery.nix { lib = nixpkgs.lib; };
+      versions = builtins.fromTOML (builtins.readFile ./versions.toml);
 
       # One evaluation per system, shared by `packages`, `checks` and `nixosModules`: the same
       # pipeline work, and evaluating it twice would give two derivations with one name.
-      results = forAllSystems (system:
+      results = forAllSystems (
+        system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          versions = builtins.fromTOML (builtins.readFile ./versions.toml);
           discovery = discover ./.;
-          toolchainWith = targets: mkToolchain {
+          toolchain = mkToolchain {
             inherit pkgs rust-overlay;
             channel = versions.rust.channel;
             version = "latest";
-            inherit targets;
+            targets = discovery.rustTargets;
           };
-          toolchain = toolchainWith discovery.rustTargets;
           craneLib = (crane.mkLib pkgs).overrideToolchain (_: toolchain);
-          result = mkPipeline ({
-            src = ./.;
-            inherit pkgs craneLib;
-            inputs = { inherit connectrpc; };
-            depsBase = ./nix/deps-base;
-            depsToolchain = toolchainWith [ ];
-            extraStages = import ./nix/auspex/stages.nix { exports = self; };
-          } // import ./nix/auspex/platform-args.nix { inherit pkgs system; lib = nixpkgs.lib; });
-          # The CLI (products run it from the pinned template input; see `just add`).
-          cli = craneLib.buildPackage (result.hostArgs // {
-            pname = "cli";
-            version = "0.1.0";
-            src = ./. ;
-            CARGO_PROFILE = "release";
-            cargoExtraArgs = "--locked -p cli";
-            doCheck = false;
-          });
+          result = mkPipeline (
+            {
+              src = ./.;
+              inherit pkgs craneLib;
+              inputs = { inherit connectrpc crane; };
+              depsBase = ./nix/deps-base;
+              depsToolchain = mkToolchain {
+                inherit pkgs rust-overlay;
+                channel = versions.rust.channel;
+                version = "latest";
+                targets = [ ];
+              };
+              extraStages = import ./nix/auspex/stages.nix { exports = self; };
+            }
+            // import ./nix/auspex/platform-args.nix {
+              inherit pkgs system;
+              lib = nixpkgs.lib;
+            }
+          );
         in
-        result // { inherit cli; });
+        result
+      );
 
       # What a deployment does, done the way a deployment does it: a plain `nixosSystem` that
       # imports `self.nixosModules.<svc>` from the flake OUTPUT. The VM tests import the module
@@ -91,7 +105,8 @@
       # `imports` read `pkgs` (an infinite recursion in every real system) shipped unnoticed.
       # A second product's module rides along, so "two products on one host" is proved through
       # the same consumer path. Evaluating the system is the test; nothing is built.
-      consumerCheck = system: name: svc:
+      consumerCheck =
+        system: name: svc:
         let
           pkgs = nixpkgs.legacyPackages.${system};
           lib = nixpkgs.lib;
@@ -103,8 +118,14 @@
             (results.${system}.serviceModule other discovered svc.package)
             {
               system.stateVersion = lib.trivial.release;
-              services.${product}.${name} = { enable = true; dynamicUser = false; };
-              services.${other}.${name} = { enable = true; dynamicUser = false; };
+              services.${product}.${name} = {
+                enable = true;
+                dynamicUser = false;
+              };
+              services.${other}.${name} = {
+                enable = true;
+                dynamicUser = false;
+              };
             }
           ];
           # A deployment that overrides `package`: the binary AND the web assets must follow it.
@@ -118,7 +139,11 @@
             self.nixosModules.${name}
             {
               system.stateVersion = lib.trivial.release;
-              services.${product}.${name} = { enable = true; dynamicUser = false; package = swapped; };
+              services.${product}.${name} = {
+                enable = true;
+                dynamicUser = false;
+                package = swapped;
+              };
             }
           ];
           swappedUnit = osSwapped.config.systemd.services."${product}-${name}";
@@ -129,20 +154,22 @@
         in
         pkgs.runCommand "${name}-nixos-module" { } ''
           fail() { echo "nixosModules.${name} consumed by a plain nixosSystem: $*" >&2; exit 1; }
-          ${expect (lib.hasPrefix "${svc.package}/bin/" unit.serviceConfig.ExecStart)
-            "ExecStart is ${unit.serviceConfig.ExecStart}, not the template's package ${svc.package}"}
-          ${expect (unit.serviceConfig.User == "${product}-${name}")
-            "User is ${toString unit.serviceConfig.User}, not ${product}-${name}"}
-          ${expect (otherUnit.serviceConfig.User == "${other}-${name}")
-            "the second product's User is ${toString otherUnit.serviceConfig.User}"}
-          ${expect (lib.hasPrefix "${swapped}/bin/" swappedUnit.serviceConfig.ExecStart)
-            "with package overridden, ExecStart is ${swappedUnit.serviceConfig.ExecStart}, not under ${swapped}"}
-          ${lib.optionalString hasWeb (expect
-            (unit.environment.APP__WEB__DIR == "${svc.package}/share/${name}/web")
-            "the web dir is ${unit.environment.APP__WEB__DIR}, not the package's ${svc.package}/share/${name}/web")}
-          ${lib.optionalString hasWeb (expect
-            (swappedUnit.environment.APP__WEB__DIR == "${swapped}/share/${name}/web")
-            "with package overridden, the web dir is ${swappedUnit.environment.APP__WEB__DIR} — it did not follow the package (${swapped})")}
+          ${expect (lib.hasPrefix "${svc.package}/bin/" unit.serviceConfig.ExecStart) "ExecStart is ${unit.serviceConfig.ExecStart}, not the template's package ${svc.package}"}
+          ${expect (
+            unit.serviceConfig.User == "${product}-${name}"
+          ) "User is ${toString unit.serviceConfig.User}, not ${product}-${name}"}
+          ${expect (
+            otherUnit.serviceConfig.User == "${other}-${name}"
+          ) "the second product's User is ${toString otherUnit.serviceConfig.User}"}
+          ${expect (lib.hasPrefix "${swapped}/bin/" swappedUnit.serviceConfig.ExecStart) "with package overridden, ExecStart is ${swappedUnit.serviceConfig.ExecStart}, not under ${swapped}"}
+          ${lib.optionalString hasWeb (
+            expect (unit.environment.APP__WEB__DIR == "${svc.package}/share/${name}/web")
+              "the web dir is ${unit.environment.APP__WEB__DIR}, not the package's ${svc.package}/share/${name}/web"
+          )}
+          ${lib.optionalString hasWeb (
+            expect (swappedUnit.environment.APP__WEB__DIR == "${swapped}/share/${name}/web")
+              "with package overridden, the web dir is ${swappedUnit.environment.APP__WEB__DIR} — it did not follow the package (${swapped})"
+          )}
           echo "ok" > $out
         '';
 
@@ -153,34 +180,64 @@
         inherit (import ./nix/auspex/revision.nix) mkConfigurationRevisionModule;
       };
 
-      packages = forAllSystems (system:
-        let result = results.${system};
-        # Do not force package values just to show another system's attribute names.
-        in nixpkgs.lib.filterAttrs
-          (name: value: name != "ci-android-generated" || value != null)
-          result.packages // { inherit (result) cli; default = result.packages.auspex; });
+      packages = forAllSystems (
+        system:
+        let
+          result = results.${system};
+        in
+        nixpkgs.lib.filterAttrs (
+          name: value: !nixpkgs.lib.hasPrefix "ci-android-generated" name || value != null
+        ) result.packages
+        // {
+          inherit (template.packages.${system}) cli;
+          default = result.packages.auspex;
+        }
+      );
+
+      formatter = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        pkgs.writeShellApplication {
+          name = "format-nix";
+          runtimeInputs = [
+            pkgs.findutils
+            pkgs.nixfmt
+          ];
+          text = builtins.readFile ./just/nixfmt.sh;
+        }
+      );
 
       # The service checks: `<svc>-module-vm` and `<svc>-image-vm`, one pair per discovered
       # service, derived from the service's package and image. They are in `packages` too, so
       # ci-pure builds them; `checks` is what a person or `nix flake check` asks for.
-      checks = forAllSystems (system:
-        nixpkgs.lib.concatMapAttrs
-          (name: svc:
-            nixpkgs.lib.mapAttrs'
-              (kind: drv: nixpkgs.lib.nameValuePair "${name}-${kind}-vm" drv)
-              (svc.vmTests or { }))
-          results.${system}.services
-      // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system)
-        (nixpkgs.lib.concatMapAttrs
-          (name: svc: {
+      #
+      # Known gap (RT-85 review, finding 2): the VM tests are taken for every system, and on
+      # aarch64-darwin they import a darwin build of the patched nixpkgs at evaluation, so
+      # `nix flake show --all-systems` stops on an import from derivation unless it is allowed
+      # (`--option allow-import-from-derivation true`), and then needs that darwin-built source in
+      # a cache. A darwin host cannot run them without a Linux builder anyway; taking them on
+      # `-linux` systems only, as `<svc>-nixos-module` below already is, is the fix.
+      checks = forAllSystems (
+        system:
+        nixpkgs.lib.concatMapAttrs (
+          name: svc:
+          nixpkgs.lib.mapAttrs' (kind: drv: nixpkgs.lib.nameValuePair "${name}-${kind}-vm" drv) (
+            svc.vmTests or { }
+          )
+        ) results.${system}.services
+        // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) (
+          nixpkgs.lib.concatMapAttrs (name: svc: {
             "${name}-nixos-module" = consumerCheck system name svc;
-          })
-          results.${system}.services)
-      // import ./nix/auspex/checks.nix {
-        pkgs = nixpkgs.legacyPackages.${system};
-        exports = self;
-        package = self.packages.${system}.auspex;
-      });
+          }) results.${system}.services
+        )
+        // import ./nix/auspex/checks.nix {
+          pkgs = nixpkgs.legacyPackages.${system};
+          exports = self;
+          package = self.packages.${system}.auspex;
+        }
+      );
 
       # The NixOS modules, one per discovered service. A module is system-independent, but the
       # package it defaults to is not, so each wrapper imports the variant built for the
@@ -188,90 +245,106 @@
       # that product's own pins rather than the template's. The attribute name stays the service's
       # (`nixosModules.api`), because it is already scoped by being an input of THIS flake; what
       # the module creates on the host is scoped by the product (see nix/pipeline/module.nix).
-      nixosModules = nixpkgs.lib.mapAttrs
-        (name: _:
-          { lib, pkgs, ... }:
-          let
-            # The module's text does not depend on the system, so what it IMPORTS must not
-            # either: `imports` is resolved before `pkgs` exists, and an import that reads
-            # `pkgs.stdenv.hostPlatform.system` is an infinite recursion in any real
-            # nixosSystem ("while evaluating the module argument `pkgs'"). The first system's
-            # module therefore stands for all of them, and only the package it defaults to —
-            # read lazily, from `config`, where `pkgs` is available — follows the consumer.
-            generic = results.${builtins.head systems}.services.${name};
-            ours = results.${pkgs.stdenv.hostPlatform.system}.services.${name};
-          in
-          {
-            imports = [ generic.module ];
-            config.services.${generic.product}.${name}.package = lib.mkDefault ours.package;
-          })
-        (nixpkgs.lib.listToAttrs
-          (map (service: nixpkgs.lib.nameValuePair service.name service) (discover ./.).services))
-        // { configurationRevision = (import ./nix/auspex/revision.nix).module; };
+      nixosModules =
+        nixpkgs.lib.mapAttrs
+          (
+            name: _:
+            { lib, pkgs, ... }:
+            let
+              # The module's text does not depend on the system, so what it IMPORTS must not
+              # either: `imports` is resolved before `pkgs` exists, and an import that reads
+              # `pkgs.stdenv.hostPlatform.system` is an infinite recursion in any real
+              # nixosSystem ("while evaluating the module argument `pkgs'"). The first system's
+              # module therefore stands for all of them, and only the package it defaults to —
+              # read lazily, from `config`, where `pkgs` is available — follows the consumer.
+              generic = results.${builtins.head systems}.services.${name};
+              ours = results.${pkgs.stdenv.hostPlatform.system}.services.${name};
+            in
+            {
+              imports = [ generic.module ];
+              config.services.${generic.product}.${name}.package = lib.mkDefault ours.package;
+            }
+          )
+          (
+            nixpkgs.lib.listToAttrs (
+              map (service: nixpkgs.lib.nameValuePair service.name service) (discover ./.).services
+            )
+          )
+        // {
+          configurationRevision = (import ./nix/auspex/revision.nix).module;
+        };
 
       darwinModules.configurationRevision = (import ./nix/auspex/revision.nix).module;
       homeManagerModules.auspex = import ./nix/auspex/home-manager.nix { inherit (self) packages; };
-      overlays.default = final: prev: {
-        auspex = self.packages.${final.stdenv.hostPlatform.system}.auspex;
-      };
-      # Separate from default: existing consumers expect pkgs.auspex to be a
-      # derivation, not a namespace. Use this overlay instead for pkgs.<product>.<crate>.
-      overlays.installables = final: prev:
-        let product = results.${builtins.head systems}.product; in
-        if builtins.hasAttr product prev then
-          throw "installables overlay: pkgs.${product} already exists"
-        else {
-          ${product} = results.${final.stdenv.hostPlatform.system}.installables;
-        };
 
-      # `nix run <repo>#new -- <name> [flags]`, and the `add` half for `just add`.
-      apps = forAllSystems (system:
+      # `nix run <repo>#new -- <name> [flags]`, the `add` half for `just add`, and `#update` for
+      # `just update`.
+      apps = forAllSystems (
+        system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          cli = self.packages.${system}.cli;
-          # The same toolchain the pipeline uses, so the CLI's rustfmt matches the
-          # product's `cargo fmt` (nightly) — a stable rustfmt would format imports
-          # differently and leave a product failing its own fmt gate.
-          versions = builtins.fromTOML (builtins.readFile ./versions.toml);
-          discovery = discover ./. ;
-          toolchain = mkToolchain {
-            inherit pkgs rust-overlay;
-            channel = versions.rust.channel;
-            version = "latest";
-            targets = discovery.rustTargets;
-          };
-          mkApp = cmd: runtimeInputs: prelude: {
+          # One app per installable release package (RT-84), so `nix run .#<shell>` runs the release
+          # build. `nix run` would find the package's `mainProgram` without these; the entries make
+          # `nix flake show` list what a product runs.
+          asApp = drv: {
             type = "app";
-            program = pkgs.lib.getExe (pkgs.writeShellApplication {
-              name = "template-cli-${cmd}";
-              inherit runtimeInputs;
-              # Every app copies/reads the flake source (the archetype skeletons), so the
-              # source path is always exported; `new` also pins the flake's rev when nix
-              # gives one.
-              text = prelude + ''export TEMPLATE_SOURCE="${self.outPath}"
-exec cli ${cmd} "$@"'';
-            });
+            program = pkgs.lib.getExe drv;
           };
-          asApp = drv: { type = "app"; program = pkgs.lib.getExe drv; };
-          releaseApps = nixpkgs.lib.mapAttrs (_: asApp) results.${system}.installables // {
+          installableApps = nixpkgs.lib.mapAttrs (_: asApp) results.${system}.installables // {
             auspex = asApp self.packages.${system}.auspex;
             default = asApp self.packages.${system}.default;
           };
-          cliApps = {
-            new = mkApp "new" [ cli pkgs.nix pkgs.devenv pkgs.git pkgs.just toolchain ]
-              (pkgs.lib.optionalString (self ? rev && self.rev != null) ''export TEMPLATE_REV="${self.rev}"
-'');
-            add = mkApp "add" [ cli toolchain ] "";
-            add-client = mkApp "add-client" [ cli toolchain ] "";
-            add-shell = mkApp "add-shell" [ cli toolchain ] "";
-            # Replay must use the pinned template's CLI and source, not this product's tree.
-            inherit (inputs.template.apps.${system}) replay;
-            cli = asApp cli;
-          };
-          clashes = builtins.attrNames (builtins.intersectAttrs cliApps releaseApps);
+          # The product deliberately has no CLI source or archetype skeletons.
+          templateApps = builtins.intersectAttrs {
+            add = null;
+            add-client = null;
+            add-shell = null;
+            cli = null;
+            new = null;
+            replay = null;
+            update = null;
+          } template.apps.${system};
+          clashes = builtins.attrNames (builtins.intersectAttrs installableApps templateApps);
         in
         if clashes != [ ] then
-          throw "flake apps: release apps collide with CLI apps: ${builtins.concatStringsSep ", " clashes}"
-        else cliApps // releaseApps);
+          throw "flake apps: the installable package(s) ${builtins.concatStringsSep ", " clashes} have the name of a template CLI app; rename the crate"
+        else
+          installableApps // templateApps
+      );
+
+      # The installable release packages (RT-84) as an overlay, for a system configuration that
+      # wants them as `pkgs.<product>.<crate>`. They come from this flake's own pins, as `packages`
+      # do: the product owns the toolchain and nixpkgs its binaries are built with, not the
+      # consumer.
+      #
+      # Under the product's name (`[publish].project`, what `cli new` names it), not at the top of
+      # `pkgs`: a crate is named by whoever runs `cli add cli-app <name>`, and `notes`, `ledger`,
+      # `todo` and `monitor` are nixpkgs packages already. At the top level the overlay replaced
+      # them silently, for the consumer and for every nixpkgs package depending on them (RT-84
+      # review, finding 2). The namespace leaves one name that can still collide, the product's
+      # (`acme` is a nixpkgs package), so that one is refused, by name, rather than replaced.
+      #
+      # The NAMES come from the first system's results and only the values from the consumer's
+      # system: nixpkgs needs an overlay's attribute names before `final` exists, so names read
+      # through `final.stdenv` are an infinite recursion in every consumer (measured). The product
+      # and the crates are named the same on every system.
+      # Existing consumers expect a derivation at pkgs.auspex, not a namespace.
+      overlays.default = final: _: {
+        auspex = self.packages.${final.stdenv.hostPlatform.system}.auspex;
+      };
+      overlays.installables =
+        final: prev:
+        let
+          product = results.${builtins.head systems}.product;
+        in
+        {
+          ${product} =
+            if prev ? ${product} then
+              throw "overlays.installables: nixpkgs already has `${product}`, so the overlay would replace it; take the product's packages from its `packages.<system>` instead"
+            else
+              nixpkgs.lib.mapAttrs (
+                name: _: results.${final.stdenv.hostPlatform.system}.installables.${name}
+              ) results.${builtins.head systems}.installables;
+        };
     };
 }

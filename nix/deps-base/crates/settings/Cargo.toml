@@ -29,6 +29,9 @@ config = { version = "0.15", default-features = false, features = ["toml"] }
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 # The tests build the environment layer as data (`Environment::source(Some(map))`) rather
 # than by setting variables, because `std::env::set_var` is `unsafe` in edition 2024 and

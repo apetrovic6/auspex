@@ -26,6 +26,13 @@
   # the fallback, which has no hashed `.wasm` to find; asserting one there fails a product that
   # did nothing wrong.
   servesWebShell ? true,
+  # Whether the service is the product's own token issuer (`add-auth-accounts`, ADR 0031). It
+  # refuses to start without a public URL and a signing key, and its log mailer without an
+  # explicit `APP_PROFILE`, so every node gives it all three.
+  hasIssuer ? false,
+  # The PUBLIC, test-only P-256 key an issuer signs with here: `accounts::testing`'s key A, as a
+  # store path. Only read when `hasIssuer`.
+  issuerSigningKey ? null,
   package,
   image,
   # The service's NixOS module, imported by the two nodes that run it under systemd.
@@ -63,14 +70,46 @@ let
   # Public, test-only base64 of 32 bytes, shared with the generated tests. NEVER a deployment
   # value: deployments use APP__AUTH__COOKIE_KEY_FILE or the module's credentials.
   authCookieKey = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=";
-  authEnvironment = optionalAttrs hasAuth { APP__AUTH__ISSUER = authIssuer; }
+  # An issuer's key, as a file: the shape a deployment supplies it in
+  # (`APP__AUTH__ISSUER__SIGNING_KEY_FILE`), and a PEM is several lines, which neither a unit's
+  # environment nor `podman inspect`'s one-per-line listing carries whole. It is
+  # `accounts::testing`'s committed key: public, test-only, accepted by nothing but an issuer
+  # configured with it. NEVER a deployment value.
+  issuerKeyFile = "${issuerSigningKey}";
+  # `test`, not `local`: the log mailer runs in either, but `local` would also load the committed
+  # `<service>.local.toml` overlay, which names a development database.
+  issuerProfile = "test";
+  authEnvironment =
+    optionalAttrs hasAuth { APP__AUTH__ISSUER = authIssuer; }
     // optionalAttrs hasWebAuth {
       APP__AUTH__PUBLIC_URL = authPublicUrl;
       APP__AUTH__COOKIE_KEY = authCookieKey;
+    }
+    // optionalAttrs hasIssuer {
+      APP__AUTH__PUBLIC_URL = authPublicUrl;
+      APP__AUTH__ISSUER__SIGNING_KEY_FILE = issuerKeyFile;
+      APP_PROFILE = issuerProfile;
     };
+  # The issuer's three, as `KEY=value`, for the assertions below. An issuer is also asserted to
+  # get NO `APP__AUTH__ISSUER`: for it that key is a table, and a string there stops it at load.
+  issuerVariables = map (key: "${key}=${authEnvironment.${key}}") [
+    "APP__AUTH__PUBLIC_URL"
+    "APP__AUTH__ISSUER__SIGNING_KEY_FILE"
+    "APP_PROFILE"
+  ];
+  assertIssuer =
+    node: command: what:
+    lib.optionalString hasIssuer ''
+      environment = ${node}.succeed("${command}").split()
+      for expected in ${builtins.toJSON issuerVariables}:
+          assert expected in environment, "${what}: " + expected + " is not in its environment"
+      assert not any(v.startswith("APP__AUTH__ISSUER=") for v in environment), \
+          "${what}: an issuer is given an APP__AUTH__ISSUER string, which its settings refuse"
+    '';
   # The hand-run migration loads the same settings as the units, outside their environment.
-  authCommandEnvironment = lib.concatStrings (lib.mapAttrsToList
-    (key: value: " ${key}=${lib.escapeShellArg value}") authEnvironment);
+  authCommandEnvironment = lib.concatStrings (
+    lib.mapAttrsToList (key: value: " ${key}=${lib.escapeShellArg value}") authEnvironment
+  );
 
   # `postgresql-setup.service` is where nixpkgs runs `initialScript`, `ensureDatabases` and
   # `ensureUsers` — the role and the database a service migrates into. Holding it back on
@@ -264,6 +303,9 @@ in
             "systemctl show -p Environment --value ${unit}.service"
         ).split(), "${unit} (dynamic node): APP__AUTH__COOKIE_KEY is not in the unit's environment"
       ''}
+      ${assertIssuer "dynamic" "systemctl show -p Environment --value ${unit}.service"
+        "${unit} (dynamic node)"
+      }
 
       # The configuration sits under the product's directory. Two products both shipping an
       # `api` write `/etc/<product>/api.toml`, and the bare path is the collision this module
@@ -315,6 +357,7 @@ in
             "systemctl show -p Environment --value ${unit}.service"
         ).split(), "${unit} (peer node): APP__AUTH__COOKIE_KEY is not in the unit's environment"
       ''}
+      ${assertIssuer "peer" "systemctl show -p Environment --value ${unit}.service" "${unit} (peer node)"}
       peer.wait_until_succeeds("curl -fsS http://127.0.0.1:${servicePort}/readyz", timeout=60)
       peer.succeed("curl -fsS http://127.0.0.1:${servicePort}/healthz")
       peer.succeed(
@@ -338,9 +381,14 @@ in
           " \"select column_name from information_schema.columns"
           " where table_name = 'counter_events' and column_name = 'migrated_by'\" | grep -qx migrated_by"
       )
+      # The adopted migration recorded itself as applied, once. Counted by name rather than as
+      # "the table has one row": migrations after it (`add-auth-accounts`' schema, any
+      # `new-migration`) run normally on top of an adopted schema and are recorded too, and a
+      # row count of one made every such service fail here for being correct.
       peer.succeed(
           "sudo -u postgres ${postgres}/bin/psql -d ${unit} -Atc"
-          " \"select count(*) from seaql_migrations\" | grep -qx 1"
+          " \"select count(*) from seaql_migrations where version like '%\\_create\\_counters'\""
+          " | grep -qx 1"
       )
 
       # --- adoption: half the schema is there -------------------------------
@@ -404,10 +452,16 @@ in
             # test exists to keep true): a deployment supplies one shape, and this one is the
             # file a Kubernetes secret or a sops decrypted credential becomes. The value never
             # enters the image or its environment.
-            volumes = [ "/etc/${name}-database-url:/run/${name}/database-url:ro" ];
+            # An issuer's test-only key, at the same store path inside as out, so the one
+            # `_FILE` value names it on the host nodes and in the container alike.
+            volumes = [
+              "/etc/${name}-database-url:/run/${name}/database-url:ro"
+            ]
+            ++ lib.optional hasIssuer "${issuerKeyFile}:${issuerKeyFile}:ro";
             environment = {
               APP__DATABASE__URL_FILE = "/run/${name}/database-url";
-            } // authEnvironment;
+            }
+            // authEnvironment;
           };
         };
       };
@@ -445,6 +499,10 @@ in
             "podman inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ${name}"
         ).split(), "${name}: APP__AUTH__COOKIE_KEY is not in the container's environment"
       ''}
+      ${assertIssuer "machine"
+        "podman inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ${name}"
+        name
+      }
 
       # The container's own `serve` applies the migrations on boot, so readiness is the whole
       # chain: entrypoint, config, uid, database.
@@ -460,23 +518,28 @@ in
       # other path is the entry point so a reload at a client route survives. Without the
       # fallback a scraper or a shared link gets the Connect 404 instead of the app.
       #
-      ${if servesWebShell then ''
-        # The index.html is the Trunk build's output (not the demo bundle), so it references a
-        # hashed `.wasm` file — the signature of a real web shell.
-        machine.succeed(
-            "curl -fsS http://127.0.0.1:${servicePort}/ | grep -q '_bg.wasm'"
-        )
-        # The wasm binary is served with the correct MIME type — browsers refuse streaming
-        # compile when it is not `application/wasm`.
-        machine.succeed(
-            "wasm=$(curl -fsS http://127.0.0.1:${servicePort}/ | sed -n 's/.*href=\"\\([^\" ]*_bg\\.wasm\\)\".*/\\1/p' | head -1) && " +
-            "curl -fsS -o /dev/null -w '%{content_type}' \"http://127.0.0.1:${servicePort}/$wasm\" | grep -q 'application/wasm'"
-        )
-      '' else ''
-        # No web shell is declared, so the bundle is the committed fallback: the entry point is
-        # still served, and the Trunk-specific assertions do not apply.
-        machine.succeed("curl -fsS http://127.0.0.1:${servicePort}/ | grep -qi 'html'")
-      ''}
+      ${
+        if servesWebShell then
+          ''
+            # The index.html is the Trunk build's output (not the demo bundle), so it references a
+            # hashed `.wasm` file — the signature of a real web shell.
+            machine.succeed(
+                "curl -fsS http://127.0.0.1:${servicePort}/ | grep -q '_bg.wasm'"
+            )
+            # The wasm binary is served with the correct MIME type — browsers refuse streaming
+            # compile when it is not `application/wasm`.
+            machine.succeed(
+                "wasm=$(curl -fsS http://127.0.0.1:${servicePort}/ | sed -n 's/.*href=\"\\([^\" ]*_bg\\.wasm\\)\".*/\\1/p' | head -1) && " +
+                "curl -fsS -o /dev/null -w '%{content_type}' \"http://127.0.0.1:${servicePort}/$wasm\" | grep -q 'application/wasm'"
+            )
+          ''
+        else
+          ''
+            # No web shell is declared, so the bundle is the committed fallback: the entry point is
+            # still served, and the Trunk-specific assertions do not apply.
+            machine.succeed("curl -fsS http://127.0.0.1:${servicePort}/ | grep -qi 'html'")
+          ''
+      }
       machine.succeed(
           "curl -fsS http://127.0.0.1:${servicePort}/counter/42 | grep -qi 'html'"
       )

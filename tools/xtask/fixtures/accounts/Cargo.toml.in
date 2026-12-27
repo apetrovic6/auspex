@@ -1,0 +1,77 @@
+[package]
+name = "accounts"
+version = "0.1.0"
+description = "The product as its own token issuer: ES256 access tokens, rotating refresh families, argon2id passwords and the mailer seam, written against a store the service implements"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+# Application code, never published to a registry.
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Test support for this crate and for the service that wires it: an in-memory `Store` that keeps
+# the trait's atomicity contract, and committed, PUBLIC signing keys. Off by default so no binary
+# carries a private key, even one that signs nothing real; a service enables it from its
+# `[dev-dependencies]` only.
+testing = ["dep:http", "dep:tower"]
+# The browser's half of an issuer that serves its own sign-in pages
+# (`cargo xtask add-auth-accounts <svc> --web`): `AuthSettings::validate_web`, which accepts
+# `[auth] cookie_key` where every other issuer refuses it, and `web`'s primitives — ADR 0029's
+# sealed session cookie and CSRF rule from `oidc::bff`, the HTML renderer, the
+# `Accept-Language` reader and the page headers. It adds code and never changes how `[auth]`
+# parses. On the service's `accounts` dependency it is also the one signal that the issuer
+# serves the web (the generator, nix discovery, VM tests).
+web = ["oidc/bff", "dep:http"]
+
+[dependencies]
+identity = { path = "../identity" }
+# The verifier is `oidc::Verifier::local`: one verification path for this issuer's tokens and an
+# outside provider's, so every check `crates/oidc` makes is made here too (ADR 0031).
+oidc = { path = "../oidc" }
+settings = { path = "../settings" }
+
+# Signing only, on the `aws_lc_rs` provider the verifier already uses. No `use_pem`: the PEM is
+# unwrapped here (`signer::pem_body`), so the one key format accepted is the one decided.
+jsonwebtoken.workspace = true
+# The P-256 key check, the public point, SHA-256 and the CSPRNG — already in the graph through
+# `jsonwebtoken` and `rustls`, so no second crypto library arrives for any of them.
+aws-lc-rs = "1.19"
+# argon2id. RustCrypto's, because aws-lc-rs has no memory-hard password hash. No `getrandom` feature:
+# salts come from aws-lc-rs's generator, the same one every other secret here comes from.
+argon2 = { workspace = true }
+governor.workspace = true
+lettre.workspace = true
+idna = "1"
+unicode-normalization = "0.1.25"
+base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
+
+# `testing`: a request through `identity`'s layer, to prove a minted token reaches a
+# handler as a principal by the path every handler reads. `web`: the header types of the pages.
+http = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
+
+[dev-dependencies]
+# The crate's own tests use the `testing` module, and cover `web`, so they need both on.
+# Feature unification turns `web` on for every service a workspace test run builds with this
+# crate. That is harmless by construction: `web` only adds code (a module and `validate_web`),
+# and `cookie_key` is a field in every build, refused by `validate_issuer`, so a service
+# without web pages refuses a stray key however its tests are invoked (design W22).
+accounts = { path = ".", features = ["testing", "web"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tempfile = "3"

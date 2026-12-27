@@ -22,7 +22,7 @@ testing = ["dep:axum", "dep:tokio-rustls", "jsonwebtoken/use_pem", "tokio/net", 
 # `cargo xtask add-auth-oidc <svc> --web`. The BFF handles OAuth2 authorization-code flows
 # with PKCE so the SPA never sees a refresh token. The refresh token is stored in an
 # encrypted HttpOnly cookie; the SPA holds only a short-lived access token in memory.
-bff = ["dep:axum", "dep:aws-lc-rs", "dep:rand_core", "dep:base64", "dep:sha2", "tokio/net", "tokio/io-util"]
+bff = ["dep:axum", "dep:aws-lc-rs", "dep:base64", "dep:sha2", "tokio/net", "tokio/io-util"]
 
 [dependencies]
 identity = { path = "../identity" }
@@ -50,7 +50,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 
 # `bff` only. Cookie encryption, OAuth2 flows, and the BFF's axum routes.
 aws-lc-rs = { version = "1.19", optional = true }
-rand_core = { version = "0.6", optional = true, features = ["getrandom"] }
 base64 = { workspace = true, optional = true }
 sha2 = { version = "0.10", optional = true }
 

@@ -44,11 +44,11 @@ fix:
     for m in {{ rust_modules }}; do just "$m/fix"; done
 
 [script('bash')]
-check:
+check scope='standalone':
     set -euo pipefail
     for m in {{ rust_modules }}; do
         echo '{{ style("command") }}'"{{ app }}/$m:"'{{ NORMAL }}'
-        just "$m/check"
+        just "$m/check" {{ quote(scope) }}
     done
 
 [script('bash')]
@@ -60,11 +60,11 @@ build:
     done
 
 [script('bash')]
-test:
+test scope='standalone':
     set -euo pipefail
     for m in {{ rust_modules }}; do
         echo '{{ style("command") }}'"{{ app }}/$m:"'{{ NORMAL }}'
-        just "$m/test"
+        just "$m/test" {{ quote(scope) }}
     done
 
 dev: fix check build test

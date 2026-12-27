@@ -1,0 +1,10 @@
+{{error}}
+<form method="post" action="/auth/password/reset">
+<input type="hidden" name="token" value="{{token}}">
+<label for="reset-password">{{new_password}}</label>
+<input id="reset-password" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="128" aria-invalid="{{password_invalid}}" aria-describedby="{{password_described}}">
+<p id="reset-password-hint" class="hint">{{password_hint}}</p>
+<label for="reset-confirm">{{confirm_password}}</label>
+<input id="reset-confirm" name="confirm_password" type="password" autocomplete="new-password" required minlength="8" maxlength="128" aria-invalid="{{confirm_invalid}}" aria-describedby="{{confirm_described}}">
+<button type="submit">{{reset_button}}</button>
+</form>

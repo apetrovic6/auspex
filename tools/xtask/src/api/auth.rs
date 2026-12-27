@@ -41,7 +41,7 @@ use crate::scaffold::Sentinels;
 /// A table rather than a directory walk: `include_str!` is the only way to carry a file inside
 /// the binary, and a product runs this from a binary built where `fixtures/` is not on the path
 /// a walk would look at.
-const OIDC_FILES: &[(&str, &str)] = &[
+pub(super) const OIDC_FILES: &[(&str, &str)] = &[
     (
         "Cargo.toml",
         include_str!("../../fixtures/oidc/Cargo.toml.in"),
@@ -328,6 +328,23 @@ fn refuse_if_installed(service: &Service, config: &str, manifest: &str) -> Resul
         .and_then(toml_edit::Item::as_table_like)
         .is_some_and(|table| table.contains_key("oidc"));
 
+    // First, and by name: ADR 0031's rule that each auth generator names the other. A service
+    // that issues its own tokens has subjects that are its users' ids; an outside provider's
+    // would be a second namespace reaching the same handlers, which RT-62's roles cannot use.
+    if manifest_doc
+        .get("dependencies")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|table| table.contains_key("accounts"))
+    {
+        bail!(
+            "service {:?} is its own token issuer (`cargo xtask add-auth-accounts`), so it cannot \
+             also verify an outside OIDC provider's tokens: one service runs one mode \
+             (docs/adr/0031). Put OIDC verification on a different service, or sign users in \
+             through the issuer",
+            service.name
+        );
+    }
+
     let evidence = if config.contains("AuthSettings") {
         Some(format!(
             "{} declares `AuthSettings`",
@@ -424,24 +441,49 @@ fn check_issuer(issuer: &str) -> Result<()> {
     Ok(())
 }
 
+/// The shared HTTPS + `base64` workspace entries `crates/oidc` inherits alongside the example
+/// app's client and TUI shell.
+///
+/// Kept out of `# --- template-only` in `Cargo.toml` because a default product keeps the example
+/// app, so `cli new --drop-example --no-service` prunes them via `dependencies::prune` once no
+/// remaining member inherits them. Embedded as its own block whose dependency lines match
+/// `Cargo.toml` verbatim (`the_workspace_entries_are_the_ones_the_command_writes`) so a
+/// non-`--no-service` product still writes only `jsonwebtoken` with its `RUSTSEC-2023-0071`
+/// explanation, while a pruned product gets both blocks and both explanations back under one
+/// ownership marker (RT-127).
+pub(super) const SHARED_HTTPS_DEPENDENCIES: &str =
+    include_str!("../../fixtures/oidc/shared-https-dependencies.toml");
+
 /// The workspace entries the crate's manifest inherits, with the reasons for each choice.
 ///
 /// Embedded like the crate and kept identical to the block in the template's own `Cargo.toml`
 /// (`the_workspace_entries_are_the_ones_the_command_writes`), because there are two copies and
 /// nothing else says so.
-const WORKSPACE_DEPENDENCIES: &str =
+pub(super) const WORKSPACE_DEPENDENCIES: &str =
     include_str!("../../fixtures/oidc/workspace-dependencies.toml");
+
+/// The workspace block `crates/oidc` needs, shared by `add-auth-oidc` and `add-auth-accounts`.
+pub(super) fn oidc_workspace_block(command: &'static str) -> Result<WorkspaceBlock<'static>> {
+    Ok(WorkspaceBlock {
+        crate_dir: "crates/oidc",
+        member_glob: Some("crates/*"),
+        needs: oidc_workspace_dependencies()?,
+        provided: &[SHARED_HTTPS_DEPENDENCIES, WORKSPACE_DEPENDENCIES],
+        command,
+    })
+}
 
 /// What the crate being written needs from the repository around it, and the edit that supplies
 /// the part a product does not have.
 ///
 /// `crates/*` must be a member glob (refused otherwise: the crate would be written and never
 /// built), and every `workspace = true` dependency of the embedded manifest must have an entry in
-/// the root `[workspace.dependencies]`. The third-party ones the crate alone uses are
-/// **written** here, because `cli new` strips them from a product — unused workspace
-/// dependencies make cargo warn on every invocation — and anything else the manifest inherits is a
-/// refusal naming it: those are shared entries a product removed on purpose or by accident, and
-/// guessing a version for them is not this command's call.
+/// the root `[workspace.dependencies]`. The third-party ones the crate alone uses — and the
+/// shared HTTPS + `base64` entries `cli new --no-service` prunes when no client or TUI shell
+/// survives — are **written** here, because unused workspace dependencies make cargo warn on
+/// every invocation. Anything else the manifest inherits is a refusal naming it: those are shared
+/// entries a product removed on purpose or by accident, and guessing a version for them is not
+/// this command's call.
 ///
 /// Returns the root manifest's new text, or `None` when it already has everything. Checked and
 /// planned up front, because the alternative is a crate on disk that cargo then refuses to load,
@@ -455,22 +497,55 @@ fn plan_workspace(service: &Service) -> Result<Option<(PathBuf, String)>> {
             service.rel(&path)
         )
     })?;
-    let root: toml::Value = toml::from_str(&text)
+    let block = oidc_workspace_block("add-auth-oidc")?;
+    Ok(plan_workspace_text(service, &text, &block)?.map(|planned| (path, planned)))
+}
+
+/// What a crate being written needs from `[workspace.dependencies]`, and the blocks that supply
+/// the part a product does not have. Shared with `add-auth-accounts`, which writes a second crate
+/// (and this one, when it is absent) by the same rules, and with `add-database`.
+pub(super) struct WorkspaceBlock<'a> {
+    /// `crates/<name>` or `services/<name>`, for the messages.
+    pub crate_dir: &'a str,
+    /// The member glob that must list a crate the command creates, or it is written and never
+    /// built. `crates/*` for the auth crates; `None` for `add-database`, which creates none and
+    /// must accept a workspace that lists its services one by one.
+    pub member_glob: Option<&'a str>,
+    /// Every `workspace = true` dependency of the embedded manifest.
+    pub needs: Vec<String>,
+    /// The embedded blocks of entries the command writes when they are missing, in insertion
+    /// order. Multiple blocks let a generator carry independent verbatim sections of the
+    /// template's `Cargo.toml` so each still travels with its comments when all of its entries
+    /// are absent, while an already-present section is skipped cleanly.
+    pub provided: &'a [&'a str],
+    /// The command, for the ownership markers.
+    pub command: &'a str,
+}
+
+/// [`plan_workspace`] over a manifest already in hand, so two blocks can be planned in sequence.
+/// Returns the new text, or `None` when the manifest already has everything.
+pub(super) fn plan_workspace_text(
+    service: &Service,
+    text: &str,
+    block: &WorkspaceBlock<'_>,
+) -> Result<Option<String>> {
+    let path = service.root.join("Cargo.toml");
+    let root: toml::Value = toml::from_str(text)
         .with_context(|| format!("{} does not parse as TOML", service.rel(&path)))?;
 
     let members = root
         .get("workspace")
         .and_then(|workspace| workspace.get("members"))
         .and_then(toml::Value::as_array);
-    if !members.is_some_and(|members| {
-        members
-            .iter()
-            .any(|member| member.as_str() == Some("crates/*"))
-    }) {
+    if let Some(glob) = block.member_glob
+        && !members
+            .is_some_and(|members| members.iter().any(|member| member.as_str() == Some(glob)))
+    {
         bail!(
-            "{} does not list `crates/*` as a workspace member, so crates/oidc would be \
+            "{} does not list `{glob}` as a workspace member, so {} would be \
              written and never built",
-            service.rel(&path)
+            service.rel(&path),
+            block.crate_dir
         );
     }
 
@@ -480,54 +555,47 @@ fn plan_workspace(service: &Service) -> Result<Option<(PathBuf, String)>> {
         .and_then(toml::Value::as_table)
         .map(|table| table.keys().map(String::as_str).collect())
         .unwrap_or_default();
-    let provided: toml::Table = toml::from_str(WORKSPACE_DEPENDENCIES)
-        .context("the embedded workspace entries are not TOML")?;
+    let provided_blocks: Vec<(&str, toml_edit::DocumentMut)> = block
+        .provided
+        .iter()
+        .map(|raw| {
+            raw.parse::<toml_edit::DocumentMut>()
+                .map(|document| (*raw, document))
+                .context("the embedded workspace entries are not TOML")
+        })
+        .collect::<Result<_>>()?;
 
-    let missing: Vec<String> = oidc_workspace_dependencies()?
-        .into_iter()
-        .filter(|name| !available.contains(&name.as_str()) && !provided.contains_key(name))
+    let missing: Vec<String> = block
+        .needs
+        .iter()
+        .filter(|name| {
+            !available.contains(&name.as_str())
+                && !provided_blocks
+                    .iter()
+                    .any(|(_, document)| document.contains_key(name.as_str()))
+        })
+        .cloned()
         .collect();
     if !missing.is_empty() {
         bail!(
-            "{} has no [workspace.dependencies] entry for {} — crates/oidc inherits its \
+            "{} has no [workspace.dependencies] entry for {} — {} inherits its \
              versions from there, and this command does not choose them. Add them to the \
              workspace and run this again",
             service.rel(&path),
-            missing.join(", ")
+            missing.join(", "),
+            block.crate_dir
         );
     }
 
-    let absent: Vec<&str> = provided
-        .keys()
-        .map(String::as_str)
-        .filter(|name| !available.contains(name))
-        .collect();
-    if absent.is_empty() {
+    let entries = render_provided(&provided_blocks, &block.needs, &available)?;
+    if entries.is_empty() {
         return Ok(None);
     }
-
-    // The whole block, comment and all, when none of it is there; only the missing lines when a
-    // product already carries some (it has chosen its own versions for those, and a second copy of
-    // the explanation would be a second place to keep right).
-    let block = if absent.len() == provided.len() {
-        WORKSPACE_DEPENDENCIES.to_owned()
-    } else {
-        let mut lines: String = WORKSPACE_DEPENDENCIES
-            .lines()
-            .filter(|line| {
-                absent
-                    .iter()
-                    .any(|name| line.starts_with(&format!("{name} = ")))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        lines.push('\n');
-        lines
-    };
-    let block = format!(
-        "# --- added by cargo xtask add-auth-oidc ---\n\
-         {block}\
-         # --- end added by cargo xtask add-auth-oidc ---\n"
+    let command = block.command;
+    let inserted = format!(
+        "# --- added by cargo xtask {command} ---\n\
+         {entries}\
+         # --- end added by cargo xtask {command} ---\n"
     );
 
     // Before the next table header, which is where the dependencies end. Text, not `toml_edit`,
@@ -552,7 +620,7 @@ fn plan_workspace(service: &Service) -> Result<Option<(PathBuf, String)>> {
     while at > header + 1 && lines[at - 1].trim().is_empty() {
         at -= 1;
     }
-    let block_lines: Vec<&str> = block.lines().collect();
+    let block_lines: Vec<&str> = inserted.lines().collect();
     lines.splice(at..at, block_lines);
     let mut planned = lines.join("\n");
     planned.push('\n');
@@ -563,7 +631,71 @@ fn plan_workspace(service: &Service) -> Result<Option<(PathBuf, String)>> {
             service.rel(&path)
         )
     })?;
-    Ok(Some((path, planned)))
+    Ok(Some(planned))
+}
+
+/// Render the missing entries across each provided block, preserving full block comments when
+/// every entry in a block is needed and absent.
+///
+/// Only entries in `needs` are ever emitted, so a generator that passes a shared block as a
+/// fallback (e.g. `add-auth-accounts` when `crates/oidc` already exists) never injects an
+/// uninherited dependency.
+fn render_provided(
+    provided_blocks: &[(&str, toml_edit::DocumentMut)],
+    needs: &[String],
+    available: &[&str],
+) -> Result<String> {
+    let mut seen: std::collections::BTreeSet<&str> = available.iter().copied().collect();
+    let mut entries = String::new();
+    for (raw, document) in provided_blocks {
+        let absent: Vec<&str> = document
+            .as_table()
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|name| needs.iter().any(|need| need == name) && !seen.contains(name))
+            .collect();
+        if absent.is_empty() {
+            continue;
+        }
+        // The whole block, comment and all, when every entry it defines is needed and absent;
+        // only the missing entries when a product already carries some (it has chosen its own
+        // versions for those, and a second copy of the explanation would be a second place to
+        // keep right), or when this crate inherits only a subset of a shared block.
+        let chunk = if absent.len() == document.len() {
+            (*raw).to_owned()
+        } else {
+            missing_entries(document, &absent)?
+        };
+        entries.push_str(&chunk);
+        if !entries.ends_with('\n') {
+            entries.push('\n');
+        }
+        seen.extend(absent);
+    }
+    Ok(entries)
+}
+
+/// The entries a product lacks, rendered from the parsed fixture.
+///
+/// Not filtered line by line: an entry whose value spans lines (sea-orm's feature array) would
+/// lose every line after its first to a `starts_with("{name} = ")` filter, and the parse check
+/// in [`plan_workspace_text`] would then refuse on broken TOML this command itself wrote.
+/// Comments are dropped here — the whole-block path is the one that carries them.
+fn missing_entries(provided: &toml_edit::DocumentMut, absent: &[&str]) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut entries = String::new();
+    for name in absent {
+        let mut item = provided
+            .get(name)
+            .with_context(|| format!("the embedded workspace entries have no {name}"))?
+            .clone();
+        if let Some(value) = item.as_value_mut() {
+            value.decor_mut().set_prefix("");
+            value.decor_mut().set_suffix("");
+        }
+        writeln!(entries, "{name} = {item}").expect("writing to a String");
+    }
+    Ok(entries)
 }
 
 /// The names the embedded manifest takes from `[workspace.dependencies]`.
@@ -572,6 +704,11 @@ fn oidc_workspace_dependencies() -> Result<Vec<String>> {
         .iter()
         .find_map(|(path, contents)| (*path == "Cargo.toml").then_some(*contents))
         .context("the embedded crate has no manifest")?;
+    inherited_dependencies(manifest)
+}
+
+/// The names a manifest takes from `[workspace.dependencies]`.
+pub(super) fn inherited_dependencies(manifest: &str) -> Result<Vec<String>> {
     let document: toml_edit::DocumentMut = manifest.parse()?;
     let mut names = Vec::new();
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -1040,11 +1177,11 @@ fn plan_local_settings_toml(source: &str, issuer: &str) -> Result<String> {
 }
 
 /// `text` as a TOML basic string, quoted and escaped the way `toml_edit` writes one.
-fn toml_string(text: &str) -> String {
+pub(super) fn toml_string(text: &str) -> String {
     toml_edit::value(text).to_string().trim().to_owned()
 }
 
-fn refuse_existing_auth_table(source: &str) -> Result<()> {
+pub(super) fn refuse_existing_auth_table(source: &str) -> Result<()> {
     let document: toml_edit::DocumentMut = source
         .parse()
         .context("it does not parse as TOML, so there is nothing to append to")?;
@@ -1063,13 +1200,13 @@ fn plan_tests_main(source: &str) -> Result<String> {
 }
 
 /// The Connect contract the service's `Whoami` RPC lives in, as the generated test spells it.
-struct Contract {
+pub(super) struct Contract {
     /// The proto package as a Rust module path under `buffa` / `connect`: `counter::v1`.
-    package: String,
+    pub package: String,
     /// The generated client type: `CounterServiceClient`.
-    client: String,
+    pub client: String,
     /// The raw method path without `/Whoami`: `counter.v1.CounterService`.
-    path: String,
+    pub path: String,
 }
 
 impl Contract {
@@ -1108,7 +1245,7 @@ impl Contract {
 ///
 /// Returns an error when the file declares no `PROTECTED` list, when no entry in it ends in
 /// `/Whoami`, or when more than one does — all before anything is written.
-fn contract(service: &Service) -> Result<Contract> {
+pub(super) fn contract(service: &Service) -> Result<Contract> {
     let auth = service.auth_test();
     let source = read_for_edit(service, &auth)?;
     let protected = rustedit::read_const_list(&source, "PROTECTED")
@@ -1199,19 +1336,30 @@ mod tests {
     /// A repository root that has what the crate needs from it: the workspace entries, the glob,
     /// and a `versions.toml`. The temporary tree `scaffolded_service` builds has none of these, so
     /// this adds them — copied from the real files, so a change to the template's own entries is
-    /// what the test reads.
+    /// what the test reads. The template must carry the marker: a manifest whose marker text has
+    /// moved would strip to itself, and this fixture would hand the conversion a shape no product
+    /// presents while every test still passed (the refusal `fixtures::strip_template_only` makes,
+    /// here at the one point that knows the input is the template's).
     fn give_the_workspace(root: &std::path::Path) {
         let real = crate::repo::root();
         // What `cli new` leaves: the template's manifest without the block it strips.
         let manifest = std::fs::read_to_string(real.join("Cargo.toml")).expect("read Cargo.toml");
+        assert!(
+            manifest.contains("# --- template-only"),
+            "the template's Cargo.toml has no `# --- template-only` marker — it changed \
+             shape and this fixture no longer stands in for a product"
+        );
         std::fs::write(root.join("Cargo.toml"), strip_template_only(&manifest))
             .expect("write Cargo.toml");
         std::fs::copy(real.join("versions.toml"), root.join("versions.toml"))
             .expect("copy versions.toml");
     }
 
-    /// `tools/cli`'s `strip_marked`, for the one marker pair; the CLI is not a dependency of this
-    /// crate, and the round trip that proves the two agree is `check-archetypes`.
+    /// `tools/cli`'s `strip_marked`, for the one marker pair; the CLI is not a dependency of
+    /// this crate, and the round trip that proves the two agree is `check-archetypes`. Stripping
+    /// what carries no marker is this helper's no-op case — one test checks that ownership
+    /// survives stripping an already-stripped manifest — so the "the input must be the
+    /// template's" refusal lives in `give_the_workspace`, the one caller that knows.
     fn strip_template_only(text: &str) -> String {
         let mut out = Vec::new();
         let mut inside = false;
@@ -1750,7 +1898,7 @@ mod tests {
         );
     }
 
-    /// The block in the template's `Cargo.toml` and the copy this command writes are one text.
+    /// The blocks in the template's `Cargo.toml` and the copies this command writes are one text.
     #[test]
     fn the_workspace_entries_are_the_ones_the_command_writes() {
         let manifest = crate::repo::root().join("Cargo.toml");
@@ -1758,11 +1906,187 @@ mod tests {
         if !text.contains("# --- template-only") {
             return; // a product: the command is the only copy
         }
+        // The dependency entries (ignoring the fixture's product-oriented comment header, which
+        // explains why the generator restores them rather than mentioning the example app's client
+        // crate) must match `Cargo.toml` verbatim so versions and features cannot drift.
+        let shared_entries = SHARED_HTTPS_DEPENDENCIES
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#') && !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert!(
+            text.contains(&shared_entries),
+            "the shared HTTPS entries in Cargo.toml do not match \
+             tools/xtask/fixtures/oidc/shared-https-dependencies.toml. Edit one, then copy the \
+             dependency lines into the other: those entries are what `cli new --no-service` \
+             prunes and this command writes back"
+        );
         assert!(
             text.contains(WORKSPACE_DEPENDENCIES),
             "the template-only block in Cargo.toml is not tools/xtask/fixtures/oidc/workspace-dependencies.toml. \
              Edit one, then copy it into the other: the block is what `cli new` strips and this command \
              writes back"
+        );
+    }
+
+    #[test]
+    fn a_no_service_pruned_workspace_gains_the_shared_https_stack_and_jsonwebtoken() {
+        if skip_without_template() {
+            return;
+        }
+        for web in [false, true] {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let service = scaffolded_service(dir.path());
+            std::fs::write(
+                dir.path().join("Cargo.toml"),
+                crate::api::fixtures::no_service_product_root_manifest(),
+            )
+            .expect("write pruned Cargo.toml");
+            std::fs::copy(
+                crate::repo::root().join("versions.toml"),
+                dir.path().join("versions.toml"),
+            )
+            .expect("copy versions.toml");
+
+            let before = std::fs::read_to_string(dir.path().join("Cargo.toml")).expect("before");
+            assert!(
+                !before.contains("hyper-rustls") && !before.contains("jsonwebtoken"),
+                "fixture must start pruned: {before}"
+            );
+
+            convert(
+                &service,
+                &Options {
+                    web,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("web={web}: {error:#}"));
+
+            let root = std::fs::read_to_string(dir.path().join("Cargo.toml")).expect("after");
+            let parsed: toml::Value = toml::from_str(&root).expect("manifest still parses");
+            let deps = &parsed["workspace"]["dependencies"];
+            for name in [
+                "rustls",
+                "webpki-roots",
+                "hyper",
+                "hyper-rustls",
+                "hyper-util",
+                "http-body-util",
+                "url",
+                "base64",
+                "jsonwebtoken",
+            ] {
+                assert!(
+                    deps.get(name).is_some(),
+                    "web={web}: {name} was not restored:\n{root}"
+                );
+            }
+            assert!(
+                root.contains("NO `reqwest` here") && root.contains("RUSTSEC-2023-0071"),
+                "both block explanations travel with full-block writes:\n{root}"
+            );
+            assert_eq!(
+                root.matches("# --- added by cargo xtask add-auth-oidc ---\n")
+                    .count(),
+                1,
+                "combined under one ownership marker:\n{root}"
+            );
+            assert!(
+                plan_workspace(&service).expect("replan").is_none(),
+                "re-planning over the restored manifest must be a no-op"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partially_pruned_https_stack_keeps_the_products_choice_and_restores_the_rest() {
+        if skip_without_template() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let service = scaffolded_service(dir.path());
+        let pruned = crate::api::fixtures::no_service_product_root_manifest();
+        // Product chose its own `rustls` pin; the rest of the HTTPS stack and `jsonwebtoken` are
+        // absent. The product's `rustls` must stand, the missing 7 arrive without repeating the
+        // full shared-stack comment, and `jsonwebtoken` arrives with its own `RUSTSEC-2023-0071`
+        // comment because its block is wholly absent.
+        let with_custom_rustls = pruned.replace(
+            "\ntracing = \"0.1\"\n",
+            "\ntracing = \"0.1\"\nrustls = \"=0.23.46\"\n",
+        );
+        std::fs::write(dir.path().join("Cargo.toml"), with_custom_rustls).expect("write");
+        std::fs::copy(
+            crate::repo::root().join("versions.toml"),
+            dir.path().join("versions.toml"),
+        )
+        .expect("copy versions.toml");
+
+        convert(&service, &Options::default()).expect("converts");
+
+        let root = std::fs::read_to_string(dir.path().join("Cargo.toml")).expect("after");
+        let parsed: toml::Value = toml::from_str(&root).expect("manifest still parses");
+        let deps = &parsed["workspace"]["dependencies"];
+        assert_eq!(
+            deps["rustls"].as_str(),
+            Some("=0.23.46"),
+            "product pin must stand: {root}"
+        );
+        assert_eq!(root.matches("\nrustls =").count(), 1, "{root}");
+        for name in [
+            "webpki-roots",
+            "hyper",
+            "hyper-rustls",
+            "hyper-util",
+            "http-body-util",
+            "url",
+            "base64",
+            "jsonwebtoken",
+        ] {
+            assert!(deps.get(name).is_some(), "{name} was not restored: {root}");
+        }
+        assert!(
+            !root.contains("NO `reqwest` here"),
+            "partial shared-stack write does not repeat the whole-block comment: {root}"
+        );
+        assert!(
+            root.contains("RUSTSEC-2023-0071"),
+            "wholly-absent jsonwebtoken block keeps its explanation: {root}"
+        );
+    }
+
+    #[test]
+    fn every_dependency_a_no_service_product_prunes_is_provided() {
+        if skip_without_template() {
+            return;
+        }
+        let surviving = crate::api::fixtures::no_service_surviving_dependencies();
+        let needs: std::collections::BTreeSet<String> = oidc_workspace_dependencies()
+            .expect("oidc needs")
+            .into_iter()
+            .collect();
+        let mut provided = std::collections::BTreeSet::new();
+        for raw in [SHARED_HTTPS_DEPENDENCIES, WORKSPACE_DEPENDENCIES] {
+            let table: toml::Table = toml::from_str(raw).expect("embedded block parses");
+            provided.extend(table.into_iter().map(|(key, _)| key));
+        }
+        let unprovided: Vec<&String> = needs
+            .iter()
+            .filter(|name| !surviving.contains(*name) && !provided.contains(*name))
+            .collect();
+        assert!(
+            unprovided.is_empty(),
+            "crates/oidc inherits workspace dependencies that a --no-service product prunes \
+             and no oidc fixture provides: {unprovided:?}"
+        );
+        let unused: Vec<&String> = provided
+            .iter()
+            .filter(|name| !needs.contains(*name))
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "oidc fixtures provide entries crates/oidc does not inherit: {unused:?}"
         );
     }
 

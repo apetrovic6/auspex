@@ -7,11 +7,14 @@ use super::{Step, Tool};
 pub(super) fn validate(step: &Step) -> Result<()> {
     let command = step.args.first().map(String::as_str).unwrap_or_default();
     let (required, values, switches): (usize, &[&str], &[&str]) = match (step.tool, command) {
-        (Tool::Cli, "add") => (2, &["--shells"], &["--from-template"]),
+        (Tool::Cli, "add") => (2, &["--shells", "--description"], &["--from-template"]),
         (Tool::Cli, "add-shell") => (2, &[], &[]),
         (Tool::Cli, "add-client") | (Tool::Xtask, "add-database") => (1, &[], &[]),
         (Tool::Cli, "rename") => (0, &[], &[]),
         (Tool::Xtask, "add-auth-oidc") => (1, &["--issuer", "--audience"], &["--web"]),
+        // The issuer writes a migration named by its version, recorded so replay writes the same file.
+        // `--web` adds the sign-in pages; on an issuer that has none, it is all a run installs.
+        (Tool::Xtask, "add-auth-accounts") => (1, &["--timestamp"], &["--web"]),
         (Tool::Xtask, "new-migration") => (2, &["--table", "--field", "--timestamp"], &[]),
         (Tool::Xtask, "new-feature") => (2, &["--table"], &[]),
         (Tool::Xtask, "new-domain") => (3, &[], &[]),
@@ -55,7 +58,11 @@ pub(super) fn validate(step: &Step) -> Result<()> {
                     );
                     value
                 };
-                argument(value, matches!(flag, "--issuer" | "--audience"))?;
+                if flag == "--description" {
+                    description(value)?;
+                } else {
+                    argument(value, matches!(flag, "--issuer" | "--audience"))?;
+                }
                 if flag == "--table" {
                     name(value)?;
                 }
@@ -143,6 +150,18 @@ fn shells(value: &str) -> Result<()> {
                 .split(',')
                 .all(|shell| matches!(shell, "tui" | "web" | "desktop")),
         "recipe --shells must be a comma list of tui, web and desktop: {value:?}"
+    );
+    Ok(())
+}
+
+/// `add <archetype> <name> --description <text>` (RT-83): prose, not a path, so the path rules
+/// in [`argument`] do not apply (a description may well say `a/b` or `..`). It is written into a
+/// manifest and a README, so it is held to one line; the CLI refuses the rest of what it refuses
+/// (blank, padded, `TODO`) before anything is recorded.
+fn description(value: &str) -> Result<()> {
+    ensure!(
+        !value.trim().is_empty() && !value.chars().any(char::is_control),
+        "recipe --description must be one non-empty line: {value:?}"
     );
     Ok(())
 }
@@ -240,6 +259,36 @@ mod tests {
     }
 
     #[test]
+    fn add_records_a_description_as_prose_on_one_line() {
+        for text in [
+            "Billing rules.",
+            "Talks to a/b and ../c, in prose.",
+            "C:\\ledger",
+        ] {
+            validate(&step(
+                Tool::Cli,
+                &["add", "lib-crate", "billing", "--description", text],
+            ))
+            .unwrap_or_else(|error| panic!("{text:?}: {error}"));
+        }
+        validate(&step(
+            Tool::Cli,
+            &["add", "lib-crate", "billing", "--description=One line."],
+        ))
+        .expect("inline");
+        for text in ["", "  ", "two\nlines"] {
+            assert!(
+                validate(&step(
+                    Tool::Cli,
+                    &["add", "lib-crate", "billing", "--description", text]
+                ))
+                .is_err(),
+                "{text:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
     fn only_recorded_generators_and_non_escaping_arguments_are_accepted() {
         for args in [
             vec!["new", "../escaped-product"],
@@ -257,6 +306,15 @@ mod tests {
             vec!["new-feature", "../outside", "lake"],
             vec!["new-migration", "api", "create_lakes", "--table=../outside"],
             vec!["add-auth-oidc", "api", "--audience", "/outside"],
+            vec![
+                "add-auth-accounts",
+                "../outside",
+                "--timestamp",
+                "20261115_120000",
+            ],
+            vec!["add-auth-accounts", "api", "--timestamp", "20991399_999999"],
+            // A switch takes no value.
+            vec!["add-auth-accounts", "api", "--web=yes"],
         ] {
             assert!(validate(&step(Tool::Xtask, &args)).is_err(), "{args:?}");
         }
@@ -275,6 +333,20 @@ mod tests {
                     "--issuer=https://id.example.org/path",
                     "--audience",
                     "https://api.example.org",
+                ],
+            ),
+            (
+                Tool::Xtask,
+                vec!["add-auth-accounts", "api", "--timestamp", "20261115_120000"],
+            ),
+            (
+                Tool::Xtask,
+                vec![
+                    "add-auth-accounts",
+                    "api",
+                    "--web",
+                    "--timestamp",
+                    "20261115_120000",
                 ],
             ),
             (

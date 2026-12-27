@@ -11,7 +11,7 @@ Every command here runs inside `devenv shell` — `cargo` and `just` are not on 
 PATH. Prefix a one-off with `devenv shell -- `. See AGENTS.md.
 
 ```sh
-just ci          # check-repo, check, build, test, typos, doc, cross-check — what CI runs
+just ci          # check-repo, check, build, test, typos, taplo, nixfmt, doc, cross-check
 ```
 
 Inner loops, in increasing cost:
@@ -40,7 +40,7 @@ Scope anything to a path: `just apps/counter/shells/web/check`.
   shell, Gradle lint, swiftlint. The second pass exists because cargo alone does not reach
   those.
 - **`just doc`** — `RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps
-  --document-private-items --features …`; in `just ci`, and `ci-doc` in `ci-pure` (which adds
+  --document-private-items --features …`; in `just ci`, and `ci-doc` in `ci-pure-check` (which adds
   `--locked` and excludes `host = false` members). A broken intra-doc link fails it, in private
   items and in items gated by the named features (`i18n/format`, `i18n/detect`,
   `auspex-core/fault-injection`, `telemetry/server`) too. Fix the link, or drop it and keep the
@@ -50,7 +50,7 @@ Scope anything to a path: `just apps/counter/shells/web/check`.
   gates items goes into the `--features` list of both `doc` and `ci-doc`.
 - **`just proto::check`** — regenerates and diffs. All plugins local since RT-50; no network needed for codegen.
 - **`just deny` / `just typos`** — supply chain and spelling. `just typos` is in `just ci`;
-  `just deny` is not. In CI, typos runs inside `ci-pure` as the `ci-typos` stage and deny is a
+  `just deny` is not. In CI, typos runs inside `ci-pure-check` as the `ci-typos` stage and deny is a
   step of the `ci-impure` job; advisories also run on a schedule because a new advisory is a
   function of the date rather than of the commit.
 
@@ -62,14 +62,17 @@ Scope anything to a path: `just apps/counter/shells/web/check`.
 | Android unit tests | `just apps/<app>/platforms/android/test` |
 | The platform skeletons | `just check-template` — scaffolds a product and builds a platform inside it |
 | The archetype skeletons (`service`, `worker`, `lib-crate`, `cli-app`, `crux-app`, `web-app`) | `just check-template` — scaffolds a probe of each inside a generated product and runs the product's own checks. Codegen offline since RT-50 |
-| The api generators (`new-migration`, `add-database`, `add-auth-oidc`, `new-feature`, `new-domain`, `new-rpc`) | the same `just check-template` — a probe walks the documented chain and runs the generated service's own `check` on what it writes (fmt, then clippy with `-D warnings`, since RT-43) and then its suite. The one step it fakes is `just services/<svc>/entities`: sea-orm-cli needs a live schema, so a committed fixture entity stands in, its shape was checked by hand against sea-orm-cli 1.1.20 on 2026-11-03, and the CLI is now pinned to the runtime so `check-versions` catches drift — but no gate runs sea-orm-cli, so a future bump still relies on the instruction beside the pin |
+| The api generators (`new-migration`, `add-database`, `add-auth-oidc`, `new-feature`, `new-domain`, `new-rpc`) | the same `just check-template` — a probe walks the documented chain and runs the generated service's own `check` on what it writes (fmt, then clippy with `-D warnings`, since RT-43) and then its suite. The one step it fakes up front is `just services/<svc>/entities`: a committed fixture entity stands in while the probe has no migrated database. Later in `check-archetypes` (the `ci-archetypes` stage, part of ci-pure) the pinned sea-orm-cli runs against the probe's table in its throwaway Postgres and must write exactly that fixture (RT-51), so a pin bump or a DDL change in `new-migration` fails here. Not covered: the example service's own `services/api/src/entities/`, which differs from current CLI output (its `mod.rs` says how) |
 | The template round trip (`cli new`) | `just check-template` — generates a product with a non-default org, scaffolds an app, and asserts the identifiers agree. Tests `HEAD`, not the worktree |
+| `cli update`, the flake apps' compiler (RT-146), and a product's `just update` | `just check-cli-update` — generates a product at `MINIMUM_PIN`, records a `just add` and an xtask generator, commits a hand edit, updates to `HEAD` through the forge's `#update` with the dev shell's compiler and linker taken away, and asserts the result is a fresh replay at `HEAD` plus exactly the hand edit, outside the derived files. `HEAD` must be pushed. `check-template` also runs a product's `just update` against a fake `nix`, for the revision it resolves to |
+| The pipeline on aarch64-darwin | `just check-darwin-eval` — evaluates (builds nothing) every output of the terminal-only archetypes product for aarch64-darwin. CI evaluates only Linux, so run it by hand after any change to `nix/pipeline` that could reach Darwin: native inputs, a new stage or package, anything keyed on the host platform |
 | Anything on a device | `adb install` + `adb shell am start`, or an emulator |
 | **The Apple build** | `just apps/<app>/apple` — **macOS only**, cannot run here |
 
-The template gates are not in `just ci`, but they are not manual either: `ci-impure` runs
-`check-template` and `check-cli-round-trip`, and `ci-pure` runs the template-only `cargo cli
-check` as a derivation, all on every push.
+The template gates are not in `just ci`, but they are not manual either: `ci-round-trips` runs
+`check-template`, `check-cli-round-trip` and `check-cli-update`, and `ci-pure-check` runs the
+template-only `cargo cli check` as a derivation, all on every push. The three round trips fetch
+`HEAD` from the forge, so locally they pass only on a pushed commit.
 
 The Apple shell is verified by nobody until someone builds it on a Mac. Do not describe it
 as working.
@@ -82,7 +85,8 @@ devenv build outputs.ci-test               # or one stage; nix/ci.nix is the lis
 ```
 
 `just pipeline` runs `devenv tasks run ci:run`, which is what `.forgejo/workflows/ci.yaml`
-runs: every derivation stage in one `devenv build`, then the host steps, each inside the
+runs on a push: dependency warm-up, both pure aggregates and the VM aggregate, then the host
+steps, each inside the
 profile its CI job enters (`ci-impure`; `nix/profiles.nix`). So a green `just pipeline` and a
 green push mean the same thing, including for a tool the profile leaves out. To rerun one host
 step the way CI does, run `devenv --profile ci-impure shell -- just <recipe>` from a terminal

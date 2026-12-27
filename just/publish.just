@@ -55,7 +55,7 @@ validate:
 # with one of the two set has a misconfiguration, and skipping it would hide exactly the
 # mistake this step exists to catch — so it fails and names the missing variable.
 #
-# The workflow maps both from `secrets.HARBOR_*`: Forgejo does not put secrets in a step's
+# The workflow maps both from `secrets.REGISTRY_*`: Forgejo does not put secrets in a step's
 # environment unless the workflow says so, and before that line existed `push` saw two empty
 # strings and reported success forever (`cargo xtask check` now asserts the mapping).
 [script('bash')]
@@ -63,19 +63,30 @@ push *names:
     set -euo pipefail
     cd '{{ root }}'
 
+    names='{{ names }}'
+    if [ -z "$names" ]; then
+        system=$(nix eval --raw --impure --expr builtins.currentSystem)
+        names=$(nix eval --json ".#packages.$system" --apply builtins.attrNames \
+            | jq -r '.[] | select(endswith("-image-validate")) | sub("-image-validate$"; "")')
+    fi
+    if [ -z "$names" ]; then
+        echo "publish: no service images to publish"
+        exit 0
+    fi
+
     have_username=0
-    [ -n "${HARBOR_USERNAME:-}" ] && have_username=1
+    [ -n "${REGISTRY_USERNAME:-}" ] && have_username=1
     have_password=0
-    [ -n "${HARBOR_PASSWORD:-}" ] && have_password=1
+    [ -n "${REGISTRY_PASSWORD:-}" ] && have_password=1
 
     if [ "$have_username" -eq 0 ] && [ "$have_password" -eq 0 ]; then
-        echo "publish: HARBOR_USERNAME/HARBOR_PASSWORD are unset — nothing was pushed."
+        echo "publish: REGISTRY_USERNAME/REGISTRY_PASSWORD are unset — nothing was pushed."
         echo "         A product sets both to publish; the template never pushes its own images."
         exit 0
     fi
     if [ "$have_username" -eq 0 ] || [ "$have_password" -eq 0 ]; then
-        missing=HARBOR_USERNAME
-        [ "$have_username" -eq 1 ] && missing=HARBOR_PASSWORD
+        missing=REGISTRY_USERNAME
+        [ "$have_username" -eq 1 ] && missing=REGISTRY_PASSWORD
         echo "publish: $missing is unset while the other registry credential is set." >&2
         echo "         Set both, or neither (neither means skip)." >&2
         exit 1
@@ -96,13 +107,6 @@ push *names:
     fi
     rev=$(git rev-parse HEAD)
 
-    names='{{ names }}'
-    if [ -z "$names" ]; then
-        system=$(nix eval --raw --impure --expr builtins.currentSystem)
-        names=$(nix eval --json ".#packages.$system" --apply builtins.attrNames \
-            | jq -r '.[] | select(endswith("-image-validate")) | sub("-image-validate$"; "")')
-    fi
-
     # Never publish an archive that has not been shown to parse and carry its contract.
     for name in $names; do
         nix build ".#$name-image-validate" --no-link --print-out-paths >/dev/null
@@ -116,7 +120,7 @@ push *names:
     authfile="$scratch/auth.json"
     printf '{"auths":{"%s":{"auth":"%s"}}}' \
         "$registry" \
-        "$(printf '%s:%s' "$HARBOR_USERNAME" "$HARBOR_PASSWORD" | base64 -w0)" \
+        "$(printf '%s:%s' "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD" | base64 -w0)" \
         > "$authfile"
 
     for name in $names; do

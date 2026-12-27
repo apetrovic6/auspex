@@ -1210,12 +1210,23 @@ async fn a_hung_request_is_cut_off_by_its_own_timeout_not_only_the_outer_budget(
     )
     .expect("config");
 
-    let started = std::time::Instant::now();
+    // Which timeout fired is the real assertion: the per-request one records "did not answer in
+    // time", the backstop "ran out of time", whatever the load on the machine. The elapsed bound
+    // only catches a timeout that fires far too late. It is loose on purpose: on a busy 2-vCPU CI
+    // slot this took about 1 s against the old 800 ms bound, which also counted signing the token.
     let token = testing::sign(SigningKey::A, "k1", &testing::claims(&issuer));
-    assert_unavailable(verifier.verify_token(&token).await, "a silent provider");
+    let started = std::time::Instant::now();
+    match verifier.verify_token(&token).await {
+        Err(VerifyFailure::Unavailable(reason)) => assert_eq!(
+            reason.to_string(),
+            "the provider did not answer in time",
+            "the per-request timeout (500 ms) did not fire before the backstop (1000 ms)"
+        ),
+        other => panic!("a silent provider: expected Unavailable, got {other:?}"),
+    }
     assert!(
-        started.elapsed() < Duration::from_millis(800),
-        "took {:?}: the per-request timeout (500 ms) did not fire before the backstop (1000 ms)",
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}: the silent provider was not given up on in time",
         started.elapsed()
     );
     silent.abort();

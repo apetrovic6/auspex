@@ -24,12 +24,16 @@ let
 
   # The workspace manifest, or `null` when the tree has none.
   rootManifest =
-    let p = r + "/Cargo.toml";
-    in if builtins.pathExists p then toml p else null;
+    let
+      p = r + "/Cargo.toml";
+    in
+    if builtins.pathExists p then toml p else null;
 
   # Directories immediately under `dir` (for `*` glob expansion).
-  subdirs = dir:
-    if !builtins.pathExists dir then [ ]
+  subdirs =
+    dir:
+    if !builtins.pathExists dir then
+      [ ]
     else
       lib.attrNames (lib.filterAttrs (_: ty: ty == "directory") (builtins.readDir dir));
 
@@ -37,11 +41,14 @@ let
   # The workspace globs this repository uses are all of this shape: `crates/*`,
   # `services/*`, `tools/*`, `apps/*/core`, `apps/*/shells/*`, `apps/*/app`,
   # `apps/*/client`.
-  expandGlob = pattern:
+  expandGlob =
+    pattern:
     let
       segs = lib.splitString "/" pattern;
-      walk = dir: remaining:
-        if remaining == [ ] then [ dir ]
+      walk =
+        dir: remaining:
+        if remaining == [ ] then
+          [ dir ]
         else
           let
             h = lib.head remaining;
@@ -51,7 +58,8 @@ let
             lib.concatMap (n: walk (dir + "/" + n) t) (subdirs dir)
           else
             walk (dir + "/" + h) t;
-    in walk r segs;
+    in
+    walk r segs;
 
   # Every workspace member directory (relative to root), from the manifest's own globs.
   memberDirs =
@@ -63,7 +71,8 @@ let
     lib.unique (builtins.filter isDir (map rel (lib.concatMap expandGlob globs)));
 
   # One member: its directory, package name and `[package.metadata.app]` table.
-  member = dir:
+  member =
+    dir:
     let
       manifest = toml (r + "/" + dir + "/Cargo.toml");
       pkg = manifest.package or { };
@@ -86,9 +95,12 @@ let
   byName = lib.foldl' (acc: m: acc // { ${m.name} = m; }) { } members;
 
   # The app name a member belongs to, or null — derived from its path.
-  appOf = m:
-    let segs = lib.splitString "/" m.dir;
-    in if lib.length segs >= 2 && lib.head segs == "apps" then lib.elemAt segs 1 else null;
+  appOf =
+    m:
+    let
+      segs = lib.splitString "/" m.dir;
+    in
+    if lib.length segs >= 2 && lib.head segs == "apps" then lib.elemAt segs 1 else null;
 
   # --- derived sets the pipeline and devenv modules consume --------------------
 
@@ -115,7 +127,8 @@ let
   # The workspace member that implements a service. Usually the directory name, but the
   # manifest is the authority — a directory is a place, a crate name is what `-p` takes.
   memberAt = dir: lib.findFirst (m: m.dir == dir) null members;
-  service = name:
+  service =
+    name:
     let
       dir = "services/" + name;
       base = r + "/" + dir + "/config/" + name + ".toml";
@@ -133,6 +146,7 @@ let
       member = memberAt dir;
       meta = if member == null then { } else member.meta;
       manifest = if member == null then { } else toml (r + "/" + dir + "/Cargo.toml");
+      issuer = (manifest.dependencies or { }) ? accounts;
     in
     {
       inherit dir name;
@@ -149,10 +163,13 @@ let
       # the fallback `spa` above.
       webShell = meta.web-shell or null;
       webShellCrate =
-        if meta.web-shell or null == null then null
+        if meta.web-shell or null == null then
+          null
         else
-          let crate = byName.${meta.web-shell} or null;
-          in if crate == null || !crate.trunk then null else crate;
+          let
+            crate = byName.${meta.web-shell} or null;
+          in
+          if crate == null || !crate.trunk then null else crate;
       # The committed configuration, parsed and verbatim. The module writes the file from the
       # first (so a deployment can override one key) and falls back to the second when nothing
       # was overridden, so the comments survive. `host` is the default bind address.
@@ -163,24 +180,45 @@ let
       # keeps working across the split because the pool size stays in the base file even when
       # the location does not. This is what a module's `database.enable` defaults to.
       hasDatabase = baseDb != { } || db != { };
-      # Does this service verify credentials? An `[auth]` section is the signal, and only
-      # `cargo xtask add-auth-oidc` writes one (ADR 0027). Such a service refuses to start without
-      # an issuer, which the base file cannot carry (it is the deployment's), so the VM tests
-      # have to supply one (`vm-tests.nix`). Read from the base file, as `hasDatabase` is: the
-      # overlay is a development convenience and a deployment never sees it.
-      hasAuth = (baseCfg.auth or { }) != { };
+      # Does this service verify an outside provider's credentials? An `[auth]` section is the
+      # signal, written by `cargo xtask add-auth-oidc` (ADR 0027). Such a service refuses to start
+      # without an issuer, which the base file cannot carry (it is the deployment's), so the VM
+      # tests have to supply one (`vm-tests.nix`). Read from the base file, as `hasDatabase` is:
+      # the overlay is a development convenience and a deployment never sees it.
+      #
+      # NOT an issuer (`hasIssuer` below), although `add-auth-accounts` writes an `[auth]`
+      # section too: there `auth.issuer` is a table (`[auth.issuer]`, the signing key), and an
+      # `APP__AUTH__ISSUER` string would stop the service at load instead of configuring it.
+      hasAuth = (baseCfg.auth or { }) != { } && !issuer;
+      # Is this service the product's own token issuer (`cargo xtask add-auth-accounts`, ADR
+      # 0031)? Its direct production dependency on `accounts` is the signal, as the `bff` feature
+      # is for web login: the manifest is what the generator writes and what the binary links, and
+      # a dev-dependency (the crate's `testing` feature) must not make a service an issuer. It
+      # refuses to start without a public URL and a signing key, and its log mailer without an
+      # explicit `APP_PROFILE`, so the VM tests supply all three.
+      hasIssuer = issuer;
+      # Does this service serve browser login with ADR 0029's sealed session cookie? Either kind:
+      # an OIDC verifier's BFF (`add-auth-oidc --web`, the `bff` feature on `oidc`) or an issuer's
+      # own sign-in pages (`add-auth-accounts --web`, the `web` feature on `accounts`). Both refuse
+      # to start without a cookie key and a browser-origin public URL.
       # The direct production dependency is authoritative: `scopes` can be omitted when
       # using its serde default, while the BFF still requires its startup settings.
       # Dev-dependency feature unification must not turn a verifier-only service into web auth.
-      hasWebAuth = lib.elem "bff" (manifest.dependencies.oidc.features or [ ]);
+      hasWebAuth =
+        lib.elem "bff" (manifest.dependencies.oidc.features or [ ])
+        || lib.elem "web" (manifest.dependencies.accounts.features or [ ]);
       # The LOCAL development database — null unless the overlay names a location (host). This
       # is what devenv creates a role and a database from; a deployment does not inherit it.
-      database = if db.host or null == null then null else {
-        username = db.username or null;
-        name = db.database_name or db.username or null;
-        port = db.port or 5432;
-        host = db.host;
-      };
+      database =
+        if db.host or null == null then
+          null
+        else
+          {
+            username = db.username or null;
+            name = db.database_name or db.username or null;
+            port = db.port or 5432;
+            host = db.host;
+          };
     };
   services = map service serviceDirs;
 
@@ -205,13 +243,32 @@ let
       "x86_64-linux-android"
       "i686-linux-android"
     ]
-    ++ [ "aarch64-unknown-linux-gnu" "aarch64-apple-darwin" ]
+    ++ [
+      "aarch64-unknown-linux-gnu"
+      "aarch64-apple-darwin"
+    ]
   );
 in
 {
-  inherit root memberDirs members byName rustTargets;
-  inherit hostExcluded wasmCrates trunkCrates nativeOff;
-  inherit apps androidApps appleApps services;
+  inherit
+    root
+    memberDirs
+    members
+    byName
+    rustTargets
+    ;
+  inherit
+    hostExcluded
+    wasmCrates
+    trunkCrates
+    nativeOff
+    ;
+  inherit
+    apps
+    androidApps
+    appleApps
+    services
+    ;
   inherit appOf;
   rootManifest = rootManifest;
 }

@@ -20,6 +20,9 @@
 //! all hand a process, and none of them wants the secret to appear in the environment it
 //! hands to every child.
 //!
+//! Only regular files (or symlinks to them) are accepted; pipes, `/dev/stdin` and process
+//! substitutions are refused. Reads are capped at 1 MiB.
+//!
 //! One trailing line ending is trimmed, because `printf 'hunter2\\n' > password` and a
 //! Kubernetes secret are both spelled with one and neither means it to be part of the value.
 //! The `_FILE` variable is removed before the layering, so `APP__X_FILE` never reaches a
@@ -28,6 +31,7 @@
 //! nothing downstream can tell which one it got.
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use config::{Config, Environment, File, FileFormat, Map};
@@ -64,6 +68,9 @@ pub const DIR_VAR: &str = "APP_CONFIG_DIR";
 /// variable for it would be read as an indirection by mistake). `cargo xtask check` refuses a
 /// `config/*.toml` key ending in `_file`, which is the file-layer half of the same rule.
 pub const FILE_SUFFIX: &str = "_FILE";
+
+/// Maximum size of any `_FILE` value: enough for PEM chains, bounded before deserialization.
+pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 /// [`ENV_PREFIX`] with the separator taken back off.
 ///
@@ -160,6 +167,9 @@ fn dir_from(value: Option<OsString>) -> PathBuf {
 
 /// Load configuration named `name` from [`DEFAULT_DIR`], using the active [`profile`].
 ///
+/// `_FILE` inputs must resolve to regular files; pipes, `/dev/stdin` and process substitutions
+/// are refused, and values are capped at 1 MiB.
+///
 /// # Errors
 ///
 /// Returns [`Error::Load`] if a present file is malformed, or if the merged configuration
@@ -191,6 +201,8 @@ pub fn load_from<T: DeserializeOwned>(dir: &Path, name: &str, profile: &str) -> 
 ///
 /// Keys are full variable names, `APP__` included, which is what `Environment::source` expects.
 /// They go through the same `_FILE` resolution as the process environment.
+/// File values must resolve to regular files; pipes, `/dev/stdin` and process substitutions
+/// are refused with [`Error::File`], as are values exceeding the 1 MiB limit.
 ///
 /// # Errors
 ///
@@ -320,7 +332,7 @@ fn resolve_file_variables(env: &mut Map<String, String>) -> Result<(), Error> {
         }
 
         let path = PathBuf::from(&contents);
-        let text = std::fs::read_to_string(&path).map_err(|source| Error::File {
+        let text = read_file_value(&path).map_err(|source| Error::File {
             variable: variable.clone(),
             file_variable: file_variable.clone(),
             path: path.clone(),
@@ -329,6 +341,35 @@ fn resolve_file_variables(env: &mut Map<String, String>) -> Result<(), Error> {
         env.insert(variable, trim_line_ending(&text));
     }
     Ok(())
+}
+
+// Nonblocking open avoids a FIFO (including a symlink swapped to one) hanging startup.
+// Check the opened descriptor, not a racy path metadata check. Follow Kubernetes secret symlinks.
+fn read_file_value(path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    let file = std::fs::File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "_FILE requires a regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.take((MAX_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut text)?;
+    if text.len() > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "_FILE exceeds the 1 MiB limit",
+        ));
+    }
+    Ok(text)
 }
 
 /// The value of a file-backed secret, without the line ending a shell or a secret store adds.
@@ -740,5 +781,108 @@ mod tests {
             "ENV_PREFIX is what the documentation and every deployment spell; PREFIX is what \
              the builder needs. They cannot disagree."
         );
+    }
+}
+
+#[cfg(test)]
+mod bounded_file_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_file_values_are_refused_before_layering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        std::fs::write(&path, vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
+        assert!(
+            read_file_value(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("1 MiB")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_file_values_are_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let reader_path = fifo.clone();
+        let reader = std::thread::spawn(move || {
+            let _ = send.send(read_file_value(&reader_path));
+        });
+        let result = match receive.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(error) => {
+                // Rescue a blocking-open mutant so the failed test leaves no blocked reader.
+                // The writer must itself be nonblocking: this cleanup may never hang the suite.
+                let _writer = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                );
+                if receive
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .is_ok()
+                {
+                    reader.join().expect("FIFO reader exits after cleanup");
+                }
+                panic!("FIFO _FILE open exceeded its two-second deadline: {error}");
+            }
+        };
+        reader.join().expect("FIFO reader exits without blocking");
+        assert!(result.unwrap_err().to_string().contains("regular file"));
+        assert!(
+            read_file_value(Path::new("/dev/zero"))
+                .unwrap_err()
+                .to_string()
+                .contains("regular file")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_values_follow_kubernetes_and_absolute_symlink_chains() {
+        use std::os::unix::fs::symlink;
+
+        #[derive(serde::Deserialize)]
+        struct Values {
+            password: String,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let version = dir.path().join("..2026_11_18_123456");
+        std::fs::create_dir(&version).unwrap();
+        std::fs::write(version.join("key"), "public-test-marker\n").unwrap();
+        symlink("..2026_11_18_123456", dir.path().join("..data")).unwrap();
+        let kubernetes = dir.path().join("key");
+        symlink("..data/key", &kubernetes).unwrap();
+        let absolute = dir.path().join("absolute");
+        symlink(
+            std::fs::canonicalize(version.join("key")).unwrap(),
+            &absolute,
+        )
+        .unwrap();
+        for path in [kubernetes, absolute] {
+            let values: Values = load_from_env(
+                dir.path(),
+                "links",
+                "test",
+                [(
+                    "APP__PASSWORD_FILE".to_owned(),
+                    path.to_string_lossy().into_owned(),
+                )],
+            )
+            .expect("regular-file secret symlinks remain supported");
+            assert_eq!(values.password, "public-test-marker");
+        }
     }
 }
