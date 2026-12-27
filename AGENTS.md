@@ -234,8 +234,8 @@ Match the surrounding code. Specific to this repository:
 - Justfiles are thin delegations to `just/*.just`. Shared logic goes in the module.
 - TOML is formatted by taplo, configured in `taplo.toml`: four-space indents, arrays left in the
   layout they were written in. `just fmt` applies it and `just taplo` checks it (`just ci`,
-  ci-pure). The dependency snapshots and the placeholder skeletons are excluded, and the config
+  ci-pure-check). The dependency snapshots and the placeholder skeletons are excluded, and the config
   says why.
 - Nix is formatted with nixfmt: `flake.nix`, `devenv.nix`, and every `.nix` file under `nix/`.
-  Apply with `nix fmt` or `just fmt`; check with `just nixfmt` (`just ci`, ci-pure).
+  Apply with `nix fmt` or `just fmt`; check with `just nixfmt` (`just ci`, ci-pure-check).
 - Prefer a check in `tools/xtask` over a sentence in a README when a rule can be enforced.

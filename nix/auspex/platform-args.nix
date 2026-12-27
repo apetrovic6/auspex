@@ -5,6 +5,6 @@
 }:
 {
   releaseOverrides.auspex-tui = import ./package.nix { inherit pkgs; };
-  # auspex-effects launches git through prlimit on Linux.
+  # ci-test needs prlimit for auspex-effects; ci-pure-check does not.
   testInputs = lib.optionals (lib.hasSuffix "-linux" system) [ pkgs.util-linux ];
 }

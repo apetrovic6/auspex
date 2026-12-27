@@ -300,7 +300,7 @@ deny *args:
 # Not `--all-features`: that adds `i18n/leptos`, whose leptos stack no other stage builds, and made
 # `ci-doc` about 6x slower for one reactive `tr`. A new feature that gates items belongs here.
 # `--no-deps` keeps it to this workspace.
-# `ci-doc` (ci-pure) runs the same flags as a derivation, plus `--locked` and an `--exclude` for
+# `ci-doc` (ci-pure-check) runs the same flags as a derivation, plus `--locked` and an `--exclude` for
 # every `host = false` member; there are none today, so the two agree, but once one is added
 # `just doc` will try to document it on the host and can fail where `ci-doc` passes.
 # Not covered: wasm-only code (`connect-web` is `cfg(target_arch = "wasm32")`, so on the host only

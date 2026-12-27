@@ -40,7 +40,7 @@ Scope anything to a path: `just apps/counter/shells/web/check`.
   shell, Gradle lint, swiftlint. The second pass exists because cargo alone does not reach
   those.
 - **`just doc`** — `RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps
-  --document-private-items --features …`; in `just ci`, and `ci-doc` in `ci-pure` (which adds
+  --document-private-items --features …`; in `just ci`, and `ci-doc` in `ci-pure-check` (which adds
   `--locked` and excludes `host = false` members). A broken intra-doc link fails it, in private
   items and in items gated by the named features (`i18n/format`, `i18n/detect`,
   `auspex-core/fault-injection`, `telemetry/server`) too. Fix the link, or drop it and keep the
@@ -50,7 +50,7 @@ Scope anything to a path: `just apps/counter/shells/web/check`.
   gates items goes into the `--features` list of both `doc` and `ci-doc`.
 - **`just proto::check`** — regenerates and diffs. All plugins local since RT-50; no network needed for codegen.
 - **`just deny` / `just typos`** — supply chain and spelling. `just typos` is in `just ci`;
-  `just deny` is not. In CI, typos runs inside `ci-pure` as the `ci-typos` stage and deny is a
+  `just deny` is not. In CI, typos runs inside `ci-pure-check` as the `ci-typos` stage and deny is a
   step of the `ci-impure` job; advisories also run on a schedule because a new advisory is a
   function of the date rather than of the commit.
 
@@ -85,7 +85,8 @@ devenv build outputs.ci-test               # or one stage; nix/ci.nix is the lis
 ```
 
 `just pipeline` runs `devenv tasks run ci:run`, which is what `.forgejo/workflows/ci.yaml`
-runs: every derivation stage in one `devenv build`, then the host steps, each inside the
+runs on a push: dependency warm-up, both pure aggregates and the VM aggregate, then the host
+steps, each inside the
 profile its CI job enters (`ci-impure`; `nix/profiles.nix`). So a green `just pipeline` and a
 green push mean the same thing, including for a tool the profile leaves out. To rerun one host
 step the way CI does, run `devenv --profile ci-impure shell -- just <recipe>` from a terminal

@@ -127,27 +127,12 @@ const DERIVATION_GATES: &[(&str, &[&str])] = &[
             "typos",
             "taplo",
             "nixfmt",
+            "doc",
         ],
     ),
     // The pure build-and-test aggregate (`outputs.ci-pure-test`), built by `ci-pure-test`:
     // covers the workspace `ci-build` → `ci-test` chain.
     ("ci-pure-test", &["rust::build", "rust::test"]),
-    // auspex builds the union of both aggregates, plus its documentation stage.
-    (
-        "ci-pure",
-        &[
-            "rust::fmt-check",
-            "rust::clippy",
-            "proto::check",
-            "i18n::check-data",
-            "typos",
-            "taplo",
-            "nixfmt",
-            "rust::build",
-            "rust::test",
-            "doc",
-        ],
-    ),
     // The archetypes stage, split into its own job: `outputs.ci-archetypes` still covers
     // `check-archetypes`, just no longer through the ci-pure aggregate.
     ("ci-archetypes", &["check-archetypes"]),
@@ -182,7 +167,6 @@ const DERIVATION_GATES: &[(&str, &[&str])] = &[
 /// workflow builds `outputs.ci-archetypes`" finding fire on a job the product never had.
 fn derivation_gates(root: &Path) -> Vec<(&'static str, Vec<&'static str>)> {
     let is_product = repo::is_product(root);
-    let auspex_pipeline = root.join("nix/auspex/stages.nix").is_file();
     // Mirror discovery.nix: immediate apps with an existing platforms/android path.
     let has_android = repo::expand(root, "apps/*")
         .iter()
@@ -202,20 +186,6 @@ fn derivation_gates(root: &Path) -> Vec<(&'static str, Vec<&'static str>)> {
                     | "gradle-deps-replay"
             ) || has_android)
                 && !(is_product && *stage == "ci-archetypes")
-                && if auspex_pipeline {
-                    !matches!(
-                        *stage,
-                        "ci-pure-check"
-                            | "ci-pure-test"
-                            | "ci-vm"
-                            | "ci-deps"
-                            | "ci-android-generated-pr"
-                            | "gradle-deps"
-                            | "gradle-deps-replay"
-                    )
-                } else {
-                    *stage != "ci-pure"
-                }
         })
         .map(|(stage, gates)| (*stage, gates.to_vec()))
         .collect()
@@ -1645,7 +1615,8 @@ fn nix_workflow(root: &Path, workflow_path: &str, problems: &mut Vec<String>) ->
 /// seed:
 ///
 /// - every `devenv [--profile <job>] shell -- just <recipe>` line it runs, which is a recipe
-///   invocation in the same sense a Justfile body's is, and
+///   invocation in the
+///   same sense a Justfile body's is, and
 /// - the recipes each derivation stage it builds stands in for, from [`DERIVATION_GATES`].
 ///
 /// The second kind is what makes a derivation a claim rather than an opaque build. `ci-clippy`

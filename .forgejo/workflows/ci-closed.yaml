@@ -1,0 +1,46 @@
+# Cancels a pull request's `ci` runs when the pull request is merged or closed.
+#
+# Forgejo cancels nothing when a pull request closes. It only drops runs still waiting for
+# approval (services/actions/notifier.go in v15.0.12), so a run queued or running for a merged
+# pull request keeps its slots until it ends. Forgejo also has no API to cancel a run (v15; v17
+# adds one, but it needs write on Actions, which also allows dispatching workflows with secrets).
+#
+# What it does have is the concurrency group. Creating a run whose `cancel-in-progress` is true
+# cancels every run in the same group that still has a job waiting, blocked or running, before
+# the new run is inserted (services/actions/notifier_helper.go, CancelPreviousWithConcurrencyGroup
+# in services/actions/schedule_tasks.go). This file's run joins the group `ci.yaml` gives a pull
+# request, `ci-refs/pull/<number>/head`, and that is the whole cancellation: it needs no token,
+# and its own job is a no-op.
+#
+# The group is spelled from the event's pull request number, not from `github.ref`: a merge's
+# `closed` event carries the merged commit as its ref (MergePullRequest in notifier.go), so
+# `github.ref` is not `refs/pull/<number>/head` there. It can only name a pull request's group,
+# never `ci-refs/heads/master`, so a master run is never cancelled from here.
+#
+# The cost is one short job per merged or closed pull request, on the cheapest label. A closed
+# fork pull request whose author needs approval costs nothing: Forgejo cancels this run as
+# unapproved right after it has cancelled the others.
+#
+# Not in the gates' CI_WORKFLOWS: it runs no gate, so there is nothing for the manifest to cover.
+
+name: ci-closed
+
+on:
+  pull_request:
+    types: [closed]
+
+concurrency:
+  # Must match `ci.yaml`'s `ci-${{ github.ref }}` for a pull request.
+  group: ci-refs/pull/${{ github.event.pull_request.number }}/head
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    runs-on: nix
+    timeout-minutes: 5
+
+    steps:
+      - name: superseded runs cancelled
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: echo "ci runs of pull request $PR_NUMBER cancelled"

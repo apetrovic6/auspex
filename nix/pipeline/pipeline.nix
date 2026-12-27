@@ -58,7 +58,7 @@
   stages ? { },
   # The product owns installed binary names and runtime helpers.
   releaseOverrides ? { },
-  # Additional executables that product tests use in the sandbox.
+  # Executables needed by ci-test, not by build, check or release stages.
   testInputs ? [ ],
   # Product/template-added stages that reuse the dependency layers. Each entry is a
   # function `{ hostArgs, layerArgs, depsL0, depsL1, wasmArtifacts, commonArgs, src, srcSet,

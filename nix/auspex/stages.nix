@@ -15,29 +15,32 @@
       context.pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) checks
     );
 
-  ci-doc =
-    {
-      craneLib,
-      hostArgs,
-      depsL1,
-      discovery,
-      pkgs,
-      ...
-    }:
-    craneLib.mkCargoDerivation (
-      hostArgs
-      // {
-        cargoArtifacts = depsL1;
-        pnameSuffix = "-doc";
-        buildPhaseCargoCommand = ''
-          RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace \
-            ${pkgs.lib.concatMapStringsSep " " (member: "--exclude ${member.name}") discovery.hostExcluded} \
-            --no-deps --document-private-items --features i18n/format,i18n/detect,auspex-core/fault-injection,telemetry/server
-        '';
-        installPhaseCommand = ''echo "doc passed" > $out'';
-        doInstallCargoArtifacts = false;
-      }
-    );
+  ci-doc = {
+    group = "check";
+    drv =
+      {
+        craneLib,
+        hostArgs,
+        depsL1,
+        discovery,
+        pkgs,
+        ...
+      }:
+      craneLib.mkCargoDerivation (
+        hostArgs
+        // {
+          cargoArtifacts = depsL1;
+          pnameSuffix = "-doc";
+          buildPhaseCargoCommand = ''
+            RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace \
+              ${pkgs.lib.concatMapStringsSep " " (member: "--exclude ${member.name}") discovery.hostExcluded} \
+              --no-deps --document-private-items --features i18n/format,i18n/detect,auspex-core/fault-injection,telemetry/server
+          '';
+          installPhaseCommand = ''echo "doc passed" > $out'';
+          doInstallCargoArtifacts = false;
+        }
+      );
+  };
 
   # Evaluate the real terminal-only product, not scaffolding. Discard derivation
   # contexts so this stage does not build the paths it checks or depend on itself.

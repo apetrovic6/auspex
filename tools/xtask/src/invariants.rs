@@ -2966,8 +2966,8 @@ const PROFILES_PATH: &str = "nix/profiles.nix";
 
 /// Which profile each job's devenv steps name: `(workflow, job, profile)`, where a job of `None`
 /// stands for every job in that workflow. A job that isn't listed names no profile, so a step
-/// there may neither enter a shell nor build in one. Today that is `ci-pure`, whose one step is
-/// a profile-less `devenv build outputs.ci-pure`.
+/// there may neither enter a shell nor build in one. This includes the pure jobs, which use
+/// profile-less `devenv build` commands.
 ///
 /// Before AUS-39 the only profile was ci-impure, which has Android off, so "every step names a
 /// defined profile" meant "no CI step realises the Android SDK". RT-75 brought back the
@@ -5110,8 +5110,8 @@ mod ci_profile_tests {
         ci_shell_steps_name_a_profile(&crate::repo::root(), &mut checked, &mut found);
         assert!(found.is_empty(), "{found:?}");
         assert!(
-            checked >= 11,
-            "ci.yaml's five ci-impure host steps, ci-android's four and the nightly's two: \
+            checked >= 10,
+            "six ci-impure invocations, two ci-android invocations (with Gradle tasks combined) and the nightly's two: \
              {checked}"
         );
     }

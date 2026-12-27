@@ -1,31 +1,29 @@
-# The CI pipeline, split into three jobs so the derivation stages, the impure host steps
-# and the heavy Android build run on different runners.
+# Seven gate jobs run on separate runners; a trusted push first warms the shared host dependency
+# layers for the jobs that use them.
 #
-#   ci-pure    — derivation stages (`devenv build outputs.ci-<stage>`), which share one
-#                evaluation of devenv and one set of cargo artifacts.
-#   ci-impure  — host steps (`devenv --profile ci-impure shell -- just <recipe>`) for wire
-#                compatibility, the advisory database and the cross check. Each needs `.git`
-#                history or the network.
-#   ci-android — Android native libraries and Gradle lint/build/test. The generated tree is a
-#                derivation (`outputs.ci-android-generated`); Gradle runs on the host inside
-#                `devenv --profile ci-android shell` for the SDK and Java. auspex is a terminal
-#                app with no `apps/*/platforms/android`, so today the job logs a skip before it
-#                runs devenv at all, and its platform loops find nothing (the template's RT-75).
+#   ci-pure-check — pure check/lint/packaging derivations (`devenv build outputs.ci-pure-check`):
+#                fmt, clippy, xtask/cli checks, typos, taplo, nixfmt, proto check, i18n check-data,
+#                trunk build, service packages and image validation.
+#   ci-pure-test  — pure build and test derivations (`devenv build outputs.ci-pure-test`):
+#                `ci-build` → `ci-test`, split out of the old ci-pure job so checks and tests run
+#                in parallel on separate slots (RT-159).
+#   ci-vm — NixOS service VM tests; auspex has no services, so its aggregate is empty.
+#   ci-impure — host checks, including auspex's foreign-target cross check.
+#   ci-android — native libraries and Gradle; no app platform in auspex today.
+#   ci-changes — PR-only fingerprints for ci-vm and ci-android.
 #
-# Each host step names its job's profile (nix/profiles.nix), never the bare `devenv shell`.
-# The bare shell is the developer's: 18.8 GiB with Android Studio, the emulator and its system
-# image, the SDK and NDK, and the desktop, web and `devenv up` stacks, none of which auspex's
-# steps run. The profile is 5.8 GiB of it (measured in AUS-50). `cargo xtask check` refuses a
-# bare `devenv shell` step here or in advisories.yaml, or one naming a profile nix/profiles.nix
-# doesn't define.
+# Each host step names its job's profile (nix/profiles.nix), never the bare `devenv shell`. The
+# bare shell is the developer's: 17.1 GiB with Android Studio, the emulator and its system image,
+# and the desktop, web and `devenv up` stacks. ci-impure's profile is 3.5 GiB of it and
+# ci-android's 9.1 GiB, measured in RT-105. `cargo xtask check` refuses a bare `devenv shell`
+# step here, or one naming a profile nix/profiles.nix doesn't define.
 #
 # Runner prerequisites, all provided via hostPackages on the NixOS runners:
-# `nix`, `devenv`, `git`, `bash`, coreutils, `cargo`/`rustc`, `cacert`. Four runners
+# `nix`, `devenv`, `git`, `bash`, coreutils, `jq`, `cargo`/`rustc`, `cacert`. Four runners
 # carry the `nix` label: cerberus (uncapped), and terra, luna and sol, which are capped
 # at 2 CPUs and 4 GiB (luna 3 GiB) for the runner and its Nix builds together, with
-# `max-jobs = 1`, `cores = 2`. Everything built here is signed and pushed to
-# https://ncps.noosphere.uk, so a stage built once is a store hit on the next runner
-# rather than a second cold compile.
+# `max-jobs = 1`, `cores = 2`. Only trusted runs publish signed builds to
+# https://ncps.noosphere.uk. Untrusted PRs can substitute from it but cannot upload.
 
 name: ci
 
@@ -35,35 +33,149 @@ on:
   pull_request:
 
 # Cancel a superseded run on a branch; never on the default branch, where every commit's
-# result is worth having.
+# result is worth having. `ci-closed.yaml` cancels a pull request's run once it is merged or
+# closed, through this group, so its spelling for a pull request must not change alone.
+#
+# On master, `cancel-in-progress: false` with a group makes Forgejo queue each push behind the
+# previous run, oldest first (models/actions/task.go, getConcurrencyCondition). A newer push
+# never replaces an older run that has not started yet, as GitHub's pending run would: Forgejo
+# (v15, and still v17) has no such mode, and `cancel-in-progress: true` would also cancel a
+# running master job, whose uploads warm the layers later runs reuse.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
-  # Pure derivation stages. One job so they share the devenv evaluation and the
-  # cargo artifacts derivation.
-  ci-pure:
+  # On a trusted push the post-build hook uploads depsL0/depsL1 before the consumers start.
+  # On PRs the warm-up can't upload: pure, VM and Android rebuilt the same L1 anyway
+  # (HOM-69, run 707). Skip the warm-up so they can start without waiting for that build.
+  #
+  # Forgejo auto-skips a job with no explicit `if` when a need is skipped, and reports skipped
+  # jobs as successful commit statuses. Each consumer must explicitly accept a skipped PR
+  # warm-up. On a failed or cancelled push warm-up the consumers do not start; ci-deps itself
+  # remains failed or cancelled, even though the skipped consumers' commit statuses are green.
+  ci-deps:
+    if: ${{ github.event_name == 'push' }}
     runs-on: nix
 
     steps:
       - uses: actions/checkout@v4
 
-      # One aggregate step. `outputs.ci-pure` is a single derivation that depends on every
-      # pure stage (fmt, xtask check, clippy, typos, ci-taplo, build, test, proto check,
-      # i18n check-data, trunk build); each stage is still its own derivation in
-      # the store, so each is cached/substituted individually, but the workflow stays static
-      # no matter how many stages a product enables or adds — that is the whole point of the
-      # library ([ADR 0026](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0026-the-front-end-is-a-binary-and-products-pin-it.md)). Per-stage visibility in the forge UI is the trade; the aggregate's
-      # build log prints each stage name as it completes, and a product that wants per-stage
-      # steps can edit its own workflow.
-      - name: pure stages
-        run: devenv build outputs.ci-pure
+      - name: shared dependency layers
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_result="$(
+            devenv build outputs.ci-deps
+          )"
+          # Result JSON points at the artifact even when the build is a cache hit.
+          if ! deps="$(jq -er '."outputs.ci-deps"' <<< "$build_result")" ||
+            ! read -r compiled 2>/dev/null < "$deps/compiled-registry-crates" ||
+            [[ ! "$compiled" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo 'ci-deps: L1 compiled registry crate count unavailable'
+            exit 0
+          fi
 
-  # Impure stages — the ones that still need the network or `.git` history: wire
-  # compatibility (a base ref out of history), the advisory database (today's advisories,
-  # which is the point of the gate), and the two round trips, which fetch the CLI from the
-  # forge at the pinned revision.
+          messages=("ci-deps: L1 compiled $compiled registry crates")
+          printf '%s\n' "${messages[@]}"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            printf '%s\n' "${messages[@]}" >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+
+  # Pull requests only: which optional jobs below the change can skip. Each of them
+  # boots a one-job slot, and the slots are what pull requests queue for, so a job that would
+  # only rebuild what master already built is skipped outright rather than started and exited
+  # early. The rule is Nix's, not a path list's: the script evaluates the jobs' derivations at
+  # the head and at the merge-base with the PR's base commit, and a job is skipped only when
+  # every derivation it builds is the one master already built there (and, for ci-android, no
+  # file its host steps read changed). The base comes from the event's base SHA, not from a
+  # file the pull request controls; a pull request can still edit this workflow, as it always
+  # could, and a change to this file or the script runs everything.
+  #
+  # A skipped job reports success, which is what lets a required check pass without a slot. So
+  # the consumers fail toward running: they skip only on this job's success with an explicit
+  # `skip`, and a failed or cancelled ci-changes runs them all. A push to master never runs this
+  # job, and runs every job below, so the caches stay warm and every merge-base has run them.
+  ci-changes:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: nix
+    outputs:
+      vm: ${{ steps.plan.outputs.vm }}
+      android: ${{ steps.plan.outputs.android }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge-base with the PR's base commit is a commit in history.
+          fetch-depth: 0
+
+      - name: plan
+        id: plan
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          bash just/ci-changes.sh plan "$CI_BASE_SHA" | tee -a "$GITHUB_OUTPUT"
+
+  # Pure derivation stages, split into two parallel jobs (`ci-pure-check` and `ci-pure-test`,
+  # RT-159) so linting/packaging and workspace build+nextest run on separate slots instead of
+  # serialising on one 2-vCPU runner. Neither waits on `ci-changes`: adding `needs: ci-changes`
+  # would put its ~3.4 min eval in front of every PR, while RT-151's per-stage filesets already
+  # make untouched stages instant cache hits.
+  ci-pure-check:
+    needs: ci-deps
+    if: >-
+      ${{ !cancelled() &&
+      ((github.event_name == 'push' && needs.ci-deps.result == 'success') ||
+      (github.event_name == 'pull_request' && needs.ci-deps.result == 'skipped')) }}
+    runs-on: nix
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # One aggregate step. `outputs.ci-pure-check` depends on every pure check/lint/packaging
+      # stage (fmt, xtask check, rustdoc, clippy, typos, taplo, nixfmt, proto check,
+      # i18n check-data, trunk build, service packages and image validation); each stage is still
+      # its own derivation in the store, so each is cached/substituted individually while the
+      # workflow stays static no matter how many stages a product enables or adds ([ADR 0026](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0026-the-front-end-is-a-binary-and-products-pin-it.md)).
+      - name: pure check stages
+        run: devenv build outputs.ci-pure-check
+
+  ci-pure-test:
+    needs: ci-deps
+    if: >-
+      ${{ !cancelled() &&
+      ((github.event_name == 'push' && needs.ci-deps.result == 'success') ||
+      (github.event_name == 'pull_request' && needs.ci-deps.result == 'skipped')) }}
+    runs-on: nix
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # One aggregate step for `ci-build` → `ci-test`. Splitting this out of `ci-pure-check`
+      # keeps `wasmArtifacts` and the proto/CLDR/web tools out of this job's substitution closure
+      # while keeping both stages as separate derivations for RT-151 cache reuse.
+      - name: pure test stages
+        run: devenv build outputs.ci-pure-test
+
+  # With no services, auspex's VM aggregate is empty and needs no KVM runner. A PR skips
+  # this job when the aggregate matches the merge-base.
+  ci-vm:
+    needs: [ci-deps, ci-changes]
+    if: >-
+      ${{ !cancelled() &&
+      ((github.event_name == 'push' && needs.ci-deps.result == 'success') ||
+      (github.event_name == 'pull_request' && needs.ci-deps.result == 'skipped' &&
+      (needs.ci-changes.result != 'success' || needs.ci-changes.outputs.vm != 'skip'))) }}
+    runs-on: nix
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: vm tests
+        run: devenv build outputs.ci-vm
+
+  # Wire and upgrade compatibility need history; advisories and cross checks need the network.
   ci-impure:
     runs-on: nix
 
@@ -80,18 +192,16 @@ jobs:
       # break only on developers' machines, the morning after the merge. It catches evaluation
       # breaks only: a renamed or dropped package, a missing system image for a bumped API, a
       # typo in a module. It downloads nothing and takes seconds. A substitution or fetch failure
-      # in what the profiles leave out surfaces only where the plain shell is realised, which no
-      # CI job does any more (advisories.yaml enters the profile too): on a developer's machine.
+      # still surfaces only where a developer enters the full shell; the nightly also
+      # uses the ci-impure profile.
       - name: developer shell evaluates
         run: devenv eval shell.drvPath
 
       - name: proto breaking regression
         run: devenv --profile ci-impure shell -- just proto::breaking-test
 
-      # The baseline is the event's, never a local `master` (the template's RT-82): a pull
-      # request compares against `origin/<base_ref>`, a push against the tip it replaced. A
-      # baseline that cannot be resolved fails (`--require-base`) rather than passing unchecked.
-      # A deliberate break passes with a `Proto-Breaking: <reason>` trailer in base..HEAD.
+      # Both questions are asked of the change against its base, so they share the one place the
+      # base is worked out: the wire contract, and the append-only upgrade notes.
       - name: against the base (proto breaking, upgrade notes)
         env:
           PROTO_EVENT: ${{ github.event_name }}
@@ -116,14 +226,11 @@ jobs:
       - name: deny
         run: devenv --profile ci-impure shell -- just deny
 
-      # The flake builds for aarch64-linux and aarch64-darwin too; ci-pure builds x86_64-linux.
-      # This type-checks the shipped code for both without building their
-      # derivations (the cost: no cache, the crates of those targets are fetched here).
       - name: cross check
         run: devenv --profile ci-impure shell -- just cross::check
 
       # Publishing (decision 5). The template never pushes its own images: every push proves the
-      # archive parses and carries its contract, which ci-pure does as `<svc>-image-validate`.
+      # archive parses and carries its contract, which ci-pure-check does as `<svc>-image-validate`.
       # The push is the shared step, and it runs on master only. `just publish::push` skips with
       # a notice when NEITHER credential is set (this repository's state), fails when only one
       # is, and `cargo xtask check` asserts the two `env:` lines below — Forgejo does not put a
@@ -136,20 +243,73 @@ jobs:
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
         run: devenv --profile ci-impure shell -- just publish::push
 
+      # Is the runner's compile cache in use? HOM-65: trusted runs get an S3-credentialed
+      # sccache wrapper (omnissiah, forgejo-runner-ephemeral.nix — RUSTC_WRAPPER, SCCACHE_*
+      # and, on a trusted verdict only, /run/ci-sccache/credentials), but nothing in this
+      # repository names it, so the logs said nothing about whether a host compile went
+      # through it. This step asks the wrapper at the end of the job that compiles on the
+      # host: `deny` builds xtask here. It prints and never fails;
+      # --show-stats prints counts and the cache location (scheme, bucket name, prefix),
+      # no key and no endpoint.
+      - name: sccache stats
+        if: always()
+        run: |
+          set -uo pipefail
+          wrapper="${RUSTC_WRAPPER:-}"
+          case "${wrapper##*/}" in
+            sccache*) ;;
+            *)
+              echo "sccache not in use: RUSTC_WRAPPER is ${wrapper:-unset}, not an sccache"
+              exit 0
+              ;;
+          esac
+          # The wrapper refuses flag invocations when this run has no trusted credential
+          # (every PR run): that is "not in use", reported below, not a failure of this
+          # step. The query is bounded so a server that stops answering on the default
+          # port cannot hang the job; `timeout` is coreutils', and a host without it
+          # queries unbounded rather than losing the stats. --show-stats starts no server
+          # and prints no secret: counts plus the cache location (scheme, bucket name,
+          # prefix). An all-zero table means no server was up on the default port when
+          # this ran — the wrapper's server idles out after ten minutes, sccache's default.
+          # This job's only host Rust compile is `deny`'s xtask; this step says whether
+          # the cache is configured and credentialed at all.
+          query() {
+            if command -v timeout >/dev/null 2>&1; then
+              timeout 30 "$wrapper" --show-stats 2>&1
+            else
+              "$wrapper" --show-stats 2>&1
+            fi
+          }
+          if stats="$(query)"; then
+            printf '%s\n' "$stats"
+          else
+            echo "sccache not in use: the wrapper did not answer the stats query: ${stats:-no output}"
+          fi
+          exit 0
+
+
   # Android: the generated tree Gradle compiles against, then Gradle's lint, build and unit
-  # tests. Each Gradle step is its own recipe so a failure names the stage. They run inside
+  # tests, all in one Gradle invocation. Each of the three used to be its own recipe and its
+  # own `./gradlew` run, so a failure named the stage; the cost was Gradle re-running its
+  # ~3-minute configuration for each one. The combined `ci` recipe configures once, and
+  # `--continue` keeps every task's own name in the output when one fails. They run inside
   # `devenv --profile ci-android shell` for the Android SDK, the NDK and Java: the build
   # toolchain, without Android Studio, the emulator or a system image.
   #
-  # With no Android platform project (auspex today) the job realises nothing: the generate step
-  # decides to skip in plain bash, before any `devenv` command, and the three loops after it
-  # match no directory, so no step evaluates or enters a shell. The job fetches the checkout and
-  # nothing else.
+  # Gradle is configured with `-Xmx2048m` (JVM heap). Measured on the runners rather than
+  # estimated: the job ran on luna, the tightest cap at 3 GiB, and its CI slice peaked at
+  # 2.69 GB with no OOM kill in the kernel log or the cgroup's memory.events. It stays on the
+  # generic `nix` label.
   #
-  # Gradle is configured with `-Xmx2048m` (JVM heap). Measured on the template's runners rather
-  # than estimated: on the tightest cap, 3 GiB, the job's CI slice peaked at 2.69 GB with no OOM
-  # kill. It stays on the generic `nix` label.
+  # A pull request skips the job when the app's Android inputs are unchanged or both trees
+  # lack an Android platform. Products do not build the template-only Android skeleton.
   ci-android:
+    needs: [ci-deps, ci-changes]
+    if: >-
+      ${{ !cancelled() &&
+      ((github.event_name == 'push' && needs.ci-deps.result == 'success') ||
+      (github.event_name == 'pull_request' && needs.ci-deps.result == 'skipped' &&
+      (needs.ci-changes.result != 'success' || needs.ci-changes.outputs.android != 'skip'))) }}
     runs-on: nix
 
     steps:
@@ -158,14 +318,25 @@ jobs:
       # The generated tree — Kotlin bindings, the four ABIs' native libraries, the C header,
       # the localized resources — built as a derivation and copied in, rather than generated on
       # the host. Cross-compiling four ABIs is the most expensive thing this pipeline does
-      # outside a Gradle build, and on a host step it is cold every time because the checkout
-      # dies with the task; as a derivation it is built once per commit and substituted from
-      # the binary cache everywhere else.
+      # outside a Gradle build (2m56s cold against 2.8s warm at two cores), and on a host step
+      # it is cold every time because the checkout dies with the task; as a derivation it is
+      # built once per commit and substituted from ncps everywhere else.
       #
-      # Every app with an Android project, discovered rather than listed, because `gates.toml`
-      # claims these gates for `apps/*`, not for one app. `gates.rs` reads `$app` as a wildcard,
-      # so the loop is what makes the claim checkable.
+      # `--no-preserve=mode` is load-bearing rather than tidy: store paths are read-only, and a
+      # plain `cp -r` carries 444 into the checkout, where the next `boltffi pack` or Gradle task
+      # that rewrites a generated file fails on a permission error that names neither the copy
+      # nor the reason.
+      # Every app with an Android project, discovered rather than listed — the shape the
+      # pipeline had before and lost, which matters because `gates.toml` claims these gates for
+      # `apps/*`, not for one app. A product with a second app inherits a manifest that says its
+      # Android gates run, and a hardcoded path here is how that claim quietly stops being true.
+      # `gates.rs` reads `$app` as a wildcard, so the loop is what makes the claim checkable.
       - name: android generate
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          # Only the fallback path below reads this (the derivation takes the ABI set as an
+          # argument instead); it keeps a host-side generate-android arm64-only on PRs.
+          BOLTFFI_ANDROID_ARCHITECTURES: ${{ github.event_name == 'pull_request' && 'arm64' || '' }}
         run: |
           set -euo pipefail
           # A TUI-only product has no Android derivation. The later platform loops are empty.
@@ -174,16 +345,23 @@ jobs:
             echo 'No Android platforms; skipping Android generation.'
             exit 0
           fi
-          # `devenv build` prints JSON — {"outputs.ci-android-generated": "/nix/store/…"} — so
-          # the path is read by key rather than pattern-matched out of the stream.
-          GEN="$(devenv build outputs.ci-android-generated | jq -r '."outputs.ci-android-generated"')"
+          # The generated tree (PR: arm64 only). `devenv build` prints JSON keyed by output name
+          # (progress goes to stderr), so the path is read by key from a temp file; the output names
+          # stay literal so the gates check (tools/xtask/src/gates.rs) can see this step builds them.
+          build_result="$(mktemp)"
+          trap 'rm -f "$build_result"' EXIT
+          if [ "$CI_EVENT" = "pull_request" ]; then
+            devenv build outputs.ci-android-generated-pr > "$build_result"
+            GEN="$(jq -r '."outputs.ci-android-generated-pr"' "$build_result")"
+          else
+            devenv build outputs.ci-android-generated > "$build_result"
+            GEN="$(jq -r '."outputs.ci-android-generated"' "$build_result")"
+          fi
           test -n "$GEN" && test "$GEN" != null
           for project in apps/*/platforms/android; do
             [ -d "$project" ] || continue
             app="${project#apps/}"; app="${app%%/*}"
-            # The derivation covers the apps `nix/ci.nix` builds, and its tree is a store hit.
-            # Any other app is generated here, which is slower and still correct; the
-            # alternative is an app whose bindings nothing produces.
+            # Fall back to the same generation recipe for an app missing from the derivation.
             if [ -d "$GEN/$project/generated" ]; then
               mkdir -p "$project/generated"
               # `--no-preserve=mode` is load-bearing rather than tidy: store paths are read-only,
@@ -196,29 +374,32 @@ jobs:
             fi
           done
 
-      - name: android lint
+      # Gradle dependency replay stays offline after the first build. Without an Android
+      # app there is no dependency set or Gradle invocation.
+      - name: android gradle deps
+        id: gradledeps
+        run: |
+          set -euo pipefail
+          projects=(apps/*/platforms/android)
+          if [ ! -d "${projects[0]}" ]; then
+            echo 'No Android platforms; no Gradle dependency set.'
+            exit 0
+          fi
+          build_result="$(mktemp)"
+          trap 'rm -f "$build_result"' EXIT
+          devenv build outputs.gradle-deps outputs.gradle-deps-replay > "$build_result"
+          REPLAY="$(jq -r '."outputs.gradle-deps-replay"' "$build_result")"
+          test -n "$REPLAY" && test "$REPLAY" != null
+          echo "replay=$REPLAY" >> "$GITHUB_OUTPUT"
+
+      - name: android gradle
+        env:
+          GRADLE_REPLAY: ${{ steps.gradledeps.outputs.replay }}
         run: |
           set -euo pipefail
           for project in apps/*/platforms/android; do
             [ -d "$project" ] || continue
             app="${project#apps/}"; app="${app%%/*}"
-            devenv --profile ci-android shell -- just "apps/$app/platforms/android/check"
+            devenv --profile ci-android shell -- ${GRADLE_REPLAY:+"$GRADLE_REPLAY"} just "apps/$app/platforms/android/ci"
           done
 
-      - name: android build
-        run: |
-          set -euo pipefail
-          for project in apps/*/platforms/android; do
-            [ -d "$project" ] || continue
-            app="${project#apps/}"; app="${app%%/*}"
-            devenv --profile ci-android shell -- just "apps/$app/platforms/android/build"
-          done
-
-      - name: android test
-        run: |
-          set -euo pipefail
-          for project in apps/*/platforms/android; do
-            [ -d "$project" ] || continue
-            app="${project#apps/}"; app="${app%%/*}"
-            devenv --profile ci-android shell -- just "apps/$app/platforms/android/test"
-          done

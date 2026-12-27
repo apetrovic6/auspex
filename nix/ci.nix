@@ -1,9 +1,8 @@
 # The CI pipeline, consumed from the pipeline library.
 #
 # This module is now a thin wrapper: `mkPipeline` (nix/pipeline/pipeline.nix) owns the
-# crane layering and the stage definitions, and this file supplies the template's own
-# source, toolchain and the one template-only stage (`ci-cli-check`, which is an extraStage
-# here, not a built-in library stage, per amendment B).
+# crane layering and the stage definitions. This module supplies auspex's source,
+# toolchain and additional stages.
 #
 # The library returns plain derivations; devenv is only one consumer (`outputs` below).
 {
@@ -148,8 +147,10 @@ in
             exec "$@"
           ' in_profile "$(${pkgs.coreutils}/bin/readlink -f ${lib.getExe pkgs.just})" "$@" </dev/null
       }
+      echo '== shared dependency layers'
+      devenv build outputs.ci-deps
       echo '== derivation stages'
-      devenv build outputs.ci-pure ${lib.optionalString hasAndroid "outputs.ci-android-generated"}
+      devenv build outputs.ci-pure-check outputs.ci-pure-test outputs.ci-vm
       # Already proved by entering this task's shell; kept so the list stays the workflow's.
       echo '== developer shell evaluates'
       devenv eval shell.drvPath
@@ -166,32 +167,32 @@ in
       in_profile ci-impure just deny
       echo '== cross check'
       in_profile ci-impure just cross::check
-      echo '== android generated tree'
       ${lib.optionalString hasAndroid ''
+        echo '== android generated tree'
         gen=$(devenv build outputs.ci-android-generated \
-          | ${lib.getExe pkgs.jq} -r '."outputs.ci-android-generated"')
-      ''}
-      ${lib.optionalString (!hasAndroid) ''
-        echo 'No Android platforms; skipping Android generation.'
-      ''}
-      for project in apps/*/platforms/android; do
-        [ -d "$project" ] || continue
-        app="''${project#apps/}"; app="''${app%%/*}"
-        if [ -d "$gen/$project/generated" ]; then
-          mkdir -p "$project/generated"
-          cp -r --no-preserve=mode,ownership "$gen/$project/generated/." "$project/generated/"
-        else
-          in_profile ci-android just "apps/$app/generate-android"
-        fi
-      done
-      for recipe in check build test; do
-        echo "== android $recipe"
+          | ${lib.getExe pkgs.jq} -er '."outputs.ci-android-generated"')
         for project in apps/*/platforms/android; do
           [ -d "$project" ] || continue
           app="''${project#apps/}"; app="''${app%%/*}"
-          in_profile ci-android just "apps/$app/platforms/android/$recipe"
+          if [ -d "$gen/$project/generated" ]; then
+            mkdir -p "$project/generated"
+            cp -r --no-preserve=mode,ownership "$gen/$project/generated/." "$project/generated/"
+          else
+            in_profile ci-android just "apps/$app/generate-android"
+          fi
         done
-      done
+        echo '== android gradle'
+        replay=$(devenv build outputs.gradle-deps outputs.gradle-deps-replay \
+          | ${lib.getExe pkgs.jq} -er '."outputs.gradle-deps-replay"')
+        for project in apps/*/platforms/android; do
+          [ -d "$project" ] || continue
+          app="''${project#apps/}"; app="''${app%%/*}"
+          in_profile ci-android "$replay" just "apps/$app/platforms/android/ci"
+        done
+      ''}
+      ${lib.optionalString (!hasAndroid) ''
+        echo 'No Android platforms; skipping Android generation and Gradle.'
+      ''}
     '';
   };
 }
