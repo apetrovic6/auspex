@@ -1,4 +1,8 @@
-{ pkgs, lib, system }:
+{
+  pkgs,
+  lib,
+  system,
+}:
 {
   releaseOverrides.auspex-tui = import ./package.nix { inherit pkgs; };
   # auspex-effects launches git through prlimit on Linux.

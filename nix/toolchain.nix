@@ -14,7 +14,12 @@
 # target list is the one input that differs between a template with a web shell and Android
 # and a product without them — so building the layer with the full list made it a different
 # derivation in every product whose app set differed, over the same snapshot (RT-76).
-{ pkgs, lib, rust-overlay, hostOnly ? false }:
+{
+  pkgs,
+  lib,
+  rust-overlay,
+  hostOnly ? false,
+}:
 let
   versions = import ./versions.nix;
   discovery = import ./pipeline/discovery.nix { inherit lib; } ../.;

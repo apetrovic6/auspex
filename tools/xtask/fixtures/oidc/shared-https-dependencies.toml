@@ -1,0 +1,29 @@
+# Shared HTTPS and base64 stack for `crates/oidc` (ADR 0027) and `crates/accounts` (ADR 0031).
+#
+# Restored by `add-auth-oidc` / `add-auth-accounts` when absent (for example in a `--no-service`
+# product, where `cli new` pruned unused workspace entries). Each choice has a reason that is not
+# visible from its feature list:
+#
+# - There is NO `reqwest` here, on purpose. Its TLS features are unified across one cargo build,
+#   and `opentelemetry-otlp` builds a blocking `reqwest` client inside `crates/telemetry`: any TLS
+#   feature a crate asked of `reqwest` reached that client too. Without a default provider it panics
+#   at construction; with one it verifies against the platform trust store, which the `FROM scratch`
+#   image does not have, so it fails to build there. HTTPS here is `hyper-util` + `hyper-rustls`
+#   over an explicit config, and `reqwest`'s own features are left exactly as they were.
+# - `rustls` on `aws-lc-rs`: one crypto provider for the JWT signature and the TLS handshake, named
+#   explicitly (`builder_with_provider`, never `ClientConfig::builder()`, which panics when `sqlx`'s
+#   `ring` is compiled in beside it).
+# - `webpki-roots` is the explicit root store the image needs (no CA bundle), compiled in.
+# - `hyper-rustls` takes no provider feature and no root feature: the config is passed whole.
+# - `base64` without its default `simd-unsafe` feature (unsafe SIMD engines, new in 0.23): every use
+#   is a short token or cookie through the scalar `general_purpose` engines, which never reach that
+#   code. `reqwest`, `lettre` and `hyper-util` ask for the defaults, so it is back in any build that
+#   compiles them; this keeps it out of the rest rather than out of every binary.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+webpki-roots = "1.0.10"
+hyper = { version = "1", default-features = false }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+url = "2"
+base64 = { version = "0.23", default-features = false, features = ["std"] }

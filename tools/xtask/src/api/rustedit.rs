@@ -464,6 +464,70 @@ pub fn apply(source: &str, edits: &[Edit<'_>]) -> Result<String> {
     Ok(out)
 }
 
+/// The byte range of the item whose header contains `signature` (`"fn name("`): from the first
+/// of the `///` and `#[..]` lines directly above it to the end of the line its body closes on.
+///
+/// Found by name and by brace depth rather than by its text, so it is the same item whether
+/// rustfmt has laid the file out or not. The depth skips string literals (with their escapes),
+/// so `"{message}"` in a body is not a brace; raw strings and character literals are not read,
+/// and an item that uses them to hold an unbalanced brace is not one this can find the end of.
+///
+/// # Errors
+///
+/// When `signature` appears other than exactly once, or the body never closes.
+pub fn item_span(source: &str, signature: &str) -> Result<std::ops::Range<usize>> {
+    let at = match source.matches(signature).count() {
+        1 => source.find(signature).unwrap_or_default(),
+        0 => bail!("no item `{signature}..`"),
+        n => bail!("{n} items match `{signature}..`, so the item is ambiguous"),
+    };
+    let mut start = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    while start > 0 {
+        let above = source[..start - 1]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        let line = source[above..start - 1].trim_start();
+        if line.starts_with("///") || line.starts_with("#[") {
+            start = above;
+        } else {
+            break;
+        }
+    }
+    let Some(open) = source[at..].find('{').map(|offset| at + offset) else {
+        bail!("`{signature}..` has no body");
+    };
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, character) in source[open..].char_indices() {
+        if in_string {
+            match (escaped, character) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match character {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let close = open + offset;
+                    let end = source[close..]
+                        .find('\n')
+                        .map_or(source.len(), |newline| close + newline + 1);
+                    return Ok(start..end);
+                }
+            }
+            _ => {}
+        }
+    }
+    bail!("the body of `{signature}..` never closes")
+}
+
 /// Quote an anchor back at the reader, indented so it is obviously quoted text.
 fn indent(text: &str) -> String {
     text.lines()
@@ -945,5 +1009,21 @@ mod tests {
         )
         .expect_err("a comment is not a const");
         assert!(error.to_string().contains("const PROTECTED:"), "{error}");
+    }
+
+    #[test]
+    fn an_item_spans_its_docs_attributes_and_body_whatever_its_strings_hold() {
+        let source = "use x;\n\n/// Docs.\n/// More.\n#[test]\nfn one() {\n    let s = \"{ \\\" }\";\n    if s.is_empty() {\n        assert!(true, \"{s}\");\n    }\n}\n\nfn two() {}\n";
+        let span = item_span(source, "fn one(").expect("one item");
+        assert_eq!(
+            &source[span],
+            "/// Docs.\n/// More.\n#[test]\nfn one() {\n    let s = \"{ \\\" }\";\n    if s.is_empty() {\n        assert!(true, \"{s}\");\n    }\n}\n"
+        );
+        assert!(item_span(source, "fn three(").is_err(), "no such item");
+        assert!(
+            item_span("fn a() {}\nfn a() {}\n", "fn a(").is_err(),
+            "ambiguous"
+        );
+        assert!(item_span("fn a() {\n", "fn a(").is_err(), "never closes");
     }
 }

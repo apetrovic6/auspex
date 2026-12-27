@@ -83,6 +83,77 @@ pub fn check(root: &Path, checked: &mut usize, problems: &mut Vec<String>) -> Re
     Ok(())
 }
 
+/// `wasm-bindgen` in Cargo.lock must match the `wasm-bindgen-cli` the web build pins (RT-153).
+///
+/// trunk runs the CLI over the crate's output, and a newer CLI refuses an older crate, so the
+/// two move together. `nix/web.nix` and `nix/pipeline/pipeline.nix` each carry the versioned
+/// alias (`wasm-bindgen-cli_0_2_129`); either one that disagrees with the lock is a problem.
+///
+/// # Errors
+///
+/// Returns an error only if a `Cargo.lock` that exists cannot be read or parsed. A product
+/// without a `wasm-bindgen` crate has no web shell and nothing to compare.
+pub fn check_wasm_bindgen_cli(
+    root: &Path,
+    checked: &mut usize,
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    let Some(crate_version) = cargo_package_version(root, "wasm-bindgen")? else {
+        // No web shell: no `wasm-bindgen` crate, and nothing to compare the CLI against.
+        *checked += 1;
+        return Ok(());
+    };
+    for file in ["nix/web.nix", "nix/pipeline/pipeline.nix"] {
+        *checked += 1;
+        let path = root.join(file);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(cli) = wasm_bindgen_cli_version(&text) else {
+            continue;
+        };
+        if cli != crate_version {
+            problems.push(format!(
+                "{file} pins {cli} but Cargo.lock locks wasm-bindgen {crate_version}: the \
+                 `wasm-bindgen-cli` alias moves with the crate, so `cargo update -p \
+                 wasm-bindgen` must also change it here"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `wasm-bindgen` crate version a `Cargo.lock` resolves, if it locks it at all.
+fn cargo_package_version(root: &Path, name: &str) -> Result<Option<String>> {
+    let path = root.join("Cargo.lock");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path).context("reading Cargo.lock")?;
+    let lock: toml::Table = toml::from_str(&text).context("parsing Cargo.lock")?;
+    Ok(lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|package| package.get("name").and_then(toml::Value::as_str) == Some(name))
+        .and_then(|package| package.get("version").and_then(toml::Value::as_str))
+        .map(ToOwned::to_owned))
+}
+
+/// The version a nix file pins as `wasm-bindgen-cli_<x_y_z>`, with underscores turned back
+/// into dots: `wasm-bindgen-cli_0_2_129` → `0.2.129`.
+fn wasm_bindgen_cli_version(text: &str) -> Option<String> {
+    let prefix = "wasm-bindgen-cli_";
+    let version = text
+        .find(prefix)
+        .map(|start| &text[start + prefix.len()..])?
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '_')
+        .collect::<String>();
+    (!version.is_empty()).then(|| version.replace('_', "."))
+}
+
 fn read_lock(path: &Path) -> Result<Value> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -254,5 +325,70 @@ mod tests {
                 .any(|p| p.contains("nixpkgs is locked at two")),
             "the root's node mapping must be followed, got: {problems:?}"
         );
+    }
+
+    fn wasm_bindgen_lock(version: &str) -> String {
+        format!(
+            "version = 4\n\n[[package]]\nname = \"wasm-bindgen\"\nversion = \"{version}\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        )
+    }
+
+    fn wasm_bindgen_repo(lock: &str, web: &str, pipeline: &str) -> TempDir {
+        let dir = TempDir::new().expect("a temp dir");
+        std::fs::create_dir_all(dir.path().join("nix/pipeline")).expect("mkdir nix/pipeline");
+        std::fs::write(dir.path().join("Cargo.lock"), lock).expect("write Cargo.lock");
+        std::fs::write(dir.path().join("nix/web.nix"), web).expect("write web.nix");
+        std::fs::write(dir.path().join("nix/pipeline/pipeline.nix"), pipeline)
+            .expect("write pipeline.nix");
+        dir
+    }
+
+    fn wasm_bindgen_problems(dir: &Path) -> Vec<String> {
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        check_wasm_bindgen_cli(dir, &mut checked, &mut problems).expect("the fixture parses");
+        problems
+    }
+
+    #[test]
+    fn a_wasm_bindgen_cli_that_matches_the_lock_is_silent() {
+        let dir = wasm_bindgen_repo(
+            &wasm_bindgen_lock("0.2.129"),
+            "  wasm-bindgen-cli_0_2_129\n",
+            "  wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_129;\n",
+        );
+        assert_eq!(wasm_bindgen_problems(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_wasm_bindgen_cli_that_drifted_from_the_lock_is_reported() {
+        let dir = wasm_bindgen_repo(
+            &wasm_bindgen_lock("0.2.126"),
+            "  wasm-bindgen-cli_0_2_129\n",
+            "  wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_129;\n",
+        );
+        let problems = wasm_bindgen_problems(dir.path());
+        assert_eq!(problems.len(), 2, "{problems:#?}");
+        for (problem, file) in [
+            (&problems[0], "nix/web.nix"),
+            (&problems[1], "nix/pipeline/pipeline.nix"),
+        ] {
+            assert!(problem.contains(file), "{problem}");
+            assert!(
+                problem.contains("0.2.129") && problem.contains("0.2.126"),
+                "{problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_product_without_wasm_bindgen_has_no_cli_to_compare() {
+        let dir = TempDir::new().expect("a temp dir");
+        std::fs::create_dir_all(dir.path().join("nix")).expect("mkdir nix");
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 4\n").expect("write");
+        std::fs::write(dir.path().join("nix/web.nix"), "wasm-bindgen-cli_0_2_129\n")
+            .expect("write");
+        assert_eq!(wasm_bindgen_problems(dir.path()), Vec::<String>::new());
     }
 }

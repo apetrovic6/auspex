@@ -102,12 +102,9 @@ gpui-kit = "0.6"
 # was copied from, which nothing would report. Cargo manifests, so a workspace dependency
 # and not versions.toml, which is for numbers two *tools* must agree on (ADR 0005).
 ratatui = "0.30.2"
-# `event-stream` turns the keyboard into a `Stream`, which is what lets it sit in the same
-# `tokio::select!` as the frame timer. Without it the only way to read a key is a blocking
-# poll, and the loop is back to choosing between the keyboard and everything else.
-crossterm = { version = "0.29.0", features = ["event-stream"] }
-# `StreamExt::next` for that stream — the crate ratatui's own async example uses.
-tokio-stream = "0.1.19"
+# No `event-stream`: its reader thread cannot be stopped safely, and `s` has to stop reading the
+# keyboard while ssh has it. The TUI reads keys on a thread of its own (`handoff::TerminalEvents`).
+crossterm = "0.29.0"
 axum = "0.8"
 bytes = "1"
 http = "1"
@@ -151,6 +148,10 @@ tracing = "0.1"
 #   which panics when `sqlx`'s `ring` is compiled in beside it).
 # - `webpki-roots` is the explicit root store the image and the shells need (no CA bundle), compiled in.
 # - `hyper-rustls` takes no provider feature and no root feature: the config is passed whole.
+# - `base64` without its default `simd-unsafe` feature (unsafe SIMD engines, new in 0.23): every use
+#   is a short token or cookie through the scalar `general_purpose` engines, which never reach that
+#   code. `reqwest`, `lettre` and `hyper-util` ask for the defaults, so it is back in any build that
+#   compiles them; this keeps it out of the rest rather than out of every binary.
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 webpki-roots = "1.0.10"
 hyper = { version = "1", default-features = false }
@@ -158,7 +159,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
 url = "2"
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 # The native login stack (the client crate's `login` feature, ADR 0028). `oauth2` on
 # `default-features = false` so NO HTTP client arrives with it: the crate ships a reqwest client
 # behind its default features, and the login module supplies its own `AsyncHttpClient` on the shared

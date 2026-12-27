@@ -13,7 +13,8 @@
   lib,
   config,
   ...
-}: let
+}:
+let
   libraries = with pkgs; [
     openssl
     zstd
@@ -29,9 +30,10 @@
     libxcb
     libxkbfile
   ];
-in {
+in
+{
   config = lib.mkIf config.toolset.desktop {
-    packages = libraries ++ [pkgs.pkg-config];
+    packages = libraries ++ [ pkgs.pkg-config ];
 
     env.LD_LIBRARY_PATH = lib.makeLibraryPath libraries;
   };

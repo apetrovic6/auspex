@@ -1,0 +1,8 @@
+<p>{{verify_intro}}</p>
+{{error}}
+<form method="post" action="/auth/verify-email">
+<input type="hidden" name="token" value="{{token}}">
+<label for="verify-password">{{password}}</label>
+<input id="verify-password" name="password" type="password" autocomplete="current-password" required aria-invalid="{{invalid}}" aria-describedby="{{described}}">
+<button type="submit">{{verify_button}}</button>
+</form>

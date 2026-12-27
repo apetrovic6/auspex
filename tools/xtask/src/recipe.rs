@@ -1,4 +1,4 @@
-//! Generator-written product history ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0030-products-update-by-regenerating-and-merging.md)).
+//! Generator-written product history ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0030-products-update-by-regenerating-and-merging.md)).
 //!
 //! Kept in xtask's library, which the CLI depends on: products retain `tools/xtask`
 //! but strip `tools/cli`. A library target shares the format without another crate.
@@ -10,7 +10,7 @@
 //!
 //! Recorded: CLI `add` (all six crate archetypes and both native platforms),
 //! `add-shell`, `add-client`, `rename app`, `rename org`; xtask `add-auth-oidc`,
-//! `add-database`, `new-migration`, `new-feature`, `new-domain`, `new-rpc`.
+//! `add-auth-accounts`, `add-database`, `new-migration`, `new-feature`, `new-domain`, `new-rpc`.
 //! There is no separate CLI `add-platform`.
 //! Excluded: checks (`check`, `check-*`, gates), `deny`, `advisory-pr`, and `version`
 //! inspect/maintain the repository, not scaffolds; `new-adr` writes prose; `init`
@@ -58,6 +58,8 @@ pub struct New {
     pub app: String,
     pub org: String,
     pub drop_example: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_service: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -256,6 +258,7 @@ mod tests {
             app: "counter".into(),
             org: "io.example".into(),
             drop_example: false,
+            no_service: false,
         }
     }
 

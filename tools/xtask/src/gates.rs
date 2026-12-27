@@ -28,7 +28,7 @@
 //! the `just` wherever it is on the line. A `devenv build
 //! outputs.ci-<stage>` step invokes nothing at all — the stage runs cargo, or buf, or trunk —
 //! so `DERIVATION_GATES` is what connects it to the recipes it stands in for, and a stage with
-//! no entry there is a gate nobody runs. ADR 0022 records the manifest; [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/28bc0e2f5c6c18ef6b26530dd379c38680c6468e/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) records why
+//! no entry there is a gate nobody runs. ADR 0022 records the manifest; [ADR 0024](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0024-the-pipeline-is-derivations-and-a-shell.md) records why
 //! one kind of step is a derivation.
 //!
 //! ## Why the graph is parsed rather than asked for
@@ -114,54 +114,110 @@ const CI_WORKFLOWS: &[&str] = &[
 /// An empty list means the stage corresponds to no recipe — `ci-xtask-check` runs
 /// `cargo xtask check`, which no `just` recipe wraps.
 const DERIVATION_GATES: &[(&str, &[&str])] = &[
-    // The aggregate. `ci-pure` is one derivation the workflow builds with one step; it
-    // depends on every pure stage, so it stands in for all of their recipes at once.
-    // (`ci-trunk-build` and `ci-xtask-check` were empty entries before the aggregate, so
-    // they contribute nothing here.)
+    // The pure check aggregate (`outputs.ci-pure-check`), built by `ci-pure-check` in parallel
+    // with `ci-pure-test` (RT-159). (`ci-trunk-build`, `ci-xtask-check`, `ci-cli-check` and
+    // service packaging/validation wrap no `just` recipe, so they contribute nothing here.)
+    (
+        "ci-pure-check",
+        &[
+            "rust::fmt-check",
+            "rust::clippy",
+            "proto::check",
+            "i18n::check-data",
+            "typos",
+            "taplo",
+            "nixfmt",
+        ],
+    ),
+    // The pure build-and-test aggregate (`outputs.ci-pure-test`), built by `ci-pure-test`:
+    // covers the workspace `ci-build` → `ci-test` chain.
+    ("ci-pure-test", &["rust::build", "rust::test"]),
+    // auspex builds the union of both aggregates, plus its documentation stage.
     (
         "ci-pure",
         &[
             "rust::fmt-check",
             "rust::clippy",
-            "rust::build",
-            "rust::test",
             "proto::check",
             "i18n::check-data",
-            "check-archetypes",
             "typos",
             "taplo",
+            "nixfmt",
+            "rust::build",
+            "rust::test",
             "doc",
         ],
     ),
+    // The archetypes stage, split into its own job: `outputs.ci-archetypes` still covers
+    // `check-archetypes`, just no longer through the ci-pure aggregate.
+    ("ci-archetypes", &["check-archetypes"]),
+    // The NixOS VM tests, split into their own job (nix-kvm): `outputs.ci-vm` covers no
+    // `just` recipe — each test is a `runNixOSTest` derivation derived from a service's package
+    // and image, which no recipe wraps. The entry exists so the reverse check accepts the
+    // ci-vm job's `devenv build outputs.ci-vm` step, as `ci-deps` does for the layers.
+    ("ci-vm", &[]),
     // Empty because the coverage claim comes from the workflow's loop instead, which runs
     // `just "apps/$app/generate-android"` for every app — the derivation's tree where it built
     // one, the recipe where it did not. `apps/*/generate-android` is therefore claimed by a
     // step that really does reach every app, rather than by a stage that reaches one.
+    // `-pr` is the arm64-only PR variant of the same generated tree, so it carries the same
+    // (empty) claim.
     ("ci-android-generated", &[]),
+    ("ci-android-generated-pr", &[]),
+    // The Android Gradle/Maven dependency set and its replay wrapper, built by the ci-android
+    // generate step and used by its Gradle steps to resolve offline. They cover no recipe.
+    ("gradle-deps", &[]),
+    ("gradle-deps-replay", &[]),
+    // The shared dependency layers (depsL0/depsL1) as one aggregate, built by the first
+    // ci-deps workflow job. It covers no recipe — it exists so the jobs that consume the layers
+    // can substitute them after a layer change.
+    ("ci-deps", &[]),
 ];
 
-/// [`DERIVATION_GATES`], minus stages absent from this repository's pipeline.
+/// [`DERIVATION_GATES`], minus the stages this tree's pipeline does not have.
 ///
-/// `check-archetypes` is a template-only stage (stripped from a product's `nix/ci.nix` along
-/// with its recipe and its gate entry), so a product's `ci-pure` must not claim it: the mapping
-/// is checked against the recipe graph, and in a product that recipe is not there.
+/// The two android stages exist only when an app carries an Android platform. `ci-archetypes`
+/// is template-only: `cli new` strips its stage from `nix/ci.nix`, its recipe and its gate entry,
+/// and its workflow job, so a product drops the whole stage — keeping it would make the "no
+/// workflow builds `outputs.ci-archetypes`" finding fire on a job the product never had.
 fn derivation_gates(root: &Path) -> Vec<(&'static str, Vec<&'static str>)> {
     let is_product = repo::is_product(root);
+    let auspex_pipeline = root.join("nix/auspex/stages.nix").is_file();
     // Mirror discovery.nix: immediate apps with an existing platforms/android path.
     let has_android = repo::expand(root, "apps/*")
         .iter()
         .any(|app| app.is_dir() && app.join("platforms/android").exists());
     DERIVATION_GATES
         .iter()
-        .filter(|(stage, _)| *stage != "ci-android-generated" || has_android)
-        .map(|(stage, gates)| {
-            let gates = gates
-                .iter()
-                .copied()
-                .filter(|gate| !(is_product && *stage == "ci-pure" && *gate == "check-archetypes"))
-                .collect();
-            (*stage, gates)
+        .filter(|(stage, _)| {
+            // The two android stages exist only when an app carries an Android platform.
+            // `ci-archetypes` is template-only: a product's nix/ci.nix is stripped of the
+            // stage and its workflow has no job that builds it, so the "no workflow builds
+            // outputs.ci-archetypes" finding would be a false positive there.
+            (!matches!(
+                *stage,
+                "ci-android-generated"
+                    | "ci-android-generated-pr"
+                    | "gradle-deps"
+                    | "gradle-deps-replay"
+            ) || has_android)
+                && !(is_product && *stage == "ci-archetypes")
+                && if auspex_pipeline {
+                    !matches!(
+                        *stage,
+                        "ci-pure-check"
+                            | "ci-pure-test"
+                            | "ci-vm"
+                            | "ci-deps"
+                            | "ci-android-generated-pr"
+                            | "gradle-deps"
+                            | "gradle-deps-replay"
+                    )
+                } else {
+                    *stage != "ci-pure"
+                }
         })
+        .map(|(stage, gates)| (*stage, gates.to_vec()))
         .collect()
 }
 
@@ -1080,12 +1136,11 @@ fn interpolate(target: &str, env: &BTreeMap<String, String>) -> String {
 /// it on purpose: running it makes the check depend on the host — `_platforms` answers
 /// differently on a Mac — and running `just` from inside `cargo xtask check` for any reason
 /// at all is the slippery slope the module documentation refuses to start down.
-fn recipe_output(graph: &Graph, file: usize, name: &str) -> Vec<String> {
-    let Some(recipe) = graph.files[file].recipe(name) else {
-        return Vec::new();
-    };
+fn recipe_output(graph: &Graph, file: usize, name: &str) -> Option<Vec<String>> {
+    let recipe = graph.files[file].recipe(name)?;
     let dir = &graph.files[file].dir;
     let mut out = Vec::new();
+    let mut recognized = false;
     let dirname = recipe
         .body
         .iter()
@@ -1097,6 +1152,7 @@ fn recipe_output(graph: &Graph, file: usize, name: &str) -> Vec<String> {
                 if !token.contains('*') {
                     continue;
                 }
+                recognized = true;
                 let pattern = if dir.is_empty() {
                     token
                 } else {
@@ -1122,7 +1178,7 @@ fn recipe_output(graph: &Graph, file: usize, name: &str) -> Vec<String> {
     }
     out.sort();
     out.dedup();
-    out
+    recognized.then_some(out)
 }
 
 /// Bind one `for VAR in <sources>` loop, having resolved each source.
@@ -1156,8 +1212,9 @@ fn bind_loop(
                 .skip_while(|word| *word != "just")
                 .nth(1)
                 .unwrap_or_default();
-            let found = recipe_output(graph, file, printed);
-            if found.is_empty() {
+            if let Some(found) = recipe_output(graph, file, printed) {
+                expansions.extend(found);
+            } else {
                 problems.push(format!(
                     "{}: a loop `for {var} in {source}` whose contents xtask cannot see. The \
                      gate graph stops here, so nothing further is known to run. Teach \
@@ -1165,7 +1222,6 @@ fn bind_loop(
                     graph.files[file].display
                 ));
             }
-            expansions.extend(found);
             continue;
         }
         if let Some(key) = source
@@ -1546,13 +1602,17 @@ fn nix_workflow(root: &Path, workflow_path: &str, problems: &mut Vec<String>) ->
 
         for script_line in script.lines() {
             // `devenv build outputs.ci-<stage>` — strip `outputs.` only,
-            // keeping `ci-<stage>` to match DERIVATION_GATES keys.
+            // keeping `ci-<stage>` to match DERIVATION_GATES keys. An attribute below a stage
+            // (`devenv eval outputs.ci-archetypes.lockDrift`) names that stage: no stage name has
+            // a dot in it.
             for part in script_line.split_whitespace() {
                 if let Some(stage) = part.strip_prefix("outputs.") {
+                    let stage = stage.trim_matches(['\'', '"']);
+                    let stage = stage.split_once('.').map_or(stage, |(stage, _)| stage);
                     derivations
                         .entry(job.clone())
                         .or_default()
-                        .insert(stage.trim_matches(['\'', '"']).to_string());
+                        .insert(stage.to_string());
                 }
             }
 
@@ -1640,6 +1700,8 @@ fn nix_ci_reach(
             ));
         }
     }
+
+    require_built_stages_known(root, &built, checked, problems);
 
     // Every gate a stage claims to cover must still be a recipe, and must be claimed by an
     // entry — so a rename shows up as a stale mapping rather than as a silently smaller
@@ -1745,6 +1807,40 @@ fn nix_ci_reach(
         }
     }
     job_reach
+}
+
+/// The reverse of the stage check in [`nix_ci_reach`]: every derivation a workflow builds must
+/// be a stage this tree's mapping knows about. A template-only stage a product strips would
+/// otherwise pass the forward check while its `devenv build outputs.<stage>` step fails with a
+/// missing attribute; this direction is what catches the step surviving `cli new`.
+///
+/// "Knows about" means the stage may exist in this tree, not that it does: only the
+/// template-only `ci-archetypes` is out of a product. `ci-android-generated` stays known even
+/// without an Android platform, because the `ci-android` job builds it only when
+/// `apps/*/platforms/android` exists (a runtime guard in the step, not a stripped job) — a
+/// product without Android keeps that job, and flagging it was a false positive (the `clean`
+/// archetype, rust-app-template run 653).
+fn require_built_stages_known(
+    root: &Path,
+    built: &BTreeSet<&str>,
+    checked: &mut usize,
+    problems: &mut Vec<String>,
+) {
+    let is_product = repo::is_product(root);
+    for stage in built {
+        *checked += 1;
+        let known = DERIVATION_GATES
+            .iter()
+            .any(|(name, _)| name == stage && !(is_product && *name == "ci-archetypes"));
+        if !known {
+            problems.push(format!(
+                "a workflow builds `outputs.{stage}`, which is not a stage this tree's \
+                 DERIVATION_GATES knows about — a template-only (or otherwise removed) step \
+                 that `cli new` must have stripped. Wrap the job in the template-only markers, \
+                 or add the stage back."
+            ));
+        }
+    }
 }
 
 // --------------------------------------------------------------------------------------
@@ -1993,6 +2089,59 @@ fn list<T: std::fmt::Display>(items: &BTreeSet<T>) -> String {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_module_glob_is_known_but_an_opaque_recipe_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Justfile"),
+            "modules:\n    for f in apps/*/Justfile services/*/Justfile; do dirname \"$f\"; done\n\
+             opaque:\n    some-external-command\n",
+        )
+        .unwrap();
+        let graph = build(root).unwrap();
+        let mut loops = Vec::new();
+        let mut problems = Vec::new();
+        bind_loop(0, &graph, "m in $(just modules)", &mut loops, &mut problems);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(loops[0].1.is_empty(), "no phantom module edges");
+        bind_loop(0, &graph, "m in $(just opaque)", &mut loops, &mut problems);
+        assert_eq!(problems.len(), 1, "unknown output must still be rejected");
+
+        std::fs::create_dir_all(root.join("services/demo")).unwrap();
+        std::fs::write(root.join("services/demo/Justfile"), "check:\n").unwrap();
+        let graph = build(root).unwrap();
+        assert_eq!(
+            recipe_output(&graph, 0, "modules"),
+            Some(vec!["services/demo".to_owned()])
+        );
+    }
+
+    #[test]
+    fn an_attribute_below_a_stage_names_the_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("ci.yaml"),
+            "jobs:\n  ci-x:\n    steps:\n      - name: drift\n        run: |\n          \
+             drift=\"$(devenv eval outputs.ci-x.lockDrift | jq -r '.[][]')\"\n      \
+             - name: build\n        run: devenv build outputs.ci-y\n",
+        )
+        .unwrap();
+        let mut problems = Vec::new();
+        let workflow = nix_workflow(root, "ci.yaml", &mut problems);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            workflow.derivations.get("ci-x"),
+            Some(&BTreeSet::from(["ci-x".to_owned(), "ci-y".to_owned()]))
+        );
+    }
+}
+
+#[cfg(test)]
 mod android_tests {
     use super::*;
 
@@ -2025,6 +2174,60 @@ mod android_tests {
         assert!(
             !android_required(),
             "removing the last platform removes the stage"
+        );
+    }
+
+    #[test]
+    fn archetypes_stage_is_template_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let has_archetypes = || {
+            derivation_gates(root)
+                .iter()
+                .any(|(stage, _)| *stage == "ci-archetypes")
+        };
+        assert!(
+            has_archetypes(),
+            "a template keeps the ci-archetypes stage (no product marker)"
+        );
+        // `repo::is_product` reads the `template.url` marker out of flake.nix.
+        std::fs::write(root.join("flake.nix"), "inputs.template.url = \"…\";\n").unwrap();
+        assert!(
+            !has_archetypes(),
+            "a product drops the ci-archetypes stage, which `cli new` strips"
+        );
+    }
+
+    /// The reverse check knows a stage that may be built even when this tree lacks what it
+    /// builds: a product with no Android platform keeps the `ci-android` job, whose step builds
+    /// `outputs.ci-android-generated` only when an Android project exists (run 653's `clean`
+    /// archetype). Only the template-only stage is unknown to a product.
+    #[test]
+    fn reverse_check_allows_runtime_guarded_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("flake.nix"), "inputs.template.url = \"…\";\n").unwrap();
+        let run = |built: &[&'static str]| {
+            let built: BTreeSet<&str> = built.iter().copied().collect();
+            let (mut checked, mut problems) = (0, Vec::new());
+            require_built_stages_known(root, &built, &mut checked, &mut problems);
+            problems
+        };
+        assert!(
+            run(&[
+                "ci-pure-check",
+                "ci-pure-test",
+                "ci-vm",
+                "ci-android-generated"
+            ])
+            .is_empty(),
+            "a product without Android may still build ci-vm and ci-android-generated behind their guards"
+        );
+        let problems = run(&["ci-archetypes"]);
+        assert_eq!(
+            problems.len(),
+            1,
+            "a product must not build the template-only stage: {problems:?}"
         );
     }
 }

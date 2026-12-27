@@ -14,10 +14,8 @@ use crate::{adr, rename, repo, swift_keywords};
 
 /// Globs the root `Cargo.toml` must always contain.
 ///
-/// Most are unconditional because their directories always exist: `crates/` and `tools/`
-/// ship with a README that keeps the glob valid while empty. Two groups are not:
-/// [`APP_MEMBER_GLOBS`], required only while a Crux app exists, and
-/// [`SERVICE_MEMBER_GLOBS`], required only while `services/` does.
+/// `crates/` and `tools/` always exist. App globs are conditional on a Crux app,
+/// and service globs on `services/` existing; Cargo rejects globs matching nothing.
 /// `pub` rather than module-private because `versions` needs the same set: a version
 /// requirement can sit in any member manifest, and iterating the members is how it finds them
 /// all. (Plain `pub(crate)` here is a clippy error, not a style choice — `redundant_pub_crate`,
@@ -37,6 +35,10 @@ pub const MEMBER_GLOBS: &[&str] = &[
 /// because Cargo refuses a glob matching nothing. `just add crux-app` puts them back.
 const APP_MEMBER_GLOBS: &[&str] = &["apps/*/core", "apps/*/shells/*"];
 
+/// Required in both member lists whenever `services/` exists, even with only its README.
+/// Otherwise an unregistered backend silently escapes the default build.
+const SERVICE_MEMBER_GLOBS: &[&str] = &["services/*"];
+
 /// Globs that may or may not be present.
 ///
 /// `apps/*/app` covers single-crate applications. It cannot ship unconditionally: Cargo
@@ -48,46 +50,9 @@ const APP_MEMBER_GLOBS: &[&str] = &["apps/*/core", "apps/*/shells/*"];
 /// apps will not have. It is in the manifest today because the counter app has one.
 const OPTIONAL_MEMBER_GLOBS: &[&str] = &["apps/*/app", "apps/*/client"];
 
-/// The members of [`MEMBER_GLOBS`] that exist only because `services/` does.
-///
-/// Required whenever the directory is there, and not otherwise. The template ships `services/`
-/// with a README guard so the glob is valid before the first service, but a product with no
-/// backend at all — one that talks to its machines over SSH, say — removes the directory and
-/// the glob together, because Cargo refuses a glob matching nothing. Keying on the directory
-/// rather than on a crate inside it keeps the template's own shape checked exactly as before:
-/// a `services/` holding only its README still needs the glob, and a crate dropped into a
-/// `services/` the manifest does not glob is still reported, rather than silently not being a
-/// workspace member.
-const SERVICE_MEMBER_GLOBS: &[&str] = &["services/*"];
-
 /// Directories whose `*` glob must always match something, guarded by a README.
-///
-/// `services` is conditional, for the reason on [`SERVICE_MEMBER_GLOBS`]: its guard is only
-/// demanded while the directory or its glob exists. See [`category_dirs_have_guards`].
+/// A backend-free product has no `services/` directory or glob.
 const CATEGORY_DIRS: &[&str] = &["crates", "services", "tools"];
-
-/// Whether this tree has a `services/` directory, and therefore needs [`SERVICE_MEMBER_GLOBS`].
-fn has_services_dir(root: &Path) -> bool {
-    root.join("services").is_dir()
-}
-
-/// The `[workspace].members` globs as written, or `None` when the manifest has none.
-fn manifest_member_globs(root: &Path) -> Result<Option<Vec<String>>> {
-    let manifest: toml::Value = toml::from_str(
-        &std::fs::read_to_string(root.join("Cargo.toml")).context("reading Cargo.toml")?,
-    )?;
-    Ok(manifest
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(toml::Value::as_array)
-        .map(|members| {
-            members
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        }))
-}
 
 /// Crates a Crux core must never depend on.
 ///
@@ -176,12 +141,13 @@ pub fn check() -> Result<Report> {
     }
 
     step!(fallible workspace_globs_match_manifest);
-    step!(fallible category_dirs_have_guards);
+    step!(category_dirs_have_guards);
     step!(fallible members_inherit_workspace_lints);
     step!(fallible app_metadata_is_valid);
     step!(platforms_contain_no_crates);
     step!(apps_have_justfiles);
     step!(fallible applications_are_not_publishable);
+    step!(fallible members_say_what_they_are_for);
     step!(fallible cores_stay_domain_level);
     step!(fallible just_module_paths_resolve);
     step!(fallible crate::gates::check);
@@ -201,9 +167,11 @@ pub fn check() -> Result<Report> {
     step!(fallible decision_records_are_numbered);
     step!(fallible template_only_content_is_absent);
     step!(crate::recipe::check);
+    step!(crate::upgrade_notes::check);
     step!(fallible adr_references_do_not_dangle);
     step!(fallible nix_modules_are_reachable);
     step!(fallible crate::locks::check);
+    step!(fallible crate::locks::check_wasm_bindgen_cli);
     step!(config_keys_avoid_the_reserved_file_suffix);
     step!(telemetry_guards_are_bound);
     step!(the_scheduled_checkout_persists_no_credentials);
@@ -256,14 +224,21 @@ fn workspace_globs_match_manifest(
     problems: &mut Vec<String>,
 ) -> Result<()> {
     *checked += 1;
-    let Some(members) = manifest_member_globs(root)? else {
+    let manifest: toml::Value = toml::from_str(
+        &std::fs::read_to_string(root.join("Cargo.toml")).context("reading Cargo.toml")?,
+    )?;
+    let Some(members) = manifest
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(toml::Value::as_array)
+    else {
         problems.push("Cargo.toml: [workspace].members is missing".to_owned());
         return Ok(());
     };
-    let actual: Vec<&str> = members.iter().map(String::as_str).collect();
+    let actual: Vec<&str> = members.iter().filter_map(toml::Value::as_str).collect();
 
     let has_apps = repo::has_crux_apps(root);
-    let has_services = has_services_dir(root);
+    let has_services = root.join("services").is_dir();
     for required in MEMBER_GLOBS {
         if APP_MEMBER_GLOBS.contains(required) && !has_apps {
             continue;
@@ -286,29 +261,36 @@ fn workspace_globs_match_manifest(
             ));
         }
     }
+    let defaults = manifest
+        .get("workspace")
+        .and_then(|w| w.get("default-members"))
+        .and_then(toml::Value::as_array);
+    for glob in SERVICE_MEMBER_GLOBS {
+        if has_services {
+            if !defaults.is_some_and(|items| items.iter().any(|v| v.as_str() == Some(glob))) {
+                problems.push(format!(
+                    "Cargo.toml [workspace].default-members is missing the required glob {glob:?}"
+                ));
+            }
+        } else if actual.contains(glob)
+            || defaults.is_some_and(|items| items.iter().any(|v| v.as_str() == Some(glob)))
+        {
+            problems.push(format!(
+                "Cargo.toml: {glob:?} requires a services/ directory"
+            ));
+        }
+    }
     Ok(())
 }
 
 /// A `members` glob that matches nothing is a hard Cargo error, so each category
 /// directory keeps a file for the glob to match while it holds no crates.
 ///
-/// `services/` is the exception: a product with no backend has neither the directory nor its
-/// glob ([`SERVICE_MEMBER_GLOBS`]), and there is nothing to guard. It is skipped only when
-/// both are absent — a `services/*` glob with no directory behind it is the hard Cargo error
-/// this check exists to name, and is still reported.
-fn category_dirs_have_guards(
-    root: &Path,
-    checked: &mut usize,
-    problems: &mut Vec<String>,
-) -> Result<()> {
-    let globbed = manifest_member_globs(root)?.unwrap_or_default();
+/// A backend-free product has nothing to guard; the workspace check rejects stale service globs.
+fn category_dirs_have_guards(root: &Path, checked: &mut usize, problems: &mut Vec<String>) {
     for dir in CATEGORY_DIRS {
         let path = root.join(dir);
-        let glob = format!("{dir}/*");
-        if SERVICE_MEMBER_GLOBS.contains(&glob.as_str())
-            && !path.is_dir()
-            && !globbed.contains(&glob)
-        {
+        if *dir == "services" && !path.exists() {
             continue;
         }
         *checked += 1;
@@ -323,7 +305,6 @@ fn category_dirs_have_guards(
             ));
         }
     }
-    Ok(())
 }
 
 /// Workspace members exempt from `[lints] workspace = true`, with the reason each one cannot
@@ -690,6 +671,67 @@ fn applications_are_not_publishable(
         }
     }
     Ok(())
+}
+
+/// Every member says what it is for: no `description = "TODO…"`, and no README whose opening
+/// paragraph is still the skeleton's `TODO:` line.
+///
+/// The archetype skeletons (`templates/{lib-crate,cli-app,service,worker,web-app}`) ship both
+/// placeholders, because only the person running `just add` knows the answer. Until RT-83
+/// nothing refused them, so a scaffolded crate kept `TODO: one line on what this crate is for`
+/// for good: auspex carried one through review. This is where that answer is asked for, which
+/// is also why a freshly added crate fails `just ci` until it is given one. `templates/` is
+/// not a member, so the template's own skeletons are not read here.
+///
+/// The README check reads the first paragraph after the title only. A `TODO` further down is
+/// a note somebody wrote, and refusing it would be refusing prose.
+fn members_say_what_they_are_for(
+    root: &Path,
+    checked: &mut usize,
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    for glob in MEMBER_GLOBS.iter().chain(OPTIONAL_MEMBER_GLOBS) {
+        for dir in repo::expand(root, glob) {
+            let manifest_path = dir.join("Cargo.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            *checked += 1;
+            let relative = repo::rel(root, &dir);
+            let source = std::fs::read_to_string(&manifest_path)
+                .with_context(|| format!("reading {}", repo::rel(root, &manifest_path)))?;
+            let manifest: toml::Value = toml::from_str(&source)
+                .with_context(|| format!("parsing {}", repo::rel(root, &manifest_path)))?;
+            if let Some(description) = manifest
+                .get("package")
+                .and_then(|p| p.get("description"))
+                .and_then(toml::Value::as_str)
+                .filter(|d| d.trim_start().starts_with("TODO"))
+            {
+                problems.push(format!(
+                    "{relative}/Cargo.toml: `description = {description:?}` is the skeleton's \
+                     placeholder — say in one line what {relative} is for",
+                ));
+            }
+            if let Ok(readme) = std::fs::read_to_string(dir.join("README.md"))
+                && let Some(line) = opening_paragraph(&readme).filter(|l| l.starts_with("TODO"))
+            {
+                problems.push(format!(
+                    "{relative}/README.md: the opening paragraph is still the skeleton's \
+                     placeholder ({line:?}) — replace it with what {relative} is for",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first line of the first paragraph after a Markdown README's leading `#` title.
+fn opening_paragraph(readme: &str) -> Option<&str> {
+    readme
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("# "))
 }
 
 /// A Crux core depends on nothing that knows about the wire.
@@ -1370,6 +1412,21 @@ fn translate_with_arguments_match_the_catalog(
     problems: &mut Vec<String>,
 ) {
     let catalog = catalog_placeholders();
+    // The issuer's web pages call the macro against the `auth.*` words `--web` writes into a
+    // product, which this repository's catalog does not have: those calls are checked against
+    // the fixture's own locale files instead, which are that catalog.
+    let web_fixtures = root.join(WEB_FIXTURES);
+    let web_catalog = match fixture_catalog(&web_fixtures.join("locales")) {
+        Ok(words) => {
+            let mut merged = catalog.clone();
+            merged.extend(words);
+            merged
+        }
+        Err(error) => {
+            problems.push(format!("{WEB_FIXTURES}/locales: {error}"));
+            catalog.clone()
+        }
+    };
 
     let mut sources = Vec::new();
     // Every `.rs` file, templates included — the skeleton's shells call the same macro
@@ -1382,6 +1439,11 @@ fn translate_with_arguments_match_the_catalog(
     for path in sources {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
+        };
+        let catalog = if path.starts_with(&web_fixtures) {
+            &web_catalog
+        } else {
+            &catalog
         };
         for (start, body) in translate_with_calls(&text) {
             // A mention in a comment is prose, not a call site — the guard
@@ -1465,8 +1527,8 @@ fn mentioned_in_prose(text: &str, at: usize) -> bool {
 /// example app has been renamed.
 const PLURAL_SHELL_TREES: &[&str] = &["apps/*/shells", "templates/crux-app/apps/__name__/shells"];
 
-/// Every plural family the fallback declares is named by a `plural_key` call in each app's
-/// shells and in the skeleton's.
+/// Every plural family the fallback declares is named by a `plural_key` call in the shells that
+/// owe it: each app's for its own and the shared families, the skeleton's for the shared ones.
 ///
 /// The failure this exists for is not a broken feature but a missing one, and this
 /// repository shipped it: ADR 0018 added the demonstrator family `apples.*`, the resource
@@ -1491,8 +1553,52 @@ const PLURAL_SHELL_TREES: &[&str] = &["apps/*/shells", "templates/crux-app/apps/
 /// crux-app skeleton is checked because a product's first app is a copy of it, and a skeleton
 /// that dropped the call site would produce apps that fail this on the day they are created,
 /// with nothing in the diff that dropped it to explain the check.
+///
+/// # Which families each tree owes (RT-86)
+///
+/// Not every family to every app. Until RT-86 each app's shells had to name every family in the
+/// catalog, which held a product to the template's demonstrator: auspex, English-only and with no
+/// plural sentence of its own, kept a test in its TUI shell calling `Key::Apples` for no reason
+/// but this check. Now:
+///
+/// - A family in an app's own namespace (`<app>.*`, ADR 0014) is owed by that app, and by no
+///   other app: one app does not render another's page.
+/// - A shared family (no app's namespace) is owed by every app, as before, **except**
+///   [`DEMONSTRATOR_PLURAL`] in a product. The template keeps requiring it of its own example app
+///   and of the skeleton, so the demonstration stays live where it is the point; a product owes
+///   it nowhere, because it is the template's sentence rather than one the product wrote.
+/// - The skeleton owes every shared family, the demonstrator included, and no app's.
+///
+/// So a product whose catalogue declares no plural of its own passes without the example
+/// sentence, and a product that adds one, shared or namespaced, is held to it as before.
 fn plural_families_reach_a_shell(root: &Path, checked: &mut usize, problems: &mut Vec<String>) {
-    let families = i18n::Key::PLURAL_FAMILIES;
+    plural_families_reach(root, i18n::Key::PLURAL_FAMILIES, checked, problems);
+}
+
+/// The template's demonstrator plural family (ADR 0018), shipped in `locales/common/` so the
+/// skeleton's shells have one to render. A product owes it nowhere; see
+/// [`plural_families_reach_a_shell`].
+const DEMONSTRATOR_PLURAL: &str = "apples";
+
+/// [`plural_families_reach_a_shell`] over an explicit family list, so the ownership rule can be
+/// tested against families the compiled catalog does not have.
+fn plural_families_reach(
+    root: &Path,
+    families: &[&str],
+    checked: &mut usize,
+    problems: &mut Vec<String>,
+) {
+    // The template is the repository carrying the skeleton: there the demonstrator is owed by
+    // every app (the example), elsewhere by none.
+    let template = root.join("templates").is_dir();
+    let apps: BTreeSet<String> = repo::expand(root, "apps/*")
+        .iter()
+        .filter_map(|dir| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
 
     for tree in PLURAL_SHELL_TREES {
         // A product has no `templates/` — the skeleton tree is the template's own, and an
@@ -1519,8 +1625,20 @@ fn plural_families_reach_a_shell(root: &Path, checked: &mut usize, problems: &mu
 
         for shells in &shells {
             let named = plural_families_named_in(shells);
+            // `apps/<app>/shells` names its app; the skeleton's tree is no app's.
+            let app = if tree.starts_with("templates/") {
+                None
+            } else {
+                shells
+                    .parent()
+                    .and_then(|dir| dir.file_name())
+                    .and_then(|n| n.to_str())
+            };
 
-            for family in families {
+            for family in families
+                .iter()
+                .filter(|family| owes(family, app, &apps, template))
+            {
                 let variant = i18n_keygen::variant_name(family);
                 *checked += 1;
                 if named.contains(&variant) {
@@ -1534,6 +1652,20 @@ fn plural_families_reach_a_shell(root: &Path, checked: &mut usize, problems: &mu
                 ));
             }
         }
+    }
+}
+
+/// Whether the shells of `app` (the skeleton's when `None`) must render `family`.
+fn owes(family: &str, app: Option<&str>, apps: &BTreeSet<String>, template: bool) -> bool {
+    let owner = family
+        .split_once('.')
+        .map(|(namespace, _)| namespace)
+        .filter(|namespace| apps.contains(*namespace));
+    match (owner, app) {
+        (Some(owner), Some(app)) => owner == app,
+        (Some(_), None) => false,
+        (None, None) => true,
+        (None, Some(_)) => template || family != DEMONSTRATOR_PLURAL,
     }
 }
 
@@ -1649,6 +1781,47 @@ fn instants_are_formatted_at_the_edge(
             }
         }
     }
+}
+
+/// Where `add-auth-accounts --web` keeps the pages it writes, and their words (`locales/`).
+const WEB_FIXTURES: &str = "tools/xtask/fixtures/accounts/web";
+
+/// [`catalog_placeholders`]' shape for a directory of locale files outside the crate: every
+/// `table.key` string of every `*.toml` in `dir`, as its variant, with the union of its
+/// placeholders across the files.
+fn fixture_catalog(dir: &Path) -> Result<BTreeMap<String, (String, BTreeSet<String>)>, String> {
+    let mut catalog: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    if !dir.is_dir() {
+        // A product that dropped the generator's fixtures has no pages to check here.
+        return Ok(catalog);
+    }
+    let entries = std::fs::read_dir(dir).map_err(|error| error.to_string())?;
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path.extension().is_none_or(|ext| ext != "toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        let value: toml::Table =
+            toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        for (table, words) in &value {
+            let Some(words) = words.as_table() else {
+                continue;
+            };
+            for (name, template) in words {
+                let Some(template) = template.as_str() else {
+                    continue;
+                };
+                let key = format!("{table}.{name}");
+                catalog
+                    .entry(i18n_keygen::variant_name(&key))
+                    .or_insert_with(|| (key.clone(), BTreeSet::new()))
+                    .1
+                    .extend(placeholder_names(template));
+            }
+        }
+    }
+    Ok(catalog)
 }
 
 /// `Key` variant name → (catalog key, its `%{…}` placeholders in any locale), read from
@@ -2440,8 +2613,12 @@ fn template_only_content_is_absent(
         }
     }
 
-    // Each alias must name a crate in its own workspace. A preserved template snapshot
-    // may carry tools/cli even though the live product never does (RT-76).
+    // Both copies seed a product's dependency builds, and neither may keep an alias for a crate
+    // its own workspace does not contain. The live config never contains `tools/cli`. The
+    // snapshot is the TEMPLATE's as `cli new` leaves it (RT-76: that is what lets a new product
+    // substitute the template's bottom dependency layer), and the template's snapshot carries
+    // `tools/cli` itself — so there the alias names a crate that is present, and only a snapshot
+    // without the crate (a product's own `deps::rebase-deps` run) is stale.
     for rel in [".cargo/config.toml", "nix/deps-base/.cargo/config.toml"] {
         let path = root.join(rel);
         if !path.is_file() {
@@ -2475,8 +2652,13 @@ fn template_only_content_is_absent(
             "cargo-generate",
             "check-template",
             "check-cli-round-trip",
+            "check-cli-update",
             "check-platform-templates",
             "check-archetype-templates",
+            // The round trips' compile-cache helpers (RT-77). They live inside the same marker
+            // pair as their callers, and this is what notices the day one of them doesn't.
+            "_round-trip-",
+            "ROUND_TRIP_ROOT",
         ] {
             if text.contains(marker) {
                 problems.push(format!(
@@ -2736,7 +2918,7 @@ const ADVISORIES_PATH: &str = ".forgejo/workflows/advisories.yaml";
 /// The publish step maps both registry secrets from the repository's secrets.
 ///
 /// Forgejo Actions does not export secrets into a step's environment unless the workflow maps
-/// them, so a step that reads `HARBOR_USERNAME` without an `env:` entry sees an empty string.
+/// them, so a step that reads `REGISTRY_USERNAME` without an `env:` entry sees an empty string.
 /// `publish::push` treats two empty credentials as "not configured" — the right default for
 /// this repository, which has no registry — so a product with the secret stored and the
 /// mapping missing gets a green pipeline that pushes nothing, forever. The mapping is one line
@@ -2763,7 +2945,7 @@ fn the_publish_step_receives_its_secrets(
         return;
     };
 
-    for variable in ["HARBOR_USERNAME", "HARBOR_PASSWORD"] {
+    for variable in ["REGISTRY_USERNAME", "REGISTRY_PASSWORD"] {
         let expected = format!("{variable}: ${{{{ secrets.{variable} }}}}");
         if !block.contains(&expected) {
             problems.push(format!(
@@ -3310,29 +3492,6 @@ fn the_scheduled_checkout_persists_no_credentials(
 mod tests {
     use super::*;
 
-    /// The workspace-shape problems a tree with these `members` and `services/` contents has.
-    fn layout_problems(members: &str, services: Option<&str>) -> Vec<String> {
-        let fixture = Fixture::new("service-layout");
-        fixture
-            .file(
-                "Cargo.toml",
-                &format!("[workspace]\nmembers = [{members}]\n"),
-            )
-            .file("crates/README.md", "crates")
-            .file("tools/README.md", "tools");
-        if let Some(path) = services {
-            fixture.file(path, "");
-        }
-        let (mut checked, mut problems) = (0, Vec::new());
-        workspace_globs_match_manifest(&fixture.root, &mut checked, &mut problems)
-            .expect("the fixture manifest parses");
-        category_dirs_have_guards(&fixture.root, &mut checked, &mut problems)
-            .expect("the fixture manifest parses");
-        problems
-    }
-
-    /// A README opens with its title. A line put above it (a table row an edit aimed at the wrong
-    /// place, once) renders as a stray paragraph before the title, and nothing else notices.
     #[test]
     fn a_readme_opens_with_a_heading() {
         let fixture = Fixture::new("readme-title");
@@ -3368,52 +3527,121 @@ mod tests {
                 "{problem}"
             );
         }
-        // The README with a blank line first still opens with its heading: first non-blank line.
         assert_eq!(checked, 6, "every README but the one in target/");
     }
 
+    /// The web pages' `translate_with!` calls are checked against the words `--web` writes,
+    /// which are not this repository's.
     #[test]
-    fn a_product_without_services_needs_neither_the_glob_nor_the_directory() {
-        let problems = layout_problems(r#""crates/*", "tools/*""#, None);
-        assert!(problems.is_empty(), "{problems:?}");
+    fn the_web_pages_are_checked_against_their_own_words() {
+        let locales = crate::repo::root().join(WEB_FIXTURES).join("locales");
+        let words = fixture_catalog(&locales).expect("the fixture's locales");
+        let (key, placeholders) = &words["AuthForgotSent"];
+        assert_eq!(key, "auth.forgot_sent");
+        assert_eq!(
+            placeholders.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["minutes"],
+            "the union across en and hr"
+        );
+        // Whether the crate's own catalog has them too depends on the checkout: a product that
+        // ran `--web` does, the template does not. The fixture's words are checked either way.
+        assert!(
+            fixture_catalog(&locales.join("missing"))
+                .expect("no directory, no words")
+                .is_empty()
+        );
     }
 
     #[test]
-    fn a_services_directory_still_requires_its_glob_and_guard() {
-        // The template's own shape: the README is all there is, and the glob must be there.
-        let problems = layout_problems(r#""crates/*", "tools/*""#, Some("services/README.md"));
-        assert!(
-            problems
-                .iter()
-                .any(|p| p.contains("missing the required glob \"services/*\"")),
-            "{problems:?}"
-        );
-        // A crate dropped into an unglobbed `services/` would silently not be a member.
-        let problems = layout_problems(r#""crates/*", "tools/*""#, Some("services/x/Cargo.toml"));
-        assert!(
-            problems
-                .iter()
-                .any(|p| p.contains("missing the required glob \"services/*\"")),
-            "{problems:?}"
-        );
-        assert!(
-            problems
-                .iter()
-                .any(|p| p.contains("services/README.md is missing")),
-            "{problems:?}"
-        );
-        let problems = layout_problems(
-            r#""crates/*", "services/*", "tools/*""#,
-            Some("services/README.md"),
-        );
-        assert!(problems.is_empty(), "{problems:?}");
+    fn service_layout_tracks_the_directory_and_both_member_lists() {
+        for (shape, members, defaults, expected) in [
+            ("absent", false, false, ""),
+            ("absent", true, true, "requires a services/ directory"),
+            ("file", false, false, "services/ is missing"),
+            ("directory", true, true, ""),
+            ("directory", false, true, "[workspace].members"),
+            ("directory", true, false, "[workspace].default-members"),
+            ("directory", false, false, "[workspace].members"),
+            ("unguarded", true, true, "services/README.md"),
+        ] {
+            let fixture = Fixture::new("service-layout");
+            fixture.file("crates/README.md", "");
+            fixture.file("tools/README.md", "");
+            match shape {
+                "file" => {
+                    fixture.file("services", "not a directory");
+                }
+                "directory" => {
+                    fixture.file("services/README.md", "");
+                }
+                "unguarded" => {
+                    fixture.file("services/demo/Cargo.toml", "");
+                }
+                _ => {}
+            }
+            let member = if members { ", \"services/*\"" } else { "" };
+            let default = if defaults { ", \"services/*\"" } else { "" };
+            fixture.file(
+                "Cargo.toml",
+                &format!(
+                    "[workspace]\nmembers = [\"crates/*\", \"tools/*\"{member}]\n\
+                     default-members = [\"crates/*\", \"tools/*\"{default}]\n"
+                ),
+            );
+            let mut problems = Vec::new();
+            workspace_globs_match_manifest(&fixture.root, &mut 0, &mut problems).unwrap();
+            category_dirs_have_guards(&fixture.root, &mut 0, &mut problems);
+            if expected.is_empty() {
+                assert!(problems.is_empty(), "{shape}: {problems:?}");
+            } else {
+                assert!(
+                    problems.iter().any(|p| p.contains(expected)),
+                    "{shape}, members={members}, defaults={defaults}: {problems:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn a_services_glob_without_its_directory_is_reported() {
-        let problems = layout_problems(r#""crates/*", "services/*", "tools/*""#, None);
+    fn a_member_still_carrying_the_skeleton_placeholders_is_named() {
+        let fixture = Fixture::new("descriptions");
+        fixture
+            .file(
+                "crates/billing/Cargo.toml",
+                "[package]\nname = \"billing\"\ndescription = \"TODO: one line on what this crate is for\"\n",
+            )
+            .file(
+                "crates/billing/README.md",
+                "# `billing`\n\nTODO: what this crate is for.\n\nState the admission rule.\n",
+            )
+            .file(
+                "crates/ledger/Cargo.toml",
+                "[package]\nname = \"ledger\"\ndescription = \"Double-entry postings\"\n",
+            )
+            // A TODO below the opening paragraph is somebody's note, not the placeholder.
+            .file(
+                "crates/ledger/README.md",
+                "# `ledger`\n\nDouble-entry postings.\n\nTODO: multi-currency.\n",
+            )
+            // No description at all is a different question, and not this check's.
+            .file("crates/bare/Cargo.toml", "[package]\nname = \"bare\"\n");
+
+        let mut problems = Vec::new();
+        let mut checked = 0;
+        members_say_what_they_are_for(&fixture.root, &mut checked, &mut problems)
+            .expect("the fixture parses");
+        assert_eq!(checked, 3);
+        assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(
-            problems.iter().any(|p| p.contains("services/ is missing")),
+            problems.iter().any(
+                |p| p.starts_with("crates/billing/Cargo.toml:") && p.contains("TODO: one line")
+            ),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("crates/billing/README.md:") && p.contains("TODO: what")),
             "{problems:?}"
         );
     }
@@ -4227,6 +4455,93 @@ let line = translate_with!(
         assert!(problems[0].contains("__name__"), "{problems:#?}");
     }
 
+    /// RT-86, the acceptance case: a product (no `templates/`) whose app renders no plural
+    /// sentence, and whose catalogue's only family is the template's demonstrator, passes.
+    ///
+    /// The fixtures' app paths are assembled, never spelled: a literal `apps/<name>/` in this
+    /// file is what `app_paths_outside_apps_are_reachable` reports in any product that has an app
+    /// by that name, and the TUI-only probe `check-archetypes` builds is one such product.
+    #[test]
+    fn a_product_owes_the_template_demonstrator_nowhere() {
+        let fixture = Fixture::new("demonstrator");
+        let app = "wren";
+        fixture.file(&format!("apps/{app}/core/Cargo.toml"), "");
+        fixture.file(
+            &format!("apps/{app}/shells/tui/src/main.rs"),
+            "let line = translate_with!(Key::CountIs, locale, count = count);\n",
+        );
+
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        plural_families_reach(&fixture.root, &["apples"], &mut checked, &mut problems);
+        assert!(problems.is_empty(), "{problems:#?}");
+        assert_eq!(checked, 0, "nothing is owed, so nothing is counted");
+    }
+
+    /// RT-86: a family is owed by the app whose namespace holds it and by no other, and a shared
+    /// family other than the demonstrator is still owed by every app of a product.
+    #[test]
+    fn an_app_owes_its_own_families_and_the_shared_ones_but_not_another_apps() {
+        let fixture = Fixture::new("ownership");
+        let (wren, heron) = ("wren", "heron");
+        for app in [wren, heron] {
+            fixture.file(&format!("apps/{app}/core/Cargo.toml"), "");
+        }
+        // Assembled rather than written out: this file is itself scanned by
+        // `translate_with_arguments_match_the_catalog`, and a literal call to a family the real
+        // catalog lacks is a finding there.
+        let variant = i18n_keygen::variant_name(&format!("{wren}.pages"));
+        fixture.file(
+            &format!("apps/{wren}/shells/tui/src/main.rs"),
+            &format!(
+                "let a = translate_with!(plural_key(Key::{variant}, n, locale), locale, count = n);\n"
+            ),
+        );
+        fixture.file(
+            &format!("apps/{heron}/shells/tui/src/main.rs"),
+            "fn main() {}\n",
+        );
+
+        let families = [
+            format!("{wren}.pages"),
+            format!("{heron}.rows"),
+            "items".to_owned(),
+            "apples".to_owned(),
+        ];
+        let families: Vec<&str> = families.iter().map(String::as_str).collect();
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        plural_families_reach(&fixture.root, &families, &mut checked, &mut problems);
+        let mut found: Vec<(&str, String)> = problems
+            .iter()
+            .map(|p| {
+                let app = if p.starts_with(&format!("apps/{wren}/")) {
+                    wren
+                } else {
+                    heron
+                };
+                let family = families
+                    .iter()
+                    .find(|f| p.contains(&format!("`{f}.*`")))
+                    .map_or_else(|| "?".to_owned(), |f| (*f).to_owned());
+                (app, family)
+            })
+            .collect();
+        found.sort_unstable();
+        // wren renders its own family and owes `items`; heron owes its own and `items`, and
+        // neither owes the other's page or the demonstrator.
+        assert_eq!(
+            found,
+            [
+                (heron, format!("{heron}.rows")),
+                (heron, "items".to_owned()),
+                (wren, "items".to_owned()),
+            ],
+            "{problems:#?}"
+        );
+        assert_eq!(checked, 4);
+    }
+
     /// The rule, live: every `%{when}` the compiled catalog declares is filled by a
     /// `datetime` call in this repository — and the walk saw call sites to check.
     #[test]
@@ -4397,6 +4712,15 @@ fn config_keys_avoid_the_reserved_file_suffix(
                         repo::rel(root, &file)
                     ));
                 }
+                if matches!(
+                    dotted.as_str(),
+                    "auth.email.smtp.password" | "auth.issuer.signing_key" | "auth.cookie_key"
+                ) {
+                    problems.push(format!(
+                        "{}: `{dotted}` is a deployment secret — supply its APP__…_FILE variable, never committed TOML",
+                        repo::rel(root, &file)
+                    ));
+                }
             }
         }
     }
@@ -4486,6 +4810,24 @@ mod reserved_suffix_tests {
         // turn that into a finding about a reserved suffix.
         let unrenderable = tree(&[("demo.toml", "[application]\nport = __port__\n")]);
         assert_eq!(problems(unrenderable.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn issuer_and_smtp_secrets_are_refused_in_committed_config() {
+        for (section, key) in [
+            ("auth.email.smtp", "password"),
+            ("auth.issuer", "signing_key"),
+            ("auth", "cookie_key"),
+        ] {
+            let dir = tree(&[(
+                "demo.toml",
+                &format!("[{section}]\n{key} = \"test-only-marker\"\n"),
+            )]);
+            let findings = problems(dir.path());
+            assert_eq!(findings.len(), 1);
+            assert!(findings[0].contains("deployment secret"));
+            assert!(!findings[0].contains("test-only-marker"));
+        }
     }
 }
 

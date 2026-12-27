@@ -17,7 +17,7 @@ checkout rather than a missing shell. Enter it once with `devenv shell`, or pref
 command with `devenv shell -- `.
 
 ```sh
-just ci        # what CI runs: check-repo, check, build, test, typos, taplo, doc, cross-check
+just ci        # check-repo, check, build, test, typos, taplo, nixfmt, doc, cross-check
 ```
 
 If that passes, the change is structurally sound. If you change only Rust,
@@ -27,15 +27,21 @@ If that passes, the change is structurally sound. If you change only Rust,
 (`just apps/<app>/android`), the archetype skeletons and the api generators (compiled by
 `just check-template`, which scaffolds probes of `service`, `worker`, `lib-crate`, `cli-app`,
 `crux-app` and `web-app` inside a generated product, and lints and runs the code
-`new-migration`, `add-database`, `add-auth-oidc`, `new-feature`, `new-domain` and `new-rpc` write into a
+`new-migration`, `add-database`, `add-auth-oidc`, `add-auth-accounts`, `new-feature`, `new-domain` and
+`new-rpc` write into a
 service — the converted probe's own `check`, hence clippy with `-D warnings`), the
 template round trip (`just check-template`, which generates a product from this repository,
 inits it, and checks the result — structurally: nothing in the generated product is compiled
 there. The compiled version is `just check-template yes`, and it runs on the schedule, not per
-push, measured at +654 s against the 17 s structure path), or anything on a device. The
-template gates run on every push: the CI `template` job runs `check-template`, and the
-`cli round trip` job runs `check-cli-round-trip` (a product's `just add` fetches the CLI from
-the forge at the pinned revision). See `verifying-changes`.
+push, measured at +654 s against the 17 s structure path), the update of a product to a newer
+template revision (`just check-cli-update`), or anything on a device. The template gates run on
+every push: the CI `template` job runs `check-template`, the `cli round trip` job runs
+`check-cli-round-trip` (a product's `just add` fetches the CLI from the forge at the pinned
+revision), and the `cli update` job runs `check-cli-update` (a product made at the oldest
+supported pin, with a generator step and a hand edit, is updated to HEAD through the forge's
+`#update` with no compiler of the caller's, and must equal a fresh replay at HEAD plus the hand
+edit). All three test HEAD as the forge has it, so locally they work only on a pushed commit.
+See `verifying-changes`.
 
 ## Layout, and the rule that makes it work
 
@@ -95,6 +101,10 @@ commit that made each one.
   needs a nonempty `Proto-Breaking: <reason>` commit trailer in `base..HEAD`; buf still runs
   and prints every finding. A trailer already on the base does not count. See the wire
   contract section in README.md for first-push and local pipeline behavior.
+- **A change a deployment has to act on adds an upgrade note.** A newly required setting, a
+  secret to provision, a manual step around the rollout: append a `## YYYY-MM-DD — <title>`
+  entry to `docs/upgrading.md`, which products receive and `update` reports. Append-only,
+  checked against the same base as the wire check (`just upgrade-notes`).
 - **Entities live in the service that owns them**, not in a shared crate.
   `impl ActiveModelBehavior for ActiveModel` is two foreign types from anywhere else and the
   orphan rule rejects it.
@@ -131,10 +141,10 @@ the ones that fail *confusingly* rather than obviously, which is why this entry 
 name only them.
 
 **Matching locks do not mean `nix/deps-base` covers every build input.** `just deps::drift`
-also reports dependency declarations, features and build settings the frozen snapshot does not
-cover. Comments and formatting do not count. The recipe does not resolve Cargo's feature graph;
-L1's compile count remains the measure. Drift is expected and advisory: L1 builds from the live
-manifests, so rebase for cache efficiency, not to silence the note.
+compares locks; `cargo xtask check --breakdown` reports dependency declarations, features and
+build settings that the frozen manifests do not cover. Neither resolves Cargo's feature graph.
+Drift is advisory: L1 builds from live manifests, so rebase for cache efficiency, not to silence
+the note.
 
 **CI enters a profile of the shell, not the shell, so a new tool has to be placed.** Plain
 `devenv shell` is the developer's environment, and the profiles don't change it. Each CI host
@@ -171,6 +181,29 @@ nightly's place in it.
 **`just proto::generate` runs offline.** The five shell-language plugins that used to
  be remote (and hence rate-limited CI) are now local, built by the dev shell (RT-50).
 
+**A manifest edit can leave `nix/deps-base` behind, and that is allowed.** The bottom dependency
+layer is built from that committed snapshot of the manifests and lock (`just deps::rebase-deps`
+writes it). A dependency or feature added to a member afterwards is not in it, and the delta layer
+compiles it whenever it rebuilds: slower, never wrong ([ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md), RT-87). A local `cargo xtask check`
+prints one line when the manifests declare what the snapshot lacks, and `--breakdown` lists it:
+dependency declarations, per member, and the dependency features a member's `[features]` can turn
+on. Comments and formatting do not count. It reads manifests, not cargo's resolution, so feature
+unification is not in it, and CI does not print it (its stages do not carry the snapshot). It is a
+note, not a failure: rebase by the policy in [ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md), not to silence it. A product on the
+template's snapshot is expected to differ from it.
+
+**In the template only: a dependency change can leave the archetypes snapshot stale.** The
+template keeps, under `tools/cli/archetypes-deps`, a snapshot of the manifests and locks of the
+products `ci-archetypes` generates, and builds that stage's dependency layer from it. A bump of any
+crate those products use changes their locks, and the stage then warns that the snapshot is stale
+and compiles what moved itself, which is slower and never wrong ([ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md)). In the template, run
+`just refresh-archetypes-deps` and commit the result with the change; the nightly advisory bot does
+this for its own bumps. On a pull request it is not optional: slower no longer fits the 90-minute
+untrusted limit, so `ci-archetypes` fails in its first step when a root-lock version the snapshot
+shares has moved. After `just deps::rebase-deps`, also run `just rebase-archetypes-deps` in the
+same pull request ([ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md), 2026-12-10). A generated product has no `tools/cli`, no such stage and no such recipe,
+so in a product there is nothing to refresh and this entry does not apply.
+
 **Do not commit build output.** `apps/*/platforms/*/generated`, `target/`, `dist/`,
 `.devenv/` are all generated. An Android AVD under `platforms/android/.android` can be
 several gigabytes.
@@ -201,5 +234,8 @@ Match the surrounding code. Specific to this repository:
 - Justfiles are thin delegations to `just/*.just`. Shared logic goes in the module.
 - TOML is formatted by taplo, configured in `taplo.toml`: four-space indents, arrays left in the
   layout they were written in. `just fmt` applies it and `just taplo` checks it (`just ci`,
-  ci-pure). The dependency snapshot is excluded, and the config says why.
+  ci-pure). The dependency snapshots and the placeholder skeletons are excluded, and the config
+  says why.
+- Nix is formatted with nixfmt: `flake.nix`, `devenv.nix`, and every `.nix` file under `nix/`.
+  Apply with `nix fmt` or `just fmt`; check with `just nixfmt` (`just ci`, ci-pure).
 - Prefer a check in `tools/xtask` over a sentence in a README when a rule can be enforced.

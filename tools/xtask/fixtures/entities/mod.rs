@@ -1,7 +1,7 @@
 //! `SeaORM` entities for this service's tables.
 //!
 //! **A fixture, not generated output** — see `probe_lakes.rs` for what stands in for what,
-//! why, and the 2026-11-03 check against sea-orm-cli 1.1.20.
+//! why, and the gate that checks it against sea-orm-cli (RT-51).
 //! sea-orm-cli rewrites this file as well as the modules it declares, so the probe replaces
 //! all three: the one `add-database` installs declares nothing, and a feature slice naming
 //! `crate::entities::probe_lakes` needs the declaration as much as the module. The real

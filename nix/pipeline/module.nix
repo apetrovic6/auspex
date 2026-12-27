@@ -47,10 +47,21 @@
   settingsText,
   host,
 }:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   inherit (lib)
-    mkOption mkIf types optional optionalAttrs recursiveUpdate;
+    mkOption
+    mkIf
+    types
+    optional
+    optionalAttrs
+    recursiveUpdate
+    ;
 
   cfg = config.services.${product}.${name};
 
@@ -123,8 +134,8 @@ let
   loadCredentials = lib.mapAttrsToList (id: source: "${id}:${toString source}") credentials;
   # What the process actually sees: a path into the unit's credential directory, never the
   # value. A `urlFile`/`passwordFile` option is this mechanism spelled with a shorter name.
-  credentialEnvironment = lib.mapAttrs' (id: _:
-    lib.nameValuePair "${id}_FILE" "${credentialsDirectory}/${id}"
+  credentialEnvironment = lib.mapAttrs' (
+    id: _: lib.nameValuePair "${id}_FILE" "${credentialsDirectory}/${id}"
   ) credentials;
 
   # --- systemd ----------------------------------------------------------------
@@ -154,39 +165,45 @@ let
     # socket. AF_UNIX is not optional here: leaving it out is the difference between a
     # working socket connection and a service that reports "not ready" for a reason nothing
     # names.
-    RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+    RestrictAddressFamilies = [
+      "AF_INET"
+      "AF_INET6"
+      "AF_UNIX"
+    ];
     RestrictNamespaces = true;
     RestrictRealtime = true;
     RestrictSUIDSGID = true;
     LockPersonality = true;
     MemoryDenyWriteExecute = true;
-    SystemCallFilter = [ "@system-service" "~@privileged" ];
+    SystemCallFilter = [
+      "@system-service"
+      "~@privileged"
+    ];
     UMask = "0077";
   };
 
-  serviceEnvironment =
-    {
-      APP_CONFIG_DIR = configDir;
-      APP__APPLICATION__HOST = cfg.host;
-      APP__APPLICATION__PORT = toString cfg.port;
-    }
-    // optionalAttrs (cfg.otlp.endpoint != null) {
-      APP__TELEMETRY__OTLP__ENDPOINT = cfg.otlp.endpoint;
-    }
-    // optionalAttrs (cfg.otlp.serviceName != null) {
-      APP__TELEMETRY__OTLP__SERVICE_NAME = cfg.otlp.serviceName;
-    }
-    // optionalAttrs (cfg.web.enable && cfg.web.dir != null) {
-      APP__WEB__DIR = toString cfg.web.dir;
-    }
-    # The URL shape, when the deployment names one. `urlFile`/`passwordFile` are credentials and
-    # arrive through `credentialEnvironment`; a plain `url` is configuration here — which is why
-    # the option's documentation says a URL that carries a password belongs in a file.
-    // optionalAttrs (cfg.database.enable && cfg.database.url != null) {
-      APP__DATABASE__URL = cfg.database.url;
-    }
-    // credentialEnvironment
-    // cfg.environment;
+  serviceEnvironment = {
+    APP_CONFIG_DIR = configDir;
+    APP__APPLICATION__HOST = cfg.host;
+    APP__APPLICATION__PORT = toString cfg.port;
+  }
+  // optionalAttrs (cfg.otlp.endpoint != null) {
+    APP__TELEMETRY__OTLP__ENDPOINT = cfg.otlp.endpoint;
+  }
+  // optionalAttrs (cfg.otlp.serviceName != null) {
+    APP__TELEMETRY__OTLP__SERVICE_NAME = cfg.otlp.serviceName;
+  }
+  // optionalAttrs (cfg.web.enable && cfg.web.dir != null) {
+    APP__WEB__DIR = toString cfg.web.dir;
+  }
+  # The URL shape, when the deployment names one. `urlFile`/`passwordFile` are credentials and
+  # arrive through `credentialEnvironment`; a plain `url` is configuration here — which is why
+  # the option's documentation says a URL that carries a password belongs in a file.
+  // optionalAttrs (cfg.database.enable && cfg.database.url != null) {
+    APP__DATABASE__URL = cfg.database.url;
+  }
+  // credentialEnvironment
+  // cfg.environment;
 
   # What `ExecStartPre = … migrate` needs to exist before it runs.
   #
@@ -203,8 +220,9 @@ let
   # that does not exist would be a dangling dependency pretending to be an ordering guarantee.
   postgresUnits =
     optional cfg.database.enable "postgresql.service"
-    ++ optional (cfg.database.enable && config.systemd.services ? postgresql-setup)
-      "postgresql-setup.service";
+    ++ optional (
+      cfg.database.enable && config.systemd.services ? postgresql-setup
+    ) "postgresql-setup.service";
 
 in
 {
@@ -269,7 +287,9 @@ in
     environment = mkOption {
       type = types.attrsOf types.str;
       default = { };
-      example = { APP__REFLECTION__ENABLED = "false"; };
+      example = {
+        APP__REFLECTION__ENABLED = "false";
+      };
       description = ''
         Extra environment variables, merged over the module's own. A service that verifies
         credentials (`cargo xtask add-auth-oidc`) refuses to start without its provider:
@@ -280,7 +300,9 @@ in
     credentials = mkOption {
       type = types.attrsOf (types.either types.path types.str);
       default = { };
-      example = { APP__DATABASE__PASSWORD = "/run/secrets/db-password"; };
+      example = {
+        APP__DATABASE__PASSWORD = "/run/secrets/db-password";
+      };
       description = ''
         Files loaded as systemd credentials. The attribute name is the variable the file
         feeds, without `_FILE`: the key `APP__DATABASE__PASSWORD` loads the file and sets
@@ -408,7 +430,9 @@ in
     hardening = mkOption {
       type = types.attrs;
       default = { };
-      example = { MemoryDenyWriteExecute = false; };
+      example = {
+        MemoryDenyWriteExecute = false;
+      };
       description = ''
         systemd settings merged over the module's hardening defaults. One key relaxes or
         tightens one setting; the defaults stay otherwise, which is the point of the option
@@ -459,7 +483,8 @@ in
       after = [ "network-online.target" ] ++ postgresUnits;
       environment = serviceEnvironment;
 
-      serviceConfig = hardeningDefaults
+      serviceConfig =
+        hardeningDefaults
         // cfg.hardening
         // {
           Type = "simple";
@@ -467,8 +492,9 @@ in
           # `migrate` is a separate process, run before the server binds: a migration that
           # fails fails the unit rather than leaving a serving process against a schema it
           # does not understand.
-          ExecStartPre = optional (cfg.database.enable && cfg.database.migrate)
-            "${cfg.package}/bin/${pname} migrate";
+          ExecStartPre = optional (
+            cfg.database.enable && cfg.database.migrate
+          ) "${cfg.package}/bin/${pname} migrate";
           Restart = "on-failure";
           RestartSec = 2;
           DynamicUser = cfg.dynamicUser;

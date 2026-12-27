@@ -1,0 +1,25 @@
+id: possible-tests
+language: Rust
+severity: error
+message: This source may contribute a Cargo test.
+rule:
+  any:
+    # Out-of-line modules may load tests. Even inline modules are rare in the small
+    # binaries using the opt-out, so do not try to prove them test-free.
+    - kind: mod_item
+    - kind: ERROR
+    - kind: macro_definition
+    - all:
+        - kind: macro_invocation
+        # Expansion inside a function cannot introduce a test visible to libtest.
+        - not:
+            inside:
+              kind: function_item
+              stopBy: end
+    - all:
+        - kind: attribute
+        - not:
+            # Built-in lint levels and the explicitly qualified Leptos component
+            # adapter cannot introduce tests. Unknown attributes (including cfg_attr,
+            # custom derives and test macros) must fall back to nextest.
+            regex: '^allow\s*\(|^::leptos::component$'

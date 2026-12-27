@@ -199,6 +199,11 @@ fn cargo_pins_match(
             false,
         ),
     ] {
+        // Backend-free products prune unused workspace entries. Cargo itself rejects a member
+        // inheriting a missing entry; a pin is checked here only while the dependency exists.
+        if deps.get(dep).is_none() {
+            continue;
+        }
         *checked += 1;
         let version = lookup(versions, table, key)?;
         let want = if exact {
@@ -769,8 +774,8 @@ fn sea_orm_cli_matches_the_sea_orm_crate(
             Some(got) => problems.push(format!(
                 "{file}: {dep} = {shown:?} is {got}, but versions.toml pins \
                  sea-orm-cli {tool} ({want}) — the CLI writes src/entities and this crate \
-                 reads them, so bump both together and re-run `entities` against a real \
-                 schema, diffing tools/xtask/fixtures/entities/",
+                 reads them, so bump both together; `just check-archetypes` then runs the CLI \
+                 against a real schema and diffs tools/xtask/fixtures/entities/",
                 file = repo::rel(root, &path)
             )),
             None => problems.push(format!(
@@ -789,6 +794,30 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn pruned_pins_are_optional_but_present_pins_must_match() {
+        let dir = TempDir::new().unwrap();
+        let versions: Value = toml::from_str(include_str!("../../../versions.toml")).unwrap();
+        let matching = format!(
+            "facet = \"={}\"",
+            lookup(&versions, "crates", "facet").unwrap()
+        );
+        for (entry, should_fail) in [
+            ("", false),
+            ("facet = \"=0.0.1\"", true),
+            (matching.as_str(), false),
+        ] {
+            std::fs::write(
+                dir.path().join("Cargo.toml"),
+                format!("[workspace.dependencies]\n{entry}\n"),
+            )
+            .unwrap();
+            let mut problems = Vec::new();
+            cargo_pins_match(dir.path(), &versions, &mut 0, &mut problems).unwrap();
+            assert_eq!(!problems.is_empty(), should_fail, "{problems:?}");
+        }
+    }
 
     /// The breakdown accounts for the whole count. See the twin of this test in
     /// `invariants`, which explains why it is the assertion that matters: here the list is

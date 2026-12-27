@@ -1,0 +1,1039 @@
+//! The issuer's web pages, through the real router — no database needed.
+//!
+//! Written by `cargo xtask add-auth-accounts --web` (RT-64 slice 3, `docs/adr/0031`). These
+//! prove what needs no Postgres: every page and its headers, CSRF on every POST, the cookie's
+//! attributes and its absence, the body limit, escaping, the forwarded-for rules, and that a
+//! web issuer requires its cookie key at load. A request that would reach the database fails
+//! against `dead_pool()`, so a test that passes here also proves the database was not touched.
+//! The flows that write rows are `accounts_web_pg.rs`.
+
+use std::path::PathBuf;
+
+use __snake__::auth::Accounts;
+use __snake__::config::{CONFIG_NAME, Settings};
+use __snake__::startup::{Reflection, Web};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use connectrpc::ErrorCode;
+use connectrpc::client::ServiceTransport;
+use http_body_util::BodyExt as _;
+use proto::r#gen::buffa::@PKG@::WhoamiRequest;
+use proto::r#gen::connect::@PKG@::@CLIENT@;
+use tower::ServiceExt as _;
+
+use crate::helpers::{client_config, dead_pool, test_accounts};
+
+/// The policy every page sends, as design §4.3 writes it.
+const CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; \
+                   form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+/// ADR 0029's clearing cookie, byte for byte.
+const CLEARED: &str = "__Host-session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0";
+
+/// A token with a link token's shape: 43 bytes of base64url.
+const LINK_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// Every POST route, and a body it accepts.
+const POSTS: &[(&str, &str)] = &[
+    ("/auth/password/login", "email=a%40example.com&password=x"),
+    ("/auth/password/register", "email=not-an-address&password=x"),
+    ("/auth/verify-email", "token=x&password=x"),
+    ("/auth/password/forgot", "email=not-an-address"),
+    ("/auth/password/reset", "token=x&password=x&confirm_password=y"),
+    ("/auth/password/change", "current_password=x&password=x&confirm_password=y"),
+    ("/auth/session", ""),
+    ("/auth/logout", ""),
+];
+
+/// The real router, with the verifier `main.rs` builds and the socket peer `serve` attaches.
+fn router(accounts: &Accounts) -> Router {
+    __snake__::startup::build_router(
+        dead_pool(),
+        accounts.clone(),
+        accounts.verifier(),
+        Reflection::Withheld,
+        Web::Absent,
+    )
+    .layer(axum::Extension(axum::extract::ConnectInfo(
+        "127.0.0.1:12345".parse::<std::net::SocketAddr>().expect("socket peer"),
+    )))
+}
+
+/// What came back: the status, the headers, the body as text.
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: String,
+}
+
+impl Answer {
+    fn header(&self, name: impl header::AsHeaderName) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    fn set_cookies(&self) -> Vec<&str> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect()
+    }
+}
+
+async fn send(router: &Router, request: Request<Body>) -> Answer {
+    let response = router.clone().oneshot(request).await.expect("the router answers");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.expect("a body").to_bytes();
+    Answer {
+        status,
+        headers,
+        body: String::from_utf8(bytes.to_vec()).expect("UTF-8"),
+    }
+}
+
+async fn get(router: &Router, path: &str) -> Answer {
+    send(router, Request::get(path).body(Body::empty()).unwrap()).await
+}
+
+/// A POST as our own pages make it: same-origin, form-encoded.
+fn same_origin(path: &str) -> axum::http::request::Builder {
+    Request::post(path)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+}
+
+async fn post(router: &Router, path: &str, body: &str) -> Answer {
+    send(router, same_origin(path).body(Body::from(body.to_owned())).unwrap()).await
+}
+
+/// `value`, form-encoded: everything but the unreserved characters as `%XX`.
+fn encoded(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Every page's headers (design §4.3), in `lang`.
+fn assert_page_headers(answer: &Answer, lang: &str, what: &str) {
+    assert_eq!(answer.header(header::CONTENT_SECURITY_POLICY), Some(CSP), "{what}");
+    assert_eq!(answer.header(header::CACHE_CONTROL), Some("no-store"), "{what}");
+    assert_eq!(answer.header(header::REFERRER_POLICY), Some("no-referrer"), "{what}");
+    assert_eq!(answer.header(header::X_CONTENT_TYPE_OPTIONS), Some("nosniff"), "{what}");
+    assert_eq!(answer.header(header::X_FRAME_OPTIONS), Some("DENY"), "{what}");
+    assert_eq!(answer.header("cross-origin-opener-policy"), Some("same-origin"), "{what}");
+    assert_eq!(answer.header(header::CONTENT_LANGUAGE), Some(lang), "{what}");
+    assert_eq!(answer.header(header::VARY), Some("Accept-Language"), "{what}");
+    assert_eq!(
+        answer.header(header::CONTENT_TYPE),
+        Some("text/html; charset=utf-8"),
+        "{what}"
+    );
+}
+
+/// Every page's markup (design §10): the language, one `<main>` and one `<h1>`, a title, no
+/// placeholder left, and a `<label for>` for every input a person sees.
+fn assert_page_markup(body: &str, lang: &str, what: &str) {
+    assert!(body.starts_with("<!doctype html>"), "{what}: {body}");
+    assert!(body.contains(&format!("<html lang=\"{lang}\">")), "{what}: {body}");
+    assert!(body.contains("<meta charset=\"utf-8\">"), "{what}");
+    assert!(body.contains("<meta name=\"viewport\""), "{what}");
+    assert!(!body.contains("<title></title>") && body.contains("<title>"), "{what}");
+    assert_eq!(body.matches("<main>").count(), 1, "{what}: one <main>");
+    assert_eq!(body.matches("<h1>").count(), 1, "{what}: one <h1>");
+    assert!(!body.contains("{{"), "{what}: a placeholder was left: {body}");
+    for input in body.split("<input").skip(1) {
+        let tag = &input[..input.find('>').expect("a closed tag")];
+        if tag.contains("type=\"hidden\"") {
+            continue;
+        }
+        let id = tag
+            .split("id=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("{what}: an input with no id: {tag}"));
+        assert!(
+            body.contains(&format!("<label for=\"{id}\">")),
+            "{what}: no label for {id}"
+        );
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Every page
+// -------------------------------------------------------------------------------------------------
+
+/// Every page this slice serves, each with the headers and markup every page must have: the GET
+/// pages, and the refusals that need no database (design §12, INFO-6 of 3a's review: `render`
+/// checks each template it renders, so rendering every page checks every template).
+#[tokio::test]
+async fn every_page_answers_with_its_headers_and_markup() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let pages = [
+        ("/auth/login", StatusCode::OK),
+        ("/auth/login?registered=1", StatusCode::OK),
+        ("/auth/login?reset=1", StatusCode::OK),
+        ("/auth/login?ended=1", StatusCode::OK),
+        (
+            &*format!("/auth/verify-email?token={LINK_TOKEN}"),
+            StatusCode::OK,
+        ),
+        ("/auth/verify-email?token=not%20a%20token", StatusCode::OK),
+        ("/auth/verify-email", StatusCode::OK),
+        ("/auth/password/forgot", StatusCode::OK),
+        ("/auth/password/forgot?sent=1", StatusCode::OK),
+        (
+            &*format!("/auth/password/reset?token={LINK_TOKEN}"),
+            StatusCode::OK,
+        ),
+        ("/auth/password/reset?token=not%20a%20token", StatusCode::OK),
+        ("/auth/password/reset", StatusCode::OK),
+        ("/auth/password/change", StatusCode::OK),
+    ];
+    for (path, status) in pages {
+        let answer = get(&router, path).await;
+        assert_eq!(answer.status, status, "{path}");
+        assert_page_headers(&answer, "en", path);
+        assert_page_markup(&answer.body, "en", path);
+        assert!(answer.set_cookies().is_empty(), "{path}: a page sets no cookie");
+    }
+    let refusals = [
+        // Not an address: the core's 400, before any database.
+        ("/auth/password/login", "email=nobody&password=x", StatusCode::BAD_REQUEST),
+        ("/auth/password/register", "email=nobody&password=x", StatusCode::BAD_REQUEST),
+        // A token past the bound: refused before anything.
+        (
+            "/auth/verify-email",
+            &*format!("token={}&password=x", "A".repeat(65)),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/auth/password/forgot", "email=nobody", StatusCode::BAD_REQUEST),
+        // The passwords differ, or the policy refuses them: the form again, the link kept.
+        (
+            "/auth/password/reset",
+            &*format!("token={LINK_TOKEN}&password=long+enough+one&confirm_password=another+one"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/auth/password/reset",
+            &*format!("token={LINK_TOKEN}&password=short&confirm_password=short"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/auth/password/reset",
+            &*format!("token={}&password=long+enough+one&confirm_password=long+enough+one", "A".repeat(65)),
+            StatusCode::BAD_REQUEST,
+        ),
+        // No session: refused before anything else.
+        (
+            "/auth/password/change",
+            "current_password=x&password=long+enough+one&confirm_password=long+enough+one",
+            StatusCode::UNAUTHORIZED,
+        ),
+    ];
+    for (path, body, status) in refusals {
+        let answer = post(&router, path, body).await;
+        assert_eq!(answer.status, status, "{path} {body}");
+        assert_page_headers(&answer, "en", path);
+        assert_page_markup(&answer.body, "en", path);
+        assert!(answer.body.contains("role=\"alert\""), "{path}: an error summary");
+    }
+}
+
+#[tokio::test]
+async fn the_language_follows_accept_language() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let answer = send(
+        &router,
+        Request::get("/auth/login")
+            .header(header::ACCEPT_LANGUAGE, "hr-HR;q=0.9, en;q=0.8")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_page_headers(&answer, "hr", "hr");
+    assert_page_markup(&answer.body, "hr", "hr");
+    assert!(answer.body.contains("<title>Prijava</title>"), "{}", answer.body);
+
+    // A language the product does not have falls back to English.
+    let answer = send(
+        &router,
+        Request::get("/auth/login")
+            .header(header::ACCEPT_LANGUAGE, "xx")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_page_headers(&answer, "en", "xx");
+    assert!(answer.body.contains("<title>Sign in</title>"), "{}", answer.body);
+}
+
+/// The sign-in page's two forms, as design §10 words their fields: `autocomplete`, the types,
+/// `required`, and `minlength`/`maxlength` on the new password only.
+#[tokio::test]
+async fn the_sign_in_page_has_both_forms_and_their_field_hints() {
+    let accounts = test_accounts();
+    let answer = get(&router(&accounts), "/auth/login").await;
+    let body = &answer.body;
+    assert!(body.contains("action=\"/auth/password/login\""), "{body}");
+    assert!(body.contains("action=\"/auth/password/register\""), "{body}");
+    for hint in [
+        "type=\"email\" autocomplete=\"username\" required",
+        "type=\"password\" autocomplete=\"current-password\" required aria-invalid",
+        "autocomplete=\"name\"",
+        "type=\"email\" autocomplete=\"email\" required",
+        "autocomplete=\"new-password\" required minlength=\"8\" maxlength=\"128\"",
+        "<button type=\"submit\">",
+    ] {
+        assert!(body.contains(hint), "{hint}: {body}");
+    }
+    assert_eq!(body.matches("minlength").count(), 1, "the sign-in password has no minimum");
+    assert!(
+        body.contains("<a href=\"/auth/password/forgot\">Forgot your password?</a>"),
+        "the way to a reset: {body}"
+    );
+}
+/// The forgot, reset and change forms' fields, as design §10 words them: `autocomplete`, and the
+/// policy's bounds on the new password and its confirmation only.
+#[tokio::test]
+async fn the_password_forms_have_their_field_hints() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let forgot = get(&router, "/auth/password/forgot").await.body;
+    assert!(forgot.contains("action=\"/auth/password/forgot\""), "{forgot}");
+    assert!(forgot.contains("type=\"email\" autocomplete=\"email\" required"), "{forgot}");
+    let new_password = "type=\"password\" autocomplete=\"new-password\" required minlength=\"8\" maxlength=\"128\"";
+    let reset = get(&router, &format!("/auth/password/reset?token={LINK_TOKEN}")).await.body;
+    assert!(reset.contains("action=\"/auth/password/reset\""), "{reset}");
+    assert_eq!(reset.matches(new_password).count(), 2, "the new password and its confirmation: {reset}");
+    assert!(reset.contains("name=\"confirm_password\""), "{reset}");
+    let change = get(&router, "/auth/password/change").await.body;
+    assert!(change.contains("action=\"/auth/password/change\""), "{change}");
+    assert!(
+        change.contains("name=\"current_password\" type=\"password\" autocomplete=\"current-password\" required aria-invalid"),
+        "the current password has no minimum: {change}"
+    );
+    assert_eq!(change.matches(new_password).count(), 2, "{change}");
+    assert!(!change.contains("name=\"token\""), "{change}");
+}
+
+// -------------------------------------------------------------------------------------------------
+// CSRF (W1, W2)
+// -------------------------------------------------------------------------------------------------
+
+/// Every POST × every request a browser makes cross-site, or a client makes with no browser's
+/// headers: 403, no body, no cookie. A same-origin request gets past the check.
+#[tokio::test]
+async fn every_auth_post_refuses_cross_site_requests() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let origin = "http://127.0.0.1:1";
+    let refused: &[(&str, &[(&str, &str)])] = &[
+        ("cross-site", &[("sec-fetch-site", "cross-site"), ("origin", origin)]),
+        ("same-site", &[("sec-fetch-site", "same-site"), ("origin", origin)]),
+        ("none without Origin", &[("sec-fetch-site", "none")]),
+        ("a foreign Origin", &[("origin", "https://evil.example")]),
+        ("Origin: null", &[("origin", "null")]),
+        ("no headers", &[]),
+    ];
+    for (path, body) in POSTS {
+        for (what, headers) in refused {
+            let mut request = Request::post(*path)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            for (name, value) in *headers {
+                request = request.header(*name, *value);
+            }
+            let answer = send(&router, request.body(Body::from(*body)).unwrap()).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{path}, {what}");
+            assert!(answer.body.is_empty(), "{path}, {what}: no body");
+            assert!(answer.set_cookies().is_empty(), "{path}, {what}: no cookie");
+        }
+        for (what, headers) in [
+            ("same-origin", &[("sec-fetch-site", "same-origin")][..]),
+            ("the Origin fallback", &[("origin", origin)][..]),
+        ] {
+            let mut request = Request::post(*path)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let answer = send(&router, request.body(Body::from(*body)).unwrap()).await;
+            assert_ne!(answer.status, StatusCode::FORBIDDEN, "{path}, {what} passes CSRF");
+        }
+    }
+}
+
+/// A mail link is a cross-site navigation: the pages it lands on must render for it.
+#[tokio::test]
+async fn a_cross_site_get_still_renders_the_pages() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    for path in [
+        "/auth/login".to_owned(),
+        format!("/auth/verify-email?token={LINK_TOKEN}"),
+        "/auth/password/forgot".to_owned(),
+        format!("/auth/password/reset?token={LINK_TOKEN}"),
+    ] {
+        let answer = send(
+            &router,
+            Request::get(&path)
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// The link pages (W4, W5)
+// -------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_malformed_token_is_the_invalid_link_page_and_is_not_echoed() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    for token in ["not%20a%20token", "%22%3E%3Cscript%3E", &"A".repeat(65), ""] {
+        let answer = get(&router, &format!("/auth/verify-email?token={token}")).await;
+        assert_eq!(answer.status, StatusCode::OK, "{token}");
+        assert!(answer.body.contains("This link does not work"), "{}", answer.body);
+        assert!(!answer.body.contains("name=\"token\""), "no form for {token}");
+        if !token.is_empty() {
+            assert!(!answer.body.contains(token), "{token} is not echoed");
+        }
+    }
+    let answer = get(&router, &format!("/auth/verify-email?token={LINK_TOKEN}")).await;
+    assert!(
+        answer.body.contains(&format!("<input type=\"hidden\" name=\"token\" value=\"{LINK_TOKEN}\">")),
+        "{}",
+        answer.body
+    );
+    // The POST's refusal writes a token back only if it could be a link's (review of #152,
+    // INFO-4). `dead_pool` refuses this one at the store, after the core's syntax checks.
+    let answer = post(&router, "/auth/verify-email", "token=%3Cscript%3E&password=x").await;
+    assert!(answer.body.contains("This link does not work"), "{}", answer.body);
+    assert!(!answer.body.contains("name=\"token\""), "no form for a token that is not a link's");
+    assert!(!answer.body.contains("script&gt;"), "{}", answer.body);
+}
+
+/// The reset link's page, as the verification link's: a token that could not be a link's is the
+/// invalid-link page, which offers a new link and never writes the token back.
+#[tokio::test]
+async fn a_malformed_reset_token_is_the_invalid_link_page_and_is_not_echoed() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    for token in ["not%20a%20token", "%22%3E%3Cscript%3E", &"A".repeat(65), ""] {
+        let answer = get(&router, &format!("/auth/password/reset?token={token}")).await;
+        assert_eq!(answer.status, StatusCode::OK, "{token}");
+        assert!(answer.body.contains("This link does not work"), "{}", answer.body);
+        assert!(
+            answer.body.contains("<a href=\"/auth/password/forgot\">"),
+            "a way to a new link: {}",
+            answer.body
+        );
+        assert!(!answer.body.contains("name=\"token\""), "no form for {token}");
+        if !token.is_empty() {
+            assert!(!answer.body.contains(token), "{token} is not echoed");
+        }
+    }
+    let answer = get(&router, &format!("/auth/password/reset?token={LINK_TOKEN}")).await;
+    assert!(
+        answer.body.contains(&format!("<input type=\"hidden\" name=\"token\" value=\"{LINK_TOKEN}\">")),
+        "{}",
+        answer.body
+    );
+    // A POST's refusal writes a token back only if it could be a link's: this one passes the
+    // core's checks, and `dead_pool` refuses it at the store.
+    let answer = post(
+        &router,
+        "/auth/password/reset",
+        "token=%3Cscript%3E&password=long+enough+one&confirm_password=long+enough+one",
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(answer.body.contains("This link does not work"), "{}", answer.body);
+    assert!(!answer.body.contains("name=\"token\""), "{}", answer.body);
+    assert!(!answer.body.contains("script&gt;"), "{}", answer.body);
+    for body in [
+        "token=%3Cscript%3E&password=long+enough+one&confirm_password=another+one",
+        &format!("token={}&password=x&confirm_password=x", "A".repeat(65)),
+    ] {
+        let answer = post(&router, "/auth/password/reset", body).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!answer.body.contains("name=\"token\""), "{body}: {}", answer.body);
+        assert!(!answer.body.contains("script&gt;") && !answer.body.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "{body}");
+    }
+}
+
+/// A refusal that leaves the link usable keeps it in the form, with the error on its field: the
+/// passwords differ (`confirm_password`), or the policy refuses the new one (`password`).
+#[tokio::test]
+async fn a_reset_refusal_before_the_link_keeps_it_in_the_form() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    for (body, field, words) in [
+        (
+            format!("token={LINK_TOKEN}&password=long+enough+one&confirm_password=another+one"),
+            "reset-confirm",
+            "The two passwords are not the same.",
+        ),
+        (
+            format!("token={LINK_TOKEN}&password=short&confirm_password=short"),
+            "reset-password",
+            "The password must be between 8 and 128 characters.",
+        ),
+    ] {
+        let answer = post(&router, "/auth/password/reset", &body).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            answer.body.contains(&format!("<input type=\"hidden\" name=\"token\" value=\"{LINK_TOKEN}\">")),
+            "{body}: the link stays: {}",
+            answer.body
+        );
+        assert!(answer.body.contains(words), "{body}: {}", answer.body);
+        let input = answer
+            .body
+            .split(&format!("<input id=\"{field}\""))
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .unwrap_or_else(|| panic!("{field}: {}", answer.body));
+        assert!(
+            input.contains("aria-invalid=\"true\"") && input.contains("reset-error"),
+            "{field} points at the error: {input}"
+        );
+        assert!(answer.set_cookies().is_empty(), "{body}");
+    }
+}
+
+/// The passwords' comparison is the form's own, and spends nothing: with one reset admission, two
+/// mismatches leave it for the next post (which `dead_pool` then refuses at the store, 500; a
+/// spent admission would be 429).
+#[tokio::test]
+async fn a_reset_whose_passwords_differ_spends_no_admission() {
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config { reset_ip: 1, ..accounts::testing::rate_limit() },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let router = router(&accounts);
+    for _ in 0..2 {
+        let answer = post(
+            &router,
+            "/auth/password/reset",
+            &format!("token={LINK_TOKEN}&password=long+enough+one&confirm_password=another+one"),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    }
+    let body = format!("token={LINK_TOKEN}&password=long+enough+one&confirm_password=long+enough+one");
+    assert_eq!(post(&router, "/auth/password/reset", &body).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let answer = post(&router, "/auth/password/reset", &body).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS, "the one admission is spent now");
+    assert!(
+        answer.body.contains(&format!("value=\"{LINK_TOKEN}\"")),
+        "a 429 leaves the link usable: {}",
+        answer.body
+    );
+}
+
+/// The forgot page's notice is the fixed one, with the link's lifetime from the settings, and
+/// says nothing about any address.
+#[tokio::test]
+async fn the_forgot_notice_is_fixed_and_names_the_links_lifetime() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let minutes = accounts.settings().reset_token_ttl_seconds / 60;
+    let sent = get(&router, "/auth/password/forgot?sent=1").await;
+    assert!(
+        sent.body.contains(&format!(
+            "<div role=\"status\" class=\"notice\"><p>If an account exists for that address, we sent it a link. It works for {minutes} minutes.</p></div>"
+        )),
+        "{}",
+        sent.body
+    );
+    assert!(sent.body.contains("required value=\"\""), "no address in the form: {}", sent.body);
+    let plain = get(&router, "/auth/password/forgot").await;
+    assert!(!plain.body.contains("role=\"status\""), "{}", plain.body);
+    let other = get(&router, "/auth/password/forgot?sent=2&email=a%40example.com").await;
+    assert_eq!(other.body, plain.body, "only the fixed flag shows the notice, and nothing is echoed");
+}
+
+/// A password change needs a live session: with no cookie, or one that does not open, it is 401
+/// and touches nothing — no budget (one admission, three posts), no database (`dead_pool` would
+/// be 500) — and leaves the cookie alone.
+#[tokio::test]
+async fn a_change_without_a_session_is_401_and_touches_nothing() {
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config { change_password_ip: 1, ..accounts::testing::rate_limit() },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let router = router(&accounts);
+    let body = "current_password=x&password=long+enough+one&confirm_password=long+enough+one";
+    for cookie in [None, Some("__Host-session=garbage"), Some("__Host-session=")] {
+        for _ in 0..3 {
+            let mut request = same_origin("/auth/password/change");
+            if let Some(cookie) = cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            let answer = send(&router, request.body(Body::from(body)).unwrap()).await;
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{cookie:?}");
+            assert!(answer.body.contains("Your session has ended. Sign in again."), "{}", answer.body);
+            assert!(answer.body.contains("<a href=\"/auth/login\">"), "{}", answer.body);
+            assert!(answer.set_cookies().is_empty(), "{cookie:?}: the cookie is left alone");
+            assert_page_headers(&answer, "en", "change");
+        }
+    }
+}
+
+/// A store error while reading the session's owner is 500, and stops there: no change, and the
+/// cookie is kept.
+#[tokio::test]
+async fn a_change_whose_session_cannot_be_read_is_500_and_keeps_the_cookie() {
+    let accounts = test_accounts();
+    let answer = send(
+        &router(&accounts),
+        same_origin("/auth/password/change")
+            .header(header::COOKIE, sealed_cookie(&accounts))
+            .body(Body::from("current_password=x&password=long+enough+one&confirm_password=long+enough+one"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(answer.set_cookies().is_empty(), "kept: {:?}", answer.set_cookies());
+    assert!(answer.body.contains("action=\"/auth/password/change\""), "the form again: {}", answer.body);
+    assert_page_headers(&answer, "en", "change");
+}
+
+/// W4: the page a link lands on sends no `Referer`, is not stored, loads nothing from another
+/// origin, posts the token in its body and strips it from the address bar.
+#[tokio::test]
+async fn token_pages_send_the_leak_headers_and_no_foreign_url() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    for path in [
+        format!("/auth/verify-email?token={LINK_TOKEN}"),
+        "/auth/verify-email?token=bad%20token".to_owned(),
+        format!("/auth/password/reset?token={LINK_TOKEN}"),
+        "/auth/password/reset?token=bad%20token".to_owned(),
+    ] {
+        let answer = get(&router, &path).await;
+        assert_eq!(answer.header(header::REFERRER_POLICY), Some("no-referrer"), "{path}");
+        assert_eq!(answer.header(header::CACHE_CONTROL), Some("no-store"), "{path}");
+        assert_eq!(answer.header(header::CONTENT_SECURITY_POLICY), Some(CSP), "{path}");
+        assert!(!answer.body.contains("http://"), "{path}: {}", answer.body);
+        assert!(!answer.body.contains("https://"), "{path}: {}", answer.body);
+    }
+    for path in ["/auth/verify-email", "/auth/password/reset"] {
+        let answer = get(&router, &format!("{path}?token={LINK_TOKEN}")).await;
+        assert!(
+            answer
+                .body
+                .contains("<script src=\"/auth/assets/strip-token.js\" defer></script>"),
+            "{path}: {}",
+            answer.body
+        );
+    }
+    // The pages a link does not land on load no script.
+    for path in ["/auth/login", "/auth/password/forgot", "/auth/password/change"] {
+        assert!(!get(&router, path).await.body.contains("<script"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_form_action_has_no_query() {
+    let accounts = test_accounts();
+    let answer = get(&router(&accounts), &format!("/auth/verify-email?token={LINK_TOKEN}")).await;
+    assert!(answer.body.contains("action=\"/auth/verify-email\""), "{}", answer.body);
+    assert!(!answer.body.contains("action=\"/auth/verify-email?"), "{}", answer.body);
+    let answer = get(&router(&accounts), &format!("/auth/password/reset?token={LINK_TOKEN}")).await;
+    assert!(answer.body.contains("action=\"/auth/password/reset\""), "{}", answer.body);
+    assert!(!answer.body.contains("action=\"/auth/password/reset?"), "{}", answer.body);
+}
+
+// -------------------------------------------------------------------------------------------------
+// The session's cookie (W9, W14) and the JSON routes
+// -------------------------------------------------------------------------------------------------
+
+/// No cookie: 401, cleared, and nothing spent. `dead_pool` would answer 500 if the database were
+/// asked, and with one refresh admission a spent one would make the second call 429.
+#[tokio::test]
+async fn session_without_a_cookie_is_401_clears_it_and_touches_nothing() {
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config { refresh_ip: 1, ..accounts::testing::rate_limit() },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let router = router(&accounts);
+    for _ in 0..3 {
+        let answer = post(&router, "/auth/session", "").await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer.set_cookies(), [CLEARED], "ADR 0029's clearing cookie");
+        assert_eq!(answer.header(header::CACHE_CONTROL), Some("no-store"));
+        assert_eq!(answer.header(header::X_CONTENT_TYPE_OPTIONS), Some("nosniff"));
+    }
+}
+
+/// W14: a cookie that does not open with the key is no session: 401 and cleared, untouched
+/// database, as for none.
+#[tokio::test]
+async fn a_tampered_cookie_is_401_and_cleared() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let key = accounts.web().cookie_key.clone();
+    let genuine = accounts::web::cookies::SessionValue::new("t".repeat(43)).to_cookie_value(&key);
+    let mut tampered = genuine.into_bytes();
+    let last = tampered.len() - 1;
+    tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+    let tampered = String::from_utf8(tampered).unwrap();
+    let other_key = accounts::web::cookies::CookieKeySetting::new(
+        "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=".to_owned(),
+    )
+    .decode()
+    .unwrap();
+    let foreign = accounts::web::cookies::SessionValue::new("t".repeat(43)).to_cookie_value(&other_key);
+    for cookie in [tampered, foreign, "garbage".to_owned()] {
+        let answer = send(
+            &router,
+            same_origin("/auth/session")
+                .header(header::COOKIE, format!("__Host-session={cookie}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{cookie}");
+        assert_eq!(answer.set_cookies(), [CLEARED], "{cookie}");
+    }
+}
+
+/// A cookie this issuer could have sealed, around a token no store has. Against `dead_pool()`
+/// every store call fails, which is how these tests reach the error branches with no database.
+fn sealed_cookie(accounts: &Accounts) -> String {
+    let value = accounts::web::cookies::SessionValue::new("t".repeat(43))
+        .to_cookie_value(&accounts.web().cookie_key);
+    format!("__Host-session={value}")
+}
+
+async fn session_with(router: &Router, cookie: &str) -> Answer {
+    send(
+        router,
+        same_origin("/auth/session")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// Design §3.2: a store error on `/auth/session` is 500 and **keeps** the cookie, so the SPA
+/// retries; clearing it would sign every open tab out at a database hiccup (review of #152,
+/// LOW-1).
+#[tokio::test]
+async fn session_with_a_store_error_is_500_and_keeps_the_cookie() {
+    let accounts = test_accounts();
+    let answer = session_with(&router(&accounts), &sealed_cookie(&accounts)).await;
+    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(answer.set_cookies().is_empty(), "kept: {:?}", answer.set_cookies());
+    assert_eq!(answer.header(header::CACHE_CONTROL), Some("no-store"));
+}
+
+/// Design §3.2: over the refresh budget, `/auth/session` is 429 and keeps the cookie too. The
+/// first call spends the one admission (and meets the dead store), the second is refused by it.
+#[tokio::test]
+async fn session_over_its_budget_is_429_and_keeps_the_cookie() {
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config { refresh_ip: 1, ..accounts::testing::rate_limit() },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let router = router(&accounts);
+    let cookie = sealed_cookie(&accounts);
+    assert_eq!(session_with(&router, &cookie).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let answer = session_with(&router, &cookie).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(answer.set_cookies().is_empty(), "kept: {:?}", answer.set_cookies());
+}
+
+/// Design §3.4: a logout the store cannot record is 500, and still clears the cookie: the user
+/// asked to be signed out, and the SPA drops its token whatever the status (review of #152,
+/// LOW-1).
+#[tokio::test]
+async fn logout_with_a_store_error_is_500_and_still_clears() {
+    let accounts = test_accounts();
+    let answer = send(
+        &router(&accounts),
+        same_origin("/auth/logout")
+            .header(header::COOKIE, sealed_cookie(&accounts))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(answer.set_cookies(), [CLEARED]);
+    assert_eq!(answer.body, r#"{"end_session_endpoint":null}"#);
+}
+
+#[tokio::test]
+async fn logout_without_a_cookie_is_200_clears_it_and_names_no_endpoint() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    for cookie in [None, Some("__Host-session=garbage")] {
+        let mut request = same_origin("/auth/logout");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let answer = send(&router, request.body(Body::empty()).unwrap()).await;
+        assert_eq!(answer.status, StatusCode::OK, "{cookie:?}");
+        assert_eq!(answer.set_cookies(), [CLEARED], "{cookie:?}");
+        assert_eq!(answer.body, r#"{"end_session_endpoint":null}"#, "{cookie:?}");
+        assert_eq!(answer.header(header::CACHE_CONTROL), Some("no-store"));
+    }
+}
+
+/// GET on a POST route is 405, and no route here shadows the JWKS or the API.
+#[tokio::test]
+async fn the_routes_shadow_nothing_and_get_on_a_post_is_405() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    for path in ["/auth/password/login", "/auth/password/register", "/auth/session", "/auth/logout"] {
+        assert_eq!(get(&router, path).await.status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
+    }
+    assert_eq!(get(&router, "/.well-known/jwks.json").await.status, StatusCode::OK);
+    let error = @CLIENT@::new(ServiceTransport::new(router.clone()), client_config())
+        .whoami(WhoamiRequest::default())
+        .await
+        .expect_err("anonymous");
+    assert_eq!(error.code, ErrorCode::Unauthenticated, "the API still answers");
+}
+
+#[tokio::test]
+async fn the_assets_are_served_cacheable_and_typed() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    for (path, content_type, needle) in [
+        ("/auth/assets/auth.css", "text/css; charset=utf-8", ":focus-visible"),
+        (
+            "/auth/assets/strip-token.js",
+            "text/javascript; charset=utf-8",
+            "history.replaceState(null, \"\", location.pathname);",
+        ),
+    ] {
+        let answer = get(&router, path).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+        assert_eq!(answer.header(header::CONTENT_TYPE), Some(content_type), "{path}");
+        assert_eq!(answer.header(header::CACHE_CONTROL), Some("public, max-age=3600"), "{path}");
+        assert_eq!(answer.header(header::X_CONTENT_TYPE_OPTIONS), Some("nosniff"), "{path}");
+        assert!(answer.body.contains(needle), "{path}");
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Input (W3, W8, W16)
+// -------------------------------------------------------------------------------------------------
+
+/// W16: a body past 16 KiB is refused before it is read whole.
+#[tokio::test]
+async fn an_oversized_form_is_413() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let body = format!("email=a%40example.com&password={}", "x".repeat(17 * 1024));
+    for path in [
+        "/auth/password/login",
+        "/auth/password/register",
+        "/auth/verify-email",
+        "/auth/password/forgot",
+        "/auth/password/reset",
+        "/auth/password/change",
+    ] {
+        let answer = post(&router, path, &body).await;
+        assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        assert_page_headers(&answer, "en", path);
+    }
+}
+
+/// A body that is not a form is the 400 page, not axum's plain-text rejection.
+#[tokio::test]
+async fn a_body_that_is_not_a_form_is_the_400_page() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let answer = send(
+        &router,
+        Request::post("/auth/password/login")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"email":"a@example.com"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_page_headers(&answer, "en", "json");
+    assert_page_markup(&answer.body, "en", "json");
+}
+
+/// W3: what a form echoes back is escaped, wherever it lands.
+#[tokio::test]
+async fn echoed_input_is_escaped() {
+    let accounts = test_accounts();
+    let router = router(&accounts);
+    let hostile = "\"><script>alert(1)</script>{{lang}}";
+    for path in ["/auth/password/login", "/auth/password/register", "/auth/password/forgot"] {
+        let body = format!(
+            "email={}&password=x&display_name={}",
+            encoded(hostile),
+            encoded(hostile)
+        );
+        let answer = post(&router, path, &body).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}: not an address");
+        assert!(!answer.body.contains("<script>alert"), "{path}: {}", answer.body);
+        assert!(
+            answer.body.contains("value=\"&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;{{lang}}\""),
+            "{path}: escaped once and never expanded: {}",
+            answer.body
+        );
+    }
+}
+
+async fn invalid_registration(router: &Router, forwarded: &str) -> StatusCode {
+    let answer = send(
+        router,
+        same_origin("/auth/password/register")
+            .header("x-forwarded-for", forwarded)
+            .body(Body::from("email=not-an-address&password=long+enough+password"))
+            .unwrap(),
+    )
+    .await;
+    answer.status
+}
+
+fn with_register_ip(trusted_proxy_hops: usize) -> Accounts {
+    Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config {
+            register_ip: 1,
+            trusted_proxy_hops,
+            ..accounts::testing::rate_limit()
+        },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap()
+}
+
+/// W8: with no trusted proxy, `X-Forwarded-For` is ignored, so a caller cannot pick a fresh
+/// bucket by writing one. With one registration admission, the second is 429 whatever it says.
+#[tokio::test]
+async fn forwarded_for_is_ignored_without_trusted_hops() {
+    let router = router(&with_register_ip(0));
+    assert_eq!(invalid_registration(&router, "198.51.100.1").await, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_registration(&router, "198.51.100.2").await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// W8: with N trusted hops, exactly the N rightmost entries are read.
+#[tokio::test]
+async fn forwarded_for_reads_the_rightmost_n_with_hops() {
+    let router = router(&with_register_ip(2));
+    assert_eq!(invalid_registration(&router, "198.51.100.1, 203.0.113.1").await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid_registration(&router, "198.51.100.1, 203.0.113.2").await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the same client network behind another proxy hop"
+    );
+    assert_eq!(invalid_registration(&router, "198.51.100.2, 203.0.113.1").await, StatusCode::BAD_REQUEST);
+}
+
+/// W8: a malformed trusted suffix is a 400 page, never the proxy's shared bucket, and comes
+/// before any database work.
+#[tokio::test]
+async fn a_malformed_trusted_suffix_is_400() {
+    let router = router(&with_register_ip(2));
+    for forwarded in ["malformed, 203.0.113.3", "203.0.113.4"] {
+        let answer = send(
+            &router,
+            same_origin("/auth/password/login")
+                .header("x-forwarded-for", forwarded)
+                .body(Body::from("email=a%40example.com&password=x"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{forwarded}");
+        assert!(answer.body.contains("role=\"alert\""), "{forwarded}: a page");
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// W22, the web half: a web issuer requires its cookie key at load
+// -------------------------------------------------------------------------------------------------
+
+fn committed() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config")
+}
+
+fn load(environment: &[(&str, &str)]) -> Settings {
+    settings::load_from_env(
+        &committed(),
+        CONFIG_NAME,
+        "production",
+        environment
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    )
+    .expect("the committed configuration loads")
+}
+
+fn deployment() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("APP__AUTH__PUBLIC_URL", "https://app.example.com"),
+        ("APP__AUTH__ISSUER__SIGNING_KEY", accounts::testing::SIGNING_KEY_A_PEM),
+        ("APP__AUTH__EMAIL__TRANSPORT", "smtp"),
+        ("APP__AUTH__EMAIL__FROM", "sender@example.com"),
+        ("APP__AUTH__EMAIL__SMTP__HOST", "localhost"),
+        ("APP__AUTH__EMAIL__SMTP__PORT", "465"),
+        ("APP__AUTH__EMAIL__SMTP__TLS", "implicit"),
+    ]
+}
+
+#[test]
+fn a_web_issuer_requires_a_cookie_key_at_load() {
+    let settings = load(&deployment());
+    assert!(!settings.auth.cookie_key.is_set(), "the committed file carries no key");
+    let message = settings
+        .auth
+        .validate_web(Some("test"))
+        .expect_err("no cookie key must stop a web issuer")
+        .to_string();
+    assert!(message.contains("auth.cookie_key"), "name it: {message}");
+    assert!(message.contains("APP__AUTH__COOKIE_KEY_FILE"), "name the fix: {message}");
+    let message = Accounts::new(&settings.auth).expect_err("nor at the constructor").to_string();
+    assert!(message.contains("auth.cookie_key"), "{message}");
+
+    let mut environment = deployment();
+    environment.push(("APP__AUTH__COOKIE_KEY", accounts::testing::COOKIE_KEY));
+    let settings = load(&environment);
+    let web = settings.auth.validate_web(Some("test")).expect("a complete web issuer");
+    assert_eq!(web.public_origin, "https://app.example.com");
+    let accounts = Accounts::new(&settings.auth).expect("the constructor agrees");
+    assert_eq!(accounts.web().public_origin, "https://app.example.com");
+}
+
+#[test]
+fn a_web_issuer_refuses_a_public_url_browsers_cannot_use() {
+    let mut environment = deployment();
+    environment.retain(|(key, _)| *key != "APP__AUTH__PUBLIC_URL");
+    environment.push(("APP__AUTH__PUBLIC_URL", "https://app.example.com/path"));
+    environment.push(("APP__AUTH__COOKIE_KEY", accounts::testing::COOKIE_KEY));
+    let message = load(&environment)
+        .auth
+        .validate_web(Some("test"))
+        .expect_err("not an origin")
+        .to_string();
+    assert!(message.contains("auth.public_url"), "{message}");
+}

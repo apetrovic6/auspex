@@ -1,0 +1,574 @@
+
+// Security review #115 probes, converted from target/brief/security-probes-115.rs into
+// fixed-behavior regressions. These share the real router/Postgres/Inbox helpers above.
+
+fn rs_accounts(config: accounts::rate_limit::Config) -> Accounts {
+    Accounts::new(&accounts::AuthSettings {
+        rate_limit: config, ..accounts::testing::settings()
+    }).unwrap()
+}
+
+async fn rs_call(
+    db: &DatabaseConnection, accounts: &Accounts, method: &str,
+    body: serde_json::Value, peer: &str, forwarded: &[&str],
+) -> axum::http::StatusCode {
+    use tower::ServiceExt as _;
+    let router = __snake__::startup::build_router(
+        db.clone(), accounts.clone(), accounts.verifier(), Reflection::Withheld, Web::Absent,
+    ).layer(axum::Extension(axum::extract::ConnectInfo(
+        peer.parse::<std::net::SocketAddr>().unwrap(),
+    )));
+    let mut request = axum::http::Request::post(format!(
+        "{}/auth.v1.AuthService/{method}", __snake__::API_PREFIX
+    )).header("content-type", "application/json").header("connect-protocol-version", "1");
+    for value in forwarded {
+        request = request.header("x-forwarded-for", *value);
+    }
+    router.oneshot(request.body(axum::body::Body::from(body.to_string())).unwrap())
+        .await.unwrap().status()
+}
+
+fn bad_register() -> serde_json::Value {
+    serde_json::json!({"email": "not-an-address", "password": PASSWORD})
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_ipv6_addresses_in_one_64_share_buckets() {
+    let db = database().await;
+    let accounts = rs_accounts(accounts::rate_limit::Config { register_ip: 1, ..accounts::testing::rate_limit() });
+    assert_eq!(rs_call(&db, &accounts, "RegisterAccount", bad_register(), "[2001:db8:1:2::1]:1000", &[]).await,
+        axum::http::StatusCode::BAD_REQUEST);
+    for host in 1..=20u32 {
+        let peer = format!("[2001:db8:1:2::{host:x}]:1001");
+        assert_eq!(rs_call(&db, &accounts, "RegisterAccount", bad_register(), &peer, &[]).await,
+            axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(rs_call(&db, &accounts, "RegisterAccount", bad_register(), "[2001:db8:1:3::1]:1000", &[]).await,
+        axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_refilled_tracked_slots_are_reclaimed_before_overflow() {
+    let db = database().await;
+    // Deliberately NOT `testing::rate_limit()`: this test needs slots to become debt-free, and
+    // the three-second sleep below only covers one refill because 30 per 60 s is a 2 s period.
+    let accounts = rs_accounts(accounts::rate_limit::Config {
+        max_keys: 2, register_ip: 30, register_overflow: 1, ..Default::default()
+    });
+    for peer in ["192.0.2.1:1", "192.0.2.2:1"] {
+        assert_eq!(rs_call(&db, &accounts, "RegisterAccount", bad_register(), peer, &[]).await,
+            axum::http::StatusCode::BAD_REQUEST);
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    for peer in ["192.0.2.3:1", "198.51.100.9:1"] {
+        assert_eq!(rs_call(&db, &accounts, "RegisterAccount", bad_register(), peer, &[]).await,
+            axum::http::StatusCode::BAD_REQUEST, "debt-free slots must not force overflow");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_failed_login_network_does_not_lock_out_the_owner_elsewhere() {
+    let db = database().await;
+    let open = accounts_with(true);
+    let email = address();
+    verified_account(&db, &client(&db, &open), &email).await;
+    let accounts = rs_accounts(accounts::testing::rate_limit());
+    for port in 0..5 {
+        assert_eq!(rs_call(&db, &accounts, "Login",
+            serde_json::json!({"email": email, "password": "wrong password"}),
+            &format!("203.0.113.66:{port}"), &[]).await, axum::http::StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(rs_call(&db, &accounts, "Login",
+        serde_json::json!({"email": email, "password": PASSWORD}), "203.0.113.66:9", &[]).await,
+        axum::http::StatusCode::TOO_MANY_REQUESTS, "empty failure budget refuses even a correct password");
+    for _ in 0..6 {
+        assert_eq!(rs_call(&db, &accounts, "Login",
+            serde_json::json!({"email": email, "password": PASSWORD}), "198.51.100.20:1", &[]).await,
+            axum::http::StatusCode::OK, "correct passwords do not spend failure capacity");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_hourly_backstop_caps_distributed_password_guessing() {
+    let db = database().await;
+    let open = accounts_with(true);
+    let email = address();
+    verified_account(&db, &client(&db, &open), &email).await;
+    // A small quota and the test-stretched period keep argon2 runtime from refilling this
+    // hourly bucket. The core test exercises the default 100-failure boundary without work.
+    let accounts = rs_accounts(accounts::rate_limit::Config {
+        login_failed_email: 3, ..accounts::testing::rate_limit()
+    });
+    for network in 1..=3 {
+        assert_eq!(rs_call(&db, &accounts, "Login",
+            serde_json::json!({"email": email, "password": "wrong password"}),
+            &format!("198.51.100.{network}:1"), &[]).await, axum::http::StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(rs_call(&db, &accounts, "Login",
+        serde_json::json!({"email": email, "password": PASSWORD}), "203.0.113.200:1", &[]).await,
+        axum::http::StatusCode::TOO_MANY_REQUESTS, "the hourly backstop caps every network");
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_verify_email_429_requires_a_live_link() {
+    let db = database().await;
+    let open = accounts_with(true);
+    let email = address();
+    client(&db, &open).register_account(register(&email)).await.unwrap();
+    let token = verification_token(&db, &email).await;
+    let accounts = rs_accounts(accounts::rate_limit::Config { verify_email: 1, ..accounts::testing::rate_limit() });
+    for port in 0..3 {
+        let dead = rs_call(&db, &accounts, "VerifyEmail",
+            serde_json::json!({"token": format!("{token}x"), "password": "guess"}),
+            &format!("192.0.2.{}:1", 10 + port), &[]).await;
+        let live = rs_call(&db, &accounts, "VerifyEmail",
+            serde_json::json!({"token": token, "password": "guess"}),
+            &format!("192.0.2.{}:1", 20 + port), &[]).await;
+        assert_eq!(dead, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(live, if port == 0 { axum::http::StatusCode::UNAUTHORIZED }
+            else { axum::http::StatusCode::TOO_MANY_REQUESTS });
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_verified_address_notices_have_an_independent_hourly_budget() {
+    let db = database().await;
+    let open = accounts_with(true);
+    let email = address();
+    verified_account(&db, &client(&db, &open), &email).await;
+    let before = scalar_i64(&db, "SELECT count(*) FROM outbound_email WHERE recipient = $1", &email).await;
+    let accounts = rs_accounts(accounts::rate_limit::Config {
+        register_ip: 100, register_email: 100, ..accounts::testing::rate_limit()
+    });
+    for network in 1..=6 {
+        let status = rs_call(&db, &accounts, "RegisterAccount",
+            serde_json::json!({"email": email, "password": "a stranger's password"}),
+            &format!("203.0.113.{network}:1"), &[]).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "notice suppression is silent");
+    }
+    let after = scalar_i64(&db, "SELECT count(*) FROM outbound_email WHERE recipient = $1", &email).await;
+    assert_eq!(after - before, 1, "one notice per address/hour, across networks");
+}
+
+async fn rs_row_versions(db: &DatabaseConnection, user: uuid::Uuid) -> String {
+    let row = db.query_one(Statement::from_sql_and_values(DbBackend::Postgres,
+        "SELECT concat_ws('|', \
+           (SELECT xmin::text || ':' || to_jsonb(u)::text FROM users u WHERE id = $1::uuid), \
+           (SELECT string_agg(xmin::text || ':' || coalesce(credential, ''), ',') FROM identities WHERE user_id = $1::uuid), \
+           (SELECT string_agg(xmin::text || ':' || coalesce(revoked_at::text, 'live'), ',' ORDER BY id) FROM refresh_tokens WHERE user_id = $1::uuid), \
+           (SELECT string_agg(xmin::text || ':' || coalesce(used_at::text, 'unused'), ',' ORDER BY id) FROM one_time_tokens WHERE user_id = $1::uuid), \
+           (SELECT count(*)::text FROM outbound_email o JOIN users u ON u.email = o.recipient WHERE u.id = $1::uuid)) AS v",
+        [user.to_string().into()])).await.unwrap().unwrap();
+    row.try_get("", "v").unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_a_suppressed_replacement_writes_no_row_version() {
+    let db = database().await;
+    let accounts = rs_accounts(accounts::rate_limit::Config { register_ip: 100, register_email: 100, ..accounts::testing::rate_limit() });
+    let client = client(&db, &accounts);
+    let email = address();
+    client.register_account(RegisterAccountRequest { password: STRANGER.to_owned(), ..register(&email) }).await.unwrap();
+    let _ = verification_token(&db, &email).await;
+    client.register_account(RegisterAccountRequest { password: OWNER.to_owned(), ..register(&email) }).await.unwrap();
+    let _ = verification_token(&db, &email).await;
+    let canonical = accounts::email::canonicalize(&email).unwrap();
+    let store = __snake__::auth::store::SqlStore::new(db.clone());
+    let user = store.password_login(&canonical).await.unwrap().unwrap().user_id;
+    accounts::Sessions::new(store.clone(), accounts.settings().lifetimes())
+        .require_verified_email(false).start(user, Guard::Active).await.unwrap();
+    let before = rs_row_versions(&db, user).await;
+    for _ in 0..3 {
+        client.register_account(RegisterAccountRequest { password: SECOND.to_owned(), ..register(&email) }).await.unwrap();
+    }
+    assert_eq!(before, rs_row_versions(&db, user).await, "suppression must write no row");
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_concurrent_replacements_admit_exactly_one() {
+    let db = database().await;
+    let accounts = rs_accounts(accounts::rate_limit::Config { register_ip: 100, register_email: 100, ..accounts::testing::rate_limit() });
+    let email = address();
+    client(&db, &accounts).register_account(RegisterAccountRequest { password: STRANGER.to_owned(), ..register(&email) }).await.unwrap();
+    let mut tasks = Vec::new();
+    for n in 0..12 {
+        let (db, accounts, email) = (db.clone(), accounts.clone(), email.clone());
+        tasks.push(tokio::spawn(async move {
+            client(&db, &accounts).register_account(RegisterAccountRequest {
+                password: format!("racing registrant number {n}"), ..register(&email)
+            }).await.map(connectrpc::UnaryResponse::into_owned)
+        }));
+    }
+    let mut answers = Vec::new();
+    for task in tasks { answers.push(task.await.unwrap().unwrap()); }
+    assert!(answers.windows(2).all(|w| w[0] == w[1]), "uniform answers");
+    let mails = scalar_i64(&db, "SELECT count(*) FROM outbound_email WHERE recipient = $1", &email).await;
+    let canonical = accounts::email::canonicalize(&email).unwrap();
+    let row = __snake__::auth::store::SqlStore::new(db.clone()).password_login(&canonical).await.unwrap().unwrap();
+    let mut winners = 0;
+    for n in 0..12 {
+        if accounts::password::verify(format!("racing registrant number {n}"), Some(row.credential.clone())).await.unwrap() {
+            winners += 1;
+        }
+    }
+    let stranger = accounts::password::verify(STRANGER.to_owned(), Some(row.credential)).await.unwrap();
+    assert_eq!((mails, winners, stranger), (2, 1, false));
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_forwarded_chain_shapes() {
+    let db = database().await;
+    let accounts = rs_accounts(accounts::rate_limit::Config { register_ip: 1, trusted_proxy_hops: 1, ..accounts::testing::rate_limit() });
+    let proxy = "10.0.0.5:4000";
+    for (headers, expected) in [
+        (vec!["198.51.100.50"], axum::http::StatusCode::BAD_REQUEST),
+        (vec!["198.51.100.50"], axum::http::StatusCode::TOO_MANY_REQUESTS),
+        (vec!["junk, 198.51.100.50"], axum::http::StatusCode::TOO_MANY_REQUESTS),
+        (vec!["junk", "198.51.100.52"], axum::http::StatusCode::BAD_REQUEST),
+        (vec!["198.51.100.52"], axum::http::StatusCode::TOO_MANY_REQUESTS),
+        (vec!["198.51.100.61:443"], axum::http::StatusCode::BAD_REQUEST),
+        (vec!["198.51.100.61"], axum::http::StatusCode::TOO_MANY_REQUESTS),
+        (vec!["[2001:db8:8::8]"], axum::http::StatusCode::BAD_REQUEST),
+        (vec!["[2001:db8:8::8]:443"], axum::http::StatusCode::TOO_MANY_REQUESTS),
+        (vec!["::ffff:198.51.100.60"], axum::http::StatusCode::BAD_REQUEST),
+        (vec!["198.51.100.60"], axum::http::StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        assert_eq!(rs_call(&db, &accounts, "RegisterAccount", bad_register(), proxy, &headers).await, expected);
+    }
+    for bad in ["fe80::1%eth0", "001.002.003.004", "junk", ""] {
+        assert_eq!(rs_call(&db, &accounts, "RegisterAccount", bad_register(), proxy, &[bad]).await,
+            axum::http::StatusCode::BAD_REQUEST);
+    }
+    assert!(accounts.limiter().check_ip(accounts::rate_limit::Operation::Register, "10.0.0.5".parse().unwrap()),
+        "invalid trusted input must not spend the proxy's budget");
+}
+
+fn rs_median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_timing_registration_states_and_login() {
+    let _timed = PASSWORD_WORK.lock().await;
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let client = client(&db, &accounts);
+    let (mut new, mut replaced, mut suppressed, mut taken) = (vec![], vec![], vec![], vec![]);
+    let limited = rs_accounts(accounts::rate_limit::Config {
+        register_ip: 60_000, register_email: 60_000, login_ip: 60_000,
+        login_failed_network: 60_000, login_failed_email: 60_000, ..accounts::testing::rate_limit()
+    });
+    let lclient = crate::accounts_pg::client(&db, &limited);
+    let verified = address();
+    verified_account(&db, &client, &verified).await;
+    let time = |start: std::time::Instant| start.elapsed().as_secs_f64();
+    for _ in 0..15 {
+        let email = address();
+        let t = std::time::Instant::now(); lclient.register_account(register(&email)).await.unwrap(); new.push(time(t));
+        let t = std::time::Instant::now(); lclient.register_account(register(&email)).await.unwrap(); replaced.push(time(t));
+        let t = std::time::Instant::now(); lclient.register_account(register(&email)).await.unwrap(); suppressed.push(time(t));
+        let t = std::time::Instant::now(); lclient.register_account(register(&verified)).await.unwrap(); taken.push(time(t));
+    }
+    let baseline = rs_median(new);
+    for median in [rs_median(replaced), rs_median(suppressed), rs_median(taken)] {
+        assert!(median * 4.0 > baseline && baseline * 4.0 > median, "registration must pay the same argon2 cost");
+    }
+    let (mut unknown, mut wrong) = (vec![], vec![]);
+    for _ in 0..15 {
+        let t = std::time::Instant::now(); lclient.login(login(&address(), "x")).await.unwrap_err(); unknown.push(time(t));
+        let t = std::time::Instant::now(); lclient.login(login(&verified, "x")).await.unwrap_err(); wrong.push(time(t));
+    }
+    let (unknown, wrong) = (rs_median(unknown), rs_median(wrong));
+    assert!(unknown * 4.0 > wrong && wrong * 4.0 > unknown, "dummy work must match wrong-password work");
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_oversized_inputs_are_refused_before_authentication_work() {
+    let db = database().await;
+    let accounts = rs_accounts(accounts::testing::rate_limit());
+    let expanded = format!("{}@example.com", "\u{fdfa}".repeat((4 * 1024 * 1024 - 200) / 3));
+    assert_eq!(rs_call(&db, &accounts, "Login",
+        serde_json::json!({"email": expanded, "password": "x"}), "192.0.2.99:1", &[]).await,
+        axum::http::StatusCode::BAD_REQUEST);
+    let email = address();
+    for (method, body) in [
+        ("RegisterAccount", serde_json::json!({"email": format!("{email}{}", " ".repeat(321)), "password": PASSWORD})),
+        ("RegisterAccount", serde_json::json!({"email": email, "password": PASSWORD, "displayName": " ".repeat(401)})),
+        ("Login", serde_json::json!({"email": email, "password": "x".repeat(513)})),
+        ("VerifyEmail", serde_json::json!({"token": "missing", "password": "x".repeat(513)})),
+    ] {
+        assert_eq!(rs_call(&db, &accounts, method, body, "192.0.2.99:1", &[]).await,
+            axum::http::StatusCode::BAD_REQUEST, "reject raw sizes, even when trim would make them small");
+    }
+
+    // ChangePassword (slice 4a), signed in so the bound is what answers: both passwords are
+    // bounded before admission and before any argon2, a 4 MiB one included.
+    let (access, _) = signed_in(&db, &client(&db, &accounts_with(true)), &address()).await;
+    let limited = rs_accounts(accounts::rate_limit::Config { change_password_ip: 1, ..accounts::testing::rate_limit() });
+    for body in [
+        serde_json::json!({"currentPassword": "x".repeat(513), "newPassword": NEW_PASSWORD}),
+        serde_json::json!({"currentPassword": PASSWORD, "newPassword": "x".repeat(513)}),
+        serde_json::json!({"currentPassword": "x".repeat(4 * 1024 * 1024 - 200), "newPassword": NEW_PASSWORD}),
+    ] {
+        let (status, _) = authorized_call(&db, &limited, "ChangePassword", body, "192.0.2.98:1", &access).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "ChangePassword: raw sizes");
+    }
+    let short = serde_json::json!({"currentPassword": PASSWORD, "newPassword": "short"});
+    let (status, _) = authorized_call(&db, &limited, "ChangePassword", short.clone(), "192.0.2.98:1", &access).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST,
+        "oversized input did not spend the network's admission capacity: this one was admitted");
+    let (status, _) = authorized_call(&db, &limited, "ChangePassword", short, "192.0.2.98:1", &access).await;
+    assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_oversized_reset_inputs_are_refused_before_any_work() {
+    // T15 for RequestPasswordReset and ResetPassword (slice 4b): the address, the link and the
+    // password are bounded before admission, the database and argon2, a 4 MiB link included. One
+    // request each is then admitted and the next refused, so the oversized ones spent nothing.
+    let db = database().await;
+    let email = address();
+    let expanded = format!("{}@example.com", "\u{fdfa}".repeat((4 * 1024 * 1024 - 200) / 3));
+    let limited = rs_accounts(accounts::rate_limit::Config {
+        reset_request_ip: 1, reset_ip: 1, ..accounts::testing::rate_limit()
+    });
+    for (method, body) in [
+        ("RequestPasswordReset", serde_json::json!({"email": format!("{email}{}", " ".repeat(321))})),
+        ("RequestPasswordReset", serde_json::json!({"email": expanded})),
+        ("ResetPassword", serde_json::json!({"token": "x".repeat(65), "newPassword": NEW_PASSWORD})),
+        ("ResetPassword", serde_json::json!({"token": "x".repeat(4 * 1024 * 1024 - 200), "newPassword": NEW_PASSWORD})),
+        ("ResetPassword", serde_json::json!({"token": "x", "newPassword": "x".repeat(513)})),
+    ] {
+        assert_eq!(rs_call(&db, &limited, method, body, "192.0.2.97:1", &[]).await,
+            axum::http::StatusCode::BAD_REQUEST, "{method}: raw sizes");
+    }
+    for (method, body, admitted) in [
+        ("RequestPasswordReset", serde_json::json!({"email": address()}), axum::http::StatusCode::OK),
+        ("ResetPassword", serde_json::json!({"token": "x".repeat(64), "newPassword": NEW_PASSWORD}),
+            axum::http::StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(rs_call(&db, &limited, method, body.clone(), "192.0.2.97:1", &[]).await, admitted,
+            "{method}: the oversized requests did not spend the network's admission");
+        assert_eq!(rs_call(&db, &limited, method, body, "192.0.2.97:1", &[]).await,
+            axum::http::StatusCode::TOO_MANY_REQUESTS, "{method}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_timing_reset_request_states() {
+    // T1, the timing half: one INSERT for every address, so an unknown, unverified, deactivated
+    // and normal address take the same time. 31 samples each, interleaved so load hits every
+    // state alike; medians within 4× (the registration test's bound). The real guarantee is the
+    // row-shape test: the work is identical by construction, and this only watches for a
+    // regression that reintroduces a lookup.
+    let _timed = PASSWORD_WORK.lock().await;
+    let db = database().await;
+    let states = four_states(&db, &client(&db, &accounts_with(true))).await;
+    let limited = rs_accounts(accounts::rate_limit::Config {
+        reset_request_ip: 60_000, reset_request_email: 60_000, ..accounts::testing::rate_limit()
+    });
+    let lclient = crate::accounts_pg::client(&db, &limited);
+    let addresses = [&states.normal, &states.unverified, &states.deactivated, &states.unknown];
+    let mut samples: [Vec<f64>; 4] = Default::default();
+    for _ in 0..31 {
+        for (email, times) in addresses.iter().zip(samples.iter_mut()) {
+            let started = std::time::Instant::now();
+            lclient.request_password_reset(forgot(email)).await.expect("answered");
+            times.push(started.elapsed().as_secs_f64());
+        }
+    }
+    let medians: Vec<f64> = samples.into_iter().map(rs_median).collect();
+    let baseline = medians[0];
+    for median in &medians[1..] {
+        assert!(median * 4.0 > baseline && baseline * 4.0 > *median,
+            "a reset request takes the same time for every account state: {medians:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_dead_reset_tokens_do_no_password_work() {
+    // T14 / §7: an unauthenticated caller cannot buy argon2 time through reset. With every permit
+    // of the password semaphore held, a dead link is still refused promptly and a reset request
+    // still answered, because neither does password work; a live link's reset does (it hashes)
+    // and waits. The hold is brief: every other test in this binary waits while it lasts, and
+    // the timed tests do not start while it lasts (`PASSWORD_WORK`).
+    let _holds = PASSWORD_WORK.lock().await;
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let rpc = client(&db, &accounts);
+    let email = address();
+    verified_account(&db, &rpc, &email).await;
+    let live = reset_link(&db, &rpc, &email).await;
+
+    let held = accounts::testing::hold_password_work().await;
+    let dead = tokio::time::timeout(std::time::Duration::from_secs(3),
+        rpc.reset_password(reset("a link nobody was ever sent", NEW_PASSWORD))).await
+        .expect("a dead link is answered without waiting for password work")
+        .expect_err("refused");
+    assert_eq!(dead.code, ErrorCode::Unauthenticated);
+    tokio::time::timeout(std::time::Duration::from_secs(3), rpc.request_password_reset(forgot(&address())))
+        .await
+        .expect("a reset request does no password work")
+        .expect("answered");
+    let resetter = client(&db, &accounts);
+    let mut hashing = tokio::spawn(async move { resetter.reset_password(reset(&live, NEW_PASSWORD)).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut hashing).await.is_err(),
+        "a live link's reset hashes, so it waits for the semaphore (the hold is real)"
+    );
+    drop(held);
+    hashing.await.expect("joined").expect("the live reset completes once a permit is free");
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_config_validation_bounds() {
+    use accounts::rate_limit::Config;
+    for config in [
+        Config { login_ip: 0, ..Default::default() },
+        Config { refresh_ip: 60_001, ..Default::default() },
+        Config { max_keys: 0, ..Default::default() },
+        Config { max_keys: 10_001, ..Default::default() },
+        Config { trusted_proxy_hops: 17, ..Default::default() },
+        Config { ipv6_prefix_length: 129, ..Default::default() },
+        Config { replace_overflow: 0, ..Default::default() },
+    ] {
+        assert!(Accounts::new(&accounts::AuthSettings { rate_limit: config, ..accounts::testing::settings() }).is_err());
+    }
+    assert!(Accounts::new(&accounts::AuthSettings {
+        rate_limit: Config { trusted_proxy_hops: 16, max_keys: 10_000, login_ip: 60_000, ..Default::default() },
+        ..accounts::testing::settings()
+    }).is_ok());
+    assert!(serde_json::from_value::<Config>(serde_json::json!({"login_unknown": 1})).is_err());
+}
+
+fn rs_first_delivered_token(email: &str) -> String {
+    INBOX.lock().unwrap_or_else(PoisonError::into_inner).iter()
+        .filter(|message| message.to == email).find_map(token_in).unwrap()
+}
+
+fn rs_move_token_last(token: &str) {
+    let mut inbox = INBOX.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = inbox.iter().position(|message| token_in(message).as_deref() == Some(token)).unwrap();
+    let message = inbox.remove(at);
+    inbox.push(message);
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rs_r1_token_selection_waits_for_the_owners_newest_link() {
+    // This test holds a lease to defer one delivery; another test's drain in the shared database
+    // would claim the row before the lease is set. Its own schema keeps the timing deterministic.
+    let schema = format!("rt90_{}", uuid::Uuid::now_v7().simple());
+    database().await.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!("CREATE SCHEMA {schema}"),
+        [],
+    )).await.expect("an isolated schema");
+    let db = database_in_schema(&schema, 16).await;
+    let accounts = rs_accounts(accounts::rate_limit::Config { register_ip: 20, register_email: 8, ..accounts::testing::rate_limit() });
+    let client = client(&db, &accounts);
+    let email = address();
+    client.register_account(RegisterAccountRequest { password: STRANGER.to_owned(), ..register(&email) }).await.unwrap();
+    // Deliver the stranger's mail but leave it in Inbox to reproduce the review interleaving.
+    for _ in 0..50 {
+        __snake__::auth::mail::drain_once(&db, &accounts_with(true), &Inbox).await.unwrap();
+        if scalar_i64(&db, "SELECT count(*) FROM outbound_email WHERE recipient = $1 AND sent_at IS NULL", &email).await == 0 { break; }
+    }
+    let stranger_token = rs_first_delivered_token(&email);
+    client.register_account(RegisterAccountRequest { password: OWNER.to_owned(), ..register(&email) }).await.unwrap();
+    // Hold the owner's delivery the way another replica would: a live claim lease. The sender
+    // commits its claim before SMTP, so a `FOR UPDATE` on the row no longer blocks a drain, and
+    // the lease is the mechanism that now defers delivery.
+    let held_owner = db.execute(Statement::from_sql_and_values(DbBackend::Postgres,
+        "UPDATE outbound_email SET claimed_until = now() + interval '1 hour' \
+         WHERE recipient = $1 AND sent_at IS NULL",
+        [email.clone().into()])).await.unwrap().rows_affected() > 0;
+    // If another drain already finished, force the spent message to be last in delivery order.
+    // If the owner's row is held, there is no fresh delivery yet. Both orders must choose owner.
+    rs_move_token_last(&stranger_token);
+    let token = verification_token(&db, &email);
+    tokio::pin!(token);
+    if held_owner {
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), &mut token).await.is_err(),
+            "do not return the spent stranger link while the owner's delivery is held");
+    }
+    db.execute(Statement::from_sql_and_values(DbBackend::Postgres,
+        "UPDATE outbound_email SET claimed_until = now() - interval '1 second' \
+         WHERE recipient = $1 AND sent_at IS NULL",
+        [email.clone().into()])).await.unwrap();
+    let token = token.await;
+    client.verify_email(verify(&token, OWNER)).await.expect("owner's newest link by recipient/creation order");
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rr_refused_correct_passwords_spend_the_same_budget_as_wrong_passwords() {
+    use sea_orm::ConnectionTrait as _;
+    for deactivated in [false, true] {
+        for mixed in [false, true] {
+            let db = database().await;
+            let open = accounts_with(true);
+            let email = address();
+            client(&db, &open).register_account(register(&email)).await.unwrap();
+            if deactivated {
+                // Isolate deactivation from the unverified-account refusal.
+                db.execute(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DbBackend::Postgres,
+                    "UPDATE users SET email_verified_at = now(), deactivated_at = now() WHERE email = $1",
+                    [email.clone().into()],
+                )).await.unwrap();
+            }
+            // `testing::rate_limit()` keeps the six-request boundary stable: no refill during
+            // the test, however slow CI's argon2 is.
+            let accounts = rs_accounts(accounts::rate_limit::Config {
+                login_failed_email: 5, ..accounts::testing::rate_limit()
+            });
+            for (index, right) in [false, mixed, mixed, mixed, false, false].into_iter().enumerate() {
+                let status = rs_call(&db, &accounts, "Login",
+                    serde_json::json!({"email": email, "password": if right { PASSWORD } else { "wrong password" }}),
+                    "198.51.100.70:1", &[]).await;
+                assert_eq!(status, if index == 5 { axum::http::StatusCode::TOO_MANY_REQUESTS }
+                    else { axum::http::StatusCode::UNAUTHORIZED },
+                    "deactivated={deactivated}, mixed={mixed}, attempt={index}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs ACCOUNTS_TEST_DATABASE_URL"]
+async fn rr_verification_token_size_is_bounded_before_admission_or_password_work() {
+    let db = database().await;
+    let accounts = rs_accounts(accounts::rate_limit::Config {
+        verify_ip: 1, ..accounts::testing::rate_limit()
+    });
+    // Leave room for JSON fields below Connect's body cap, so the token bound runs.
+    for size in [65, 4 * 1024 * 1024 - 200] {
+        assert_eq!(rs_call(&db, &accounts, "VerifyEmail",
+            serde_json::json!({"token": "x".repeat(size), "password": PASSWORD}),
+            "198.51.100.71:1", &[]).await, axum::http::StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(rs_call(&db, &accounts, "VerifyEmail",
+        serde_json::json!({"token": "x".repeat(64), "password": PASSWORD}),
+        "198.51.100.71:1", &[]).await, axum::http::StatusCode::UNAUTHORIZED,
+        "oversized input did not spend the network's admission capacity");
+    assert_eq!(rs_call(&db, &accounts, "VerifyEmail",
+        serde_json::json!({"token": "x", "password": PASSWORD}),
+        "198.51.100.71:1", &[]).await, axum::http::StatusCode::TOO_MANY_REQUESTS);
+}

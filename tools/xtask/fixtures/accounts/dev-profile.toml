@@ -1,0 +1,7 @@
+# Debug argon2 queues concurrent password requests past the 5 s request deadline.
+# Keep the production cost, but optimise its implementation even in local/test builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

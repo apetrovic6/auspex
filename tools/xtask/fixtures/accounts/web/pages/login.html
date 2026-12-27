@@ -1,0 +1,27 @@
+{{notice}}
+<section aria-label="{{sign_in_title}}">
+{{sign_in_error}}
+<form method="post" action="/auth/password/login">
+<label for="sign-in-email">{{email}}</label>
+<input id="sign-in-email" name="email" type="email" autocomplete="username" required value="{{sign_in_email}}" aria-invalid="{{sign_in_invalid}}" aria-describedby="{{sign_in_described}}">
+<label for="sign-in-password">{{password}}</label>
+<input id="sign-in-password" name="password" type="password" autocomplete="current-password" required aria-invalid="{{sign_in_invalid}}" aria-describedby="{{sign_in_described}}">
+<button type="submit">{{sign_in_button}}</button>
+</form>
+<p><a href="/auth/password/forgot">{{forgot_link}}</a></p>
+</section>
+{{providers}}
+<section aria-labelledby="register-heading">
+<h2 id="register-heading">{{register_heading}}</h2>
+{{register_error}}
+<form method="post" action="/auth/password/register">
+<label for="register-name">{{display_name}}</label>
+<input id="register-name" name="display_name" type="text" autocomplete="name" maxlength="100" value="{{register_name}}" aria-invalid="{{register_name_invalid}}" aria-describedby="{{register_name_described}}">
+<label for="register-email">{{email}}</label>
+<input id="register-email" name="email" type="email" autocomplete="email" required value="{{register_email}}" aria-invalid="{{register_email_invalid}}" aria-describedby="{{register_email_described}}">
+<label for="register-password">{{new_password}}</label>
+<input id="register-password" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="128" aria-invalid="{{register_password_invalid}}" aria-describedby="{{register_password_described}}">
+<p id="register-password-hint" class="hint">{{password_hint}}</p>
+<button type="submit">{{register_button}}</button>
+</form>
+</section>

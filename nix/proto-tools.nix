@@ -8,7 +8,8 @@
 {
   pkgs,
   inputs,
-}: let
+}:
+let
   versions = import ./versions.nix;
 
   # buf.build/protocolbuffers/java and kotlin are protoc's own built-in generators;
@@ -20,10 +21,9 @@
   # enter instead. If it fires, either pin the runtimes to the new protoc together or
   # override protobuf back to the pin.
   protobuf =
-    assert pkgs.lib.assertMsg
-    (pkgs.protobuf.version == versions.proto.protobuf-plugin)
-    "nixpkgs' protobuf is ${pkgs.protobuf.version}, but versions.toml pins protobuf-plugin ${versions.proto.protobuf-plugin}: the generated Java and Kotlin would disagree with the Gradle runtime";
-      pkgs.protobuf;
+    assert pkgs.lib.assertMsg (pkgs.protobuf.version == versions.proto.protobuf-plugin)
+      "nixpkgs' protobuf is ${pkgs.protobuf.version}, but versions.toml pins protobuf-plugin ${versions.proto.protobuf-plugin}: the generated Java and Kotlin would disagree with the Gradle runtime";
+    pkgs.protobuf;
   #
   # buf.build/connectrpc/kotlin ships as a self-contained fat jar on Maven Central.
   # The jar bundles everything it needs (protobuf-java, kotlinpoet, moshi, connect-rpc
@@ -38,7 +38,7 @@
   };
   protoc-gen-connect-kotlin = pkgs.writeShellApplication {
     name = "protoc-gen-connect-kotlin";
-    runtimeInputs = [pkgs.jdk];
+    runtimeInputs = [ pkgs.jdk ];
     text = ''
       exec java -jar ${connectKotlinJar} "$@"
     '';
@@ -58,17 +58,19 @@
   # the old release from the store and never fetched the new one, and the hash check
   # never ran. Measured, 2026-11-03: swift-protobuf-plugin set to 1.38.0 entered the
   # shell on 1.38.1's source.
-  protoc-gen-swift = pkgs.protoc-gen-swift.overrideAttrs (_final: _prev: {
-    version = versions.proto.swift-protobuf-plugin;
-    src = pkgs.fetchFromGitHub {
-      name = "swift-protobuf-${versions.proto.swift-protobuf-plugin}-source";
-      owner = "apple";
-      repo = "swift-protobuf";
-      rev = versions.proto.swift-protobuf-plugin;
-      hash = "sha256-/FuqnLJm7x0tVvGmno6fHbXoQlWuVClWMKOnqgCllYw=";
-      fetchSubmodules = true;
-    };
-  });
+  protoc-gen-swift = pkgs.protoc-gen-swift.overrideAttrs (
+    _final: _prev: {
+      version = versions.proto.swift-protobuf-plugin;
+      src = pkgs.fetchFromGitHub {
+        name = "swift-protobuf-${versions.proto.swift-protobuf-plugin}-source";
+        owner = "apple";
+        repo = "swift-protobuf";
+        rev = versions.proto.swift-protobuf-plugin;
+        hash = "sha256-/FuqnLJm7x0tVvGmno6fHbXoQlWuVClWMKOnqgCllYw=";
+        fetchSubmodules = true;
+      };
+    }
+  );
 
   # buf.build/connectrpc/swift is connect-swift's protoc-gen-connect-swift binary.
   # It has external SwiftPM dependencies (swift-nio, swift-nio-http2, swift-nio-ssl,
@@ -100,7 +102,10 @@
       hash = "sha256-gcHsOBLUe0cX0c4MN5xqtDB+1ATeWZ/XAW0mQw9/8CI=";
     };
 
-    swiftpmFlags = ["--product" "protoc-gen-connect-swift"];
+    swiftpmFlags = [
+      "--product"
+      "protoc-gen-connect-swift"
+    ];
 
     installPhase = ''
       runHook preInstall
@@ -112,24 +117,24 @@
     meta = with pkgs.lib; {
       description = "Connect RPC code generator for Swift";
       homepage = "https://github.com/connectrpc/connect-swift";
-      license = with licenses; [licenses.asl20];
+      license = with licenses; [ licenses.asl20 ];
       mainProgram = "protoc-gen-connect-swift";
       inherit (pkgs.swift.meta) platforms badPlatforms;
     };
   });
-in {
-  packages =
-    [
-      pkgs.buf
-      protobuf
-      protoc-gen-connect-kotlin
-      protoc-gen-swift
-      protoc-gen-connect-swift
-    ]
-    # The flake pins protoc-gen-buffa, protoc-gen-connect-rust, protoc-gen-buffa-packaging
-    # and protoc-gen-protovalidate-buffa together; the RUNTIME crates they generate against
-    # are pinned in versions.toml and checked by `cargo xtask check-versions`, because a
-    # plugin bump without a matching crate bump produces stubs that compile against the
-    # wrong API.
-    ++ inputs.connectrpc.lib.plugins pkgs;
+in
+{
+  packages = [
+    pkgs.buf
+    protobuf
+    protoc-gen-connect-kotlin
+    protoc-gen-swift
+    protoc-gen-connect-swift
+  ]
+  # The flake pins protoc-gen-buffa, protoc-gen-connect-rust, protoc-gen-buffa-packaging
+  # and protoc-gen-protovalidate-buffa together; the RUNTIME crates they generate against
+  # are pinned in versions.toml and checked by `cargo xtask check-versions`, because a
+  # plugin bump without a matching crate bump produces stubs that compile against the
+  # wrong API.
+  ++ inputs.connectrpc.lib.plugins pkgs;
 }

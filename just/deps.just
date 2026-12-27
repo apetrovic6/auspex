@@ -15,7 +15,7 @@ root := source_directory() / ".."
 # dependency above the snapshot rebuilds on every Cargo.lock change, and the snapshot is what
 # does not. Run this when `just deps::drift` reports more than ~15% of the registry graph has
 # moved, or after a bump that reaches deep (syn, serde, libc, the gpui or sqlx closure) — the
-# policy is [ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/8aaabf5c1f90d6a725b2f82526b55cf057a7d3da/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md).
+# policy is [ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md).
 #
 # Only the files a dependency build reads are copied. Source bodies are NOT: `mkDummySrc`
 # replaces every target with a stub, so copying them would rebuild the bottom layer on every
@@ -28,7 +28,7 @@ rebase-deps:
     cd '{{ root }}'
 
     dest="nix/deps-base"
-    rm -rf "$dest"
+    rm -rf "${dest:?}"
     mkdir -p "$dest/.cargo"
     cp Cargo.toml Cargo.lock "$dest/"
     cp .cargo/config.toml "$dest/.cargo/"
@@ -75,9 +75,17 @@ rebase-deps:
 # file because just would try to interpolate the braces in an inline python heredoc.
 #
 # Advisory, never a gate: drift is expected after every lock bump until someone runs
-# `deps::rebase-deps`. The threshold and recipe for rebasing are [ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/8aaabf5c1f90d6a725b2f82526b55cf057a7d3da/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md).
-# Also reports parsed dependency and build-setting changes not covered by the snapshot,
-# even if the lock did not change. This is not a feature-resolution comparison.
+# `deps::rebase-deps`. The threshold and recipe for rebasing are [ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md).
+#
+# This compares the LOCKS. The snapshot also holds the manifests, and a member manifest edited
+# after a rebase (a new dependency, a feature turned on) leaves it behind with the locks still
+# agreeing. A local `cargo xtask check` reports that half in one line (`--breakdown` lists it): per
+# member, the registry and git dependency declarations and the dependency features its
+# `[features]` can turn on that the snapshot lacks, plus root profile/patch and cargo-config
+# settings. A member the snapshot has is compared with its own copy; a renamed or new one with the
+# whole snapshot. Comments and formatting do not count, and it reads manifests, not resolution, so
+# feature unification is not in it. Neither half breaks the build: L1 compiles what the snapshot
+# lacks (RT-87, [ADR 0025](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0025-dependency-artifacts-are-a-frozen-layer-and-a-delta-layer.md)).
 [script('bash')]
 drift:
     set -euo pipefail

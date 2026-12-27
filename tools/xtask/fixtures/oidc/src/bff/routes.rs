@@ -4,9 +4,8 @@
 //! `__Host-session` cookie; the SPA holds only a short-lived access token in memory.
 //!
 //! The `OAuth2` protocol is implemented directly rather than through the `oauth2` crate,
-//! avoiding the `AsyncHttpClient` trait complexity. The only crypto needed is SHA-256
-//! (for PKCE S256) and random bytes (for state and verifier), both of which `sha2` and
-//! `rand_core` provide.
+//! avoiding the `AsyncHttpClient` trait complexity. It uses `sha2` for PKCE S256 and
+//! `aws-lc-rs` for random state and verifiers.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +15,6 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -135,9 +133,9 @@ pub(crate) async fn login(State(state): State<Arc<BffState>>) -> Result<Response
         .map_err(|_| LoginError::ProviderUnavailable)?;
 
     // Generate PKCE verifier and S256 challenge.
-    let code_verifier = random_base64url(32);
+    let code_verifier = random_base64url::<32>();
     let code_challenge = pkce_s256_challenge(&code_verifier);
-    let csrf_state = random_base64url(16);
+    let csrf_state = random_base64url::<16>();
 
     // Build the authorization URL.
     let scopes = state.config.scopes.join(" ");
@@ -506,11 +504,11 @@ fn gateway_clearing_flow() -> Response {
 // PKCE helpers
 // -------------------------------------------------------------------------------------------------
 
-/// Generate `len` random bytes, base64url-encoded without padding.
-fn random_base64url(len: usize) -> String {
-    let mut bytes = vec![0_u8; len];
-    OsRng.fill_bytes(&mut bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes)
+/// Generate `N` random bytes, base64url-encoded without padding.
+fn random_base64url<const N: usize>() -> String {
+    let mut bytes = [0_u8; N];
+    aws_lc_rs::rand::fill(&mut bytes).expect("the system CSPRNG is available");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Compute the S256 PKCE challenge from a code verifier.
@@ -545,27 +543,15 @@ fn url_escape(s: &str) -> String {
 // Cookie helpers
 // -------------------------------------------------------------------------------------------------
 
+// Both read every `Cookie` field, through the parser `SessionValue::from_headers` uses: a flow
+// cookie split into a second HTTP/2 field is lost the same way a session cookie is.
 fn extract_flow_cookie(headers: &HeaderMap, key: &CookieKey) -> Option<FlowValue> {
-    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
-    let value = parse_cookie(cookie_header, "__Host-login-flow")?;
+    let value = cookies::cookie_value(headers, "__Host-login-flow")?;
     FlowValue::from_cookie_value(value, key).ok()
 }
 
 fn extract_session_cookie(headers: &HeaderMap, key: &CookieKey) -> Option<SessionValue> {
-    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
-    let value = parse_cookie(cookie_header, "__Host-session")?;
-    SessionValue::from_cookie_value(value, key).ok()
-}
-
-fn parse_cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
-    let prefix = format!("{name}=");
-    for part in header.split(';') {
-        let trimmed = part.trim();
-        if let Some(value) = trimmed.strip_prefix(&prefix) {
-            return Some(value);
-        }
-    }
-    None
+    SessionValue::from_headers(headers, key)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -655,19 +641,6 @@ mod tests {
     #[test]
     fn constant_time_eq_different_lengths() {
         assert!(!constant_time_eq(b"abc", b"ab"));
-    }
-
-    #[test]
-    fn parse_cookie_extracts_value() {
-        assert_eq!(
-            parse_cookie("__Host-session=abc123; Path=/", "__Host-session"),
-            Some("abc123")
-        );
-        assert_eq!(
-            parse_cookie("a=1; __Host-session=abc123; b=2", "__Host-session"),
-            Some("abc123")
-        );
-        assert_eq!(parse_cookie("a=1; b=2", "__Host-session"), None);
     }
 
     #[test]

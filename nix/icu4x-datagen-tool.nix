@@ -5,7 +5,8 @@
 # (nix/icu4x-datagen.nix puts it on PATH for `just i18n::generate-data`) and the CI
 # pipeline (nix/ci.nix runs it inside a sandbox to prove the committed payload is
 # current). Import with `import ./icu4x-datagen-tool.nix {inherit pkgs;}`.
-{pkgs}: let
+{ pkgs }:
+let
   versions = import ./versions.nix;
 
   # icu4x-datagen (https://github.com/unicode-org/icu4x) is not packaged in nixpkgs at the
@@ -40,10 +41,11 @@
     meta = with pkgs.lib; {
       description = "Generate ICU4X data libraries for use as data providers";
       homepage = "https://github.com/unicode-org/icu4x";
-      license = with licenses; [licenses.asl20];
+      license = with licenses; [ licenses.asl20 ];
       mainProgram = "icu4x-datagen";
     };
   };
-in {
+in
+{
   datagen = icu4x-datagen;
 }

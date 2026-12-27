@@ -1,0 +1,10 @@
+sea-orm = { version = "1.1", default-features = false, features = [
+    "runtime-tokio-rustls",
+    "macros",
+    "sqlx-postgres",
+    "with-chrono",
+] }
+sea-orm-migration = { version = "1.1", default-features = false, features = [
+    "runtime-tokio-rustls",
+    "sqlx-postgres",
+] }

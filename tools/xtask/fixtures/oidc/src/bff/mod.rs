@@ -9,8 +9,11 @@
 //!
 //! - **Flow cookie** `__Host-login-flow`: holds state + PKCE verifier. SameSite=Lax (must
 //!   survive the `IdP`'s top-level redirect), 10-minute max-age, encrypted.
-//! - **Session cookie** `__Host-session`: holds the refresh token. SameSite=Strict, no
-//!   max-age (lasts until the browser closes or logout), encrypted.
+//! - **Session cookie** `__Host-session`: holds the refresh token — the `IdP`'s here, or the
+//!   product's own issuer's when `crates/accounts` serves the web with these same pieces
+//!   ([`cookies::set_session_cookie`], [`cookies::SessionValue::from_headers`],
+//!   [`csrf::same_origin`]). SameSite=Strict, no max-age (lasts until the browser closes or
+//!   logout), encrypted.
 //!
 //! Both are AES-256-GCM with a random nonce per write. The key is 32 bytes read from a file.
 //!

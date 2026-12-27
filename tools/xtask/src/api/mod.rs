@@ -21,6 +21,8 @@
 //! ```text
 //! add-database   once per service, if it has no schema yet
 //! add-auth-oidc  once per service, if it should verify OIDC tokens (independent of the above)
+//! add-auth-accounts  once, on the service that issues the product's own tokens (needs add-database;
+//!                   never on a service that ran add-auth-oidc)
 //! new-feature    the slice: contract, domain, conversions, service impl, migration
 //! just proto::generate                   the contract compiles
 //! just services/<svc>/migrate            the table exists
@@ -40,6 +42,7 @@
 //! `just add service` already makes with `just proto::generate` — a scaffold that does not
 //! compile until a generator has run — rather than a new one.
 
+mod accounts;
 mod auth;
 mod database;
 mod domain;
@@ -54,8 +57,10 @@ mod schema;
 #[cfg(test)]
 mod fixtures;
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+pub use accounts::add_auth_accounts;
 use anyhow::{Context, Result, bail};
 pub use auth::{Options as AuthOptions, add_auth_oidc};
 pub use database::add_database;
@@ -65,6 +70,40 @@ pub use migration::{new_migration, timestamp as migration_timestamp};
 pub use rpc::new_rpc;
 
 use crate::repo;
+
+/// What `new-feature` reads from a sea-orm entity file, one line per column: `field <name>
+/// <proto type>[ optional][ repeated]`, then `infrastructure <name>`.
+///
+/// `cargo xtask entity-fields` (hidden) prints it. It exists for `check-archetypes` (RT-51), which
+/// runs it on sea-orm-cli's real output for the probe's table and on the committed fixture and
+/// compares the two, so the fixture is proven from both ends: it is the text the CLI writes, and
+/// the parser reads the CLI's text (banner and all) as it reads the fixture.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read, or [`schema::fields_from_entity`] refuses it.
+pub fn entity_fields(path: &Path) -> Result<String> {
+    let source =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let entity = schema::fields_from_entity(&source)
+        .with_context(|| format!("reading the entity in {}", path.display()))?;
+    let mut out = String::new();
+    // Writing into a `String` cannot fail; `?` is here only because `fmt::Write` says it could.
+    for field in &entity.fields {
+        writeln!(
+            out,
+            "field {} {}{}{}",
+            field.name,
+            field.ty.proto(),
+            if field.optional { " optional" } else { "" },
+            if field.repeated { " repeated" } else { "" },
+        )?;
+    }
+    for column in &entity.infrastructure {
+        writeln!(out, "infrastructure {column}")?;
+    }
+    Ok(out)
+}
 
 /// A service this family of generators can write into.
 ///
@@ -317,4 +356,26 @@ pub fn report(service: &Service, written: &[PathBuf], amended: &[&Path]) -> Resu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// The listing `check-archetypes` compares (RT-51): every column of the fixture, in
+    /// declaration order, with nothing about the file's documentation in it.
+    #[test]
+    fn entity_fields_lists_the_columns_new_feature_reads() {
+        let path = crate::repo::root().join("tools/xtask/fixtures/entities/probe_lakes.rs");
+        let listing = super::entity_fields(&path).expect("the fixture parses");
+        assert_eq!(
+            listing,
+            "field name string\n\
+             field description string optional\n\
+             field deactivated bool\n\
+             field latitude double\n\
+             infrastructure id\n\
+             infrastructure created_at\n\
+             infrastructure updated_at\n"
+        );
+        assert!(super::entity_fields(&path.with_file_name("mod.rs")).is_err());
+    }
 }

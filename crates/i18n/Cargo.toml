@@ -104,8 +104,9 @@ icu_datetime = { version = "2.3", optional = true, default-features = false }
 # constructors in `format.rs`.
 i18n-data = { path = "../i18n-data", optional = true }
 # The reader's clock zone, for the one input an instant on the wire cannot carry (ADR
-# 0019). Already in the graph via the core's `facet-chrono` — this declares it, it does
-# not add it. `wasmbind` is chrono's own answer to wasm (`Local` is UTC without it) and
+# 0019). This declaration is what brings chrono in for the web shell: the core no longer
+# enables facet's `chrono` feature (RT-79), and nothing else on that graph carries it.
+# `wasmbind` is chrono's own answer to wasm (`Local` is UTC without it) and
 # pulls only wasm-target-gated crates, so a native build pays nothing for its presence.
 chrono = { version = "0.4", optional = true, features = ["clock", "wasmbind"] }
 

@@ -23,13 +23,16 @@
   config,
   inputs,
   ...
-}: let
-  discovery = import ./pipeline/discovery.nix {inherit lib;} ../.;
-  switchedOff = target:
+}:
+let
+  discovery = import ./pipeline/discovery.nix { inherit lib; } ../.;
+  switchedOff =
+    target:
     (lib.hasSuffix "-linux-android" target || lib.hasSuffix "-linux-androideabi" target)
     && !config.toolset.android
     || target == "wasm32-unknown-unknown" && !config.toolset.web;
-in {
+in
+{
   # https://devenv.sh/languages/rust/
   languages.rust = {
     enable = true;

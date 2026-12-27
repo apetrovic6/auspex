@@ -148,6 +148,10 @@ tracing = "0.1"
 #   which panics when `sqlx`'s `ring` is compiled in beside it).
 # - `webpki-roots` is the explicit root store the image and the shells need (no CA bundle), compiled in.
 # - `hyper-rustls` takes no provider feature and no root feature: the config is passed whole.
+# - `base64` without its default `simd-unsafe` feature (unsafe SIMD engines, new in 0.23): every use
+#   is a short token or cookie through the scalar `general_purpose` engines, which never reach that
+#   code. `reqwest`, `lettre` and `hyper-util` ask for the defaults, so it is back in any build that
+#   compiles them; this keeps it out of the rest rather than out of every binary.
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 webpki-roots = "1.0.10"
 hyper = { version = "1", default-features = false }
@@ -155,7 +159,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
 url = "2"
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 # The native login stack (the client crate's `login` feature, ADR 0028). `oauth2` on
 # `default-features = false` so NO HTTP client arrives with it: the crate ships a reqwest client
 # behind its default features, and the login module supplies its own `AsyncHttpClient` on the shared

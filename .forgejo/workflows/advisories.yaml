@@ -104,15 +104,17 @@ jobs:
         run: devenv --profile ci-impure shell -- just deny --fix
 
       # The bump becomes a branch on the bot's fork and a pull request here. The only credential in
-      # this file, on the one step that needs it, mapped into `env:` rather than interpolated at the
-      # call. An empty mapping is treated as no token at all, and the step fails naming it: a
+      # this file, on the one step that needs it, mapped into `env:` rather than interpolated at
+      # the call. An empty mapping is treated as no token at all, and the step fails naming it: a
       # scheduled run that opens nothing says so, because a nightly that quietly succeeds is the
       # failure this design is built to avoid.
       #
       # `cargo xtask advisory-pr` rather than a step that shells out to git and the API: the dedupe
       # against open pull requests, the capped title, the branch name and the body are logic with
       # tests (tools/xtask/src/advisory_pr.rs), and the same command reproduces the act on a laptop
-      # against a bump made an hour earlier.
+      # against a bump made an hour earlier. In the template it also refreshes the archetypes
+      # snapshot the bump made stale and commits it with the lock; a refresh that fails is said in
+      # the pull request body, and the pull request opens anyway.
       - name: Open the advisory pull request
         env:
           ADVISORY_PR_TOKEN: ${{ secrets.ADVISORY_PR_TOKEN }}

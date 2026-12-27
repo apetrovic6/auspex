@@ -15,5 +15,4 @@ let
   inputs = root.inputs or { };
   node = lock.nodes.${inputs.template or "template"} or { };
 in
-node.locked.rev
-or (throw "flake.lock has no `template` input — this tree is not a product")
+node.locked.rev or (throw "flake.lock has no `template` input — this tree is not a product")

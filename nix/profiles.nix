@@ -1,11 +1,11 @@
-# The shell's CI profile, and the switches it turns off.
+# The shell's CI profiles, and the switches they turn off.
 #
-# Every CI host step was `devenv shell -- just …`, and until AUS-50 each of them realised the whole
+# Every CI host step was `devenv shell -- just …`, and until RT-105 each of them realised the whole
 # developer environment: Android Studio, the emulator and its system image, the desktop's
-# libraries, the web tooling, the collector `devenv up` starts. auspex has no Android, desktop or
-# web shell, and no host step uses any of that. That's 18.8 GiB on runners capped at 2 CPUs and
-# 3–4 GiB. In the ci-impure profile a host step realises 5.8 GiB (measured in AUS-50). The
-# mechanism is rust-app-template's (RT-105 and RT-106).
+# libraries, the web tooling, the databases `devenv up` starts. That's 17.1 GiB on runners capped
+# at 2 CPUs and 3–4 GiB, for jobs that use a small part of it. With these profiles, ci-impure
+# realises 3.5 GiB and ci-android 9.1 GiB (measured in RT-105, which also traces each job's
+# recipes to the tools they run).
 #
 # A devenv profile can override an option, but it can't take anything out of a list. Profiles are
 # `extendModules` over the base, `packages` and `enterShell` concatenate, and only leaf options
@@ -20,14 +20,13 @@
 #
 # The other way round was rejected: a lean base, with the developer's tools as a profile applied
 # by default through devenv.yaml's `profile:`. That default applies to every devenv command, not
-# only `shell`, so `devenv build outputs.ci-pure` would evaluate it too. And a profile's leaf
-# definitions carry an override priority the base's don't, so the developer's shell would only
-# match today's by luck.
+# only `shell`, so `devenv build outputs.ci-pure` and the `devenv eval`s in check-template would
+# evaluate it too. And a profile's leaf definitions carry an override priority the base's don't,
+# so the developer's shell would only match today's by luck.
 #
 # Which switch a new tool goes behind (AGENTS.md says the same):
 # - If any CI job that enters the shell runs it, it is in the base, behind no switch.
-#   Trace the recipe the step runs (`.forgejo/workflows/ci.yaml` and `advisories.yaml`) before
-#   deciding it isn't.
+#   Trace the recipe the step runs (`.forgejo/workflows/ci.yaml`) before deciding it isn't.
 # - If only a person at a keyboard uses it (an IDE, an emulator, a language server, a debugger),
 #   it goes behind `interactive`.
 # - If it belongs to one platform, to the local stack, or to code generation CI does as a
@@ -35,30 +34,24 @@
 #   concern's switch, in that concern's module.
 # - Add a switch only for a concern that a CI job can do without.
 # A module a product deletes takes its gate's users with it. The switches stay declared here, so
-# the profile still evaluates without `nix/android.nix`. Deleting that module is AUS-6's question;
-# until then, the `android` switch is what keeps Android out of CI.
-#
-# Two profiles, as in the template. ci-android is the ci-android job's: today auspex has no
-# Android platform project, so that job skips before any `devenv` command and nothing enters the
-# profile (the template's RT-75). It is defined anyway because the job's steps name it, and
-# `cargo xtask check` refuses a step naming a profile this file doesn't define. Defining a profile
-# realises nothing; only entering it does.
+# both profiles still evaluate in a product with no `nix/android.nix`.
 {
   pkgs,
   lib,
   config,
   ...
-}: let
+}:
+let
   cfg = config.toolset;
-  switch = description:
+  switch =
+    description:
     lib.mkOption {
       type = lib.types.bool;
       default = true;
       inherit description;
     };
 
-  # What no CI host step uses. A set of its own, as in the template, so that the ci-android
-  # profile is this and nothing more.
+  # What no CI host step uses, in either job. See the audit for the trace.
   notInCi = {
     interactive = false;
     protoPlugins = false;
@@ -66,7 +59,8 @@
     web = false;
     processes = false;
   };
-in {
+in
+{
   options.toolset = {
     interactive = switch ''
       Tools only a person at a keyboard uses: Android Studio, the emulator with its system image
@@ -88,8 +82,9 @@ in {
       itself is in every shell, because ci-impure's breaking check runs it.
     '';
     processes = switch ''
-      What only `devenv up` uses: postgres, the OpenTelemetry Collector, Jaeger, and one process
-      per service (nix/services.nix, nix/observability.nix).
+      What only `devenv up` uses: postgres, RustFS and its buckets, the OpenTelemetry Collector,
+      Jaeger, and one process per service (nix/services.nix, nix/object-storage.nix,
+      nix/observability.nix).
     '';
   };
 
@@ -101,15 +96,23 @@ in {
       # The shell's own stdenv still puts `cc` on PATH, and the rust module still adds clang
       # for its linker.
       languages.c.enable = false;
-      packages = [pkgs.stdenv pkgs.gnumake pkgs.pkg-config];
+      packages = [
+        pkgs.stdenv
+        pkgs.gnumake
+        pkgs.pkg-config
+      ];
     })
     {
-      # The host steps of ci.yaml's ci-impure job (buf, cargo-deny, `cross::check`'s zig and
-      # cross targets, publish's nix and skopeo) and of the nightly (`deny --fix`, and `cargo
-      # xtask advisory-pr`'s git and curl). Nothing from Android. The toolchain keeps its cross
-      # targets: discovery adds aarch64-linux and aarch64-darwin for `cross::check`; no switch owns
-      # them, and nix/rust.nix's rule is all or nothing, so this profile has the full toolchain.
-      profiles.ci-impure.module.toolset = notInCi // {android = false;};
+      # The workflow's ci-impure and ci-round-trips host steps: buf, cargo-deny, the template
+      # round trips and publish. Nothing from Android, and the toolchain is the host-only one
+      # (nix/rust.nix), the same derivation the bottom dependency layer is built with.
+      # protoPlugins stays on: check-cli-update's regeneration runs the product's
+      # `just proto::generate` on the caller's tools, as a real `devenv shell -- nix run
+      # …#update` does in a product's full shell.
+      profiles.ci-impure.module.toolset = notInCi // {
+        android = false;
+        protoPlugins = true;
+      };
 
       # The workflow's ci-android host steps: Gradle and boltffi. Everything Android needs to
       # build, and nothing a person uses to run what it builds.

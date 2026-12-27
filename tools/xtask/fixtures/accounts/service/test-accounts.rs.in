@@ -1,0 +1,533 @@
+//! The service as its own issuer, through the real router — no database needed.
+//!
+//! Written by `cargo xtask add-auth-accounts` (`docs/adr/0031`). These prove the half that needs
+//! no Postgres: a token this service mints reaches a protected handler as its subject through
+//! the identity layer and the verifier `main.rs` builds; the JWKS other services verify with is
+//! served; and the committed configuration cannot start a service with no issuer key. The flows
+//! that write rows — register, sign in, refresh, reuse, the race — are `accounts_pg.rs`, which
+//! needs a database and says so.
+
+use std::path::PathBuf;
+
+use __snake__::auth::Accounts;
+use __snake__::config::{CONFIG_NAME, Settings};
+use __snake__::startup::{Reflection, Web};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderValue, Request, StatusCode, header};
+use chrono::Utc;
+use connectrpc::ErrorCode;
+use connectrpc::client::{ClientConfig, ServiceTransport};
+use http_body_util::BodyExt as _;
+use proto::r#gen::buffa::@PKG@::WhoamiRequest;
+use proto::r#gen::connect::@PKG@::@CLIENT@;
+use tower::ServiceExt as _;
+
+use crate::helpers::{client_config, dead_pool, test_accounts};
+
+/// The real router, with the verifier `main.rs` builds: the issuer's own.
+fn router(accounts: &Accounts) -> Router {
+    __snake__::startup::build_router(
+        dead_pool(),
+        accounts.clone(),
+        accounts.verifier(),
+        Reflection::Withheld,
+        Web::Absent,
+    ).layer(axum::Extension(axum::extract::ConnectInfo(
+        "127.0.0.1:12345".parse::<std::net::SocketAddr>().expect("socket peer"),
+    )))
+}
+
+fn bearer(token: &str) -> ClientConfig {
+    client_config().with_default_header(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("a JWT is ASCII"),
+    )
+}
+
+#[tokio::test]
+async fn a_token_this_service_minted_reaches_a_protected_handler_as_the_user() {
+    let accounts = test_accounts();
+    let user = uuid::Uuid::now_v7().to_string();
+    let token = accounts.issuer().mint(&user, Utc::now()).expect("minted").token;
+    let client = @CLIENT@::new(ServiceTransport::new(router(&accounts)), bearer(&token));
+
+    let response = client
+        .whoami(WhoamiRequest::default())
+        .await
+        .expect("this service's own token");
+
+    assert_eq!(response.into_owned().subject, user, "the subject is the user's id");
+}
+
+#[tokio::test]
+async fn a_token_from_another_key_is_unauthenticated() {
+    let accounts = test_accounts();
+    let other = Accounts::new(&accounts::AuthSettings {
+        issuer: accounts::settings::IssuerSettings {
+            signing_key: accounts::settings::SigningKeySetting::new(
+                accounts::testing::SIGNING_KEY_B_PEM.to_owned(),
+            ),
+            published_keys: Vec::new(),
+        },
+        ..accounts::testing::settings()
+    })
+    .expect("key B");
+    let forged = other.issuer().mint("intruder", Utc::now()).expect("minted").token;
+    let client = @CLIENT@::new(ServiceTransport::new(router(&accounts)), bearer(&forged));
+
+    let error = client
+        .whoami(WhoamiRequest::default())
+        .await
+        .expect_err("a key this service does not publish");
+    assert_eq!(error.code, ErrorCode::Unauthenticated);
+    assert_eq!(error.message.as_deref(), Some("authentication required"));
+}
+
+#[tokio::test]
+async fn the_jwks_publishes_the_signing_key_and_nothing_private() {
+    let accounts = test_accounts();
+    let response = router(&accounts)
+        .oneshot(
+            Request::get("/.well-known/jwks.json")
+                .body(Body::empty())
+                .expect("a request"),
+        )
+        .await
+        .expect("the router answers");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers().contains_key(header::CACHE_CONTROL),
+        "verifiers cache the key set as Cache-Control says"
+    );
+    let body = response.into_body().collect().await.expect("a body").to_bytes();
+    let jwks: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(&jwks, accounts.issuer().jwks());
+    let keys = jwks["keys"].as_array().expect("a key list");
+    assert_eq!(keys[0]["kid"], accounts.issuer().kid());
+    assert!(keys.iter().all(|key| key.get("d").is_none()), "no private scalar");
+}
+
+#[tokio::test]
+async fn sign_out_everywhere_and_logout_answer_internal_when_the_store_fails() {
+    // "Signed out" while the sessions still work is the one answer that is never safe: a store
+    // that cannot answer — here, a pool with no database behind it — must fail both, never
+    // answer success (security review of #125, LOW-3).
+    let accounts = test_accounts();
+    let token = accounts
+        .issuer()
+        .mint(&uuid::Uuid::now_v7().to_string(), Utc::now())
+        .expect("minted")
+        .token;
+    for (method, body, authorization) in [
+        ("SignOutEverywhere", "{}", Some(format!("Bearer {token}"))),
+        ("Logout", r#"{"refreshToken":"a-session-somebody-holds"}"#, None),
+    ] {
+        let mut request = Request::post(format!(
+            "{}/auth.v1.AuthService/{method}",
+            __snake__::API_PREFIX
+        ))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("connect-protocol-version", "1");
+        if let Some(authorization) = authorization {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        let response = router(&accounts)
+            .oneshot(request.body(Body::from(body)).expect("a request"))
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let body = response.into_body().collect().await.expect("a body").to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a Connect error");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method}: {body}");
+        assert_eq!(body["code"], "internal", "{method}");
+        assert_eq!(body["message"], "internal error", "{method}: nothing from the store");
+    }
+}
+
+#[tokio::test]
+async fn there_is_no_openid_configuration() {
+    // Claiming to be an OpenID provider this is not is a lie third-party tooling would act on.
+    let response = router(&test_accounts())
+        .oneshot(
+            Request::get("/.well-known/openid-configuration")
+                .body(Body::empty())
+                .expect("a request"),
+        )
+        .await
+        .expect("the router answers");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+// -------------------------------------------------------------------------------------------------
+// The committed configuration
+// -------------------------------------------------------------------------------------------------
+
+/// The configuration directory as committed — not a fixture.
+fn committed() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config")
+}
+
+/// What a deployment runs: its own profile, so the committed `local` overlay does not apply.
+fn load(environment: &[(&str, &str)]) -> Settings {
+    settings::load_from_env(
+        &committed(),
+        CONFIG_NAME,
+        "production",
+        environment
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    )
+    .expect("the committed configuration loads")
+}
+
+const PUBLIC_URL: (&str, &str) = ("APP__AUTH__PUBLIC_URL", "https://app.example.com");
+
+const fn signing_key() -> (&'static str, &'static str) {
+    (
+        "APP__AUTH__ISSUER__SIGNING_KEY",
+        accounts::testing::SIGNING_KEY_A_PEM,
+    )
+}
+
+#[test]
+fn the_committed_file_requires_verification_and_carries_no_deployment_values() {
+    let settings = load(&[]);
+    assert!(
+        settings.auth.require_email_verification,
+        "config/__name__.toml states the default explicitly"
+    );
+    assert!(settings.auth.public_url.is_empty(), "a public URL names a deployment");
+}
+
+#[test]
+fn a_deployment_with_no_public_url_is_refused_by_name() {
+    let message = load(&[signing_key()])
+        .auth
+        .validate(Some("test"))
+        .expect_err("no issuer URL must stop the service")
+        .to_string();
+    assert!(message.contains("APP__AUTH__PUBLIC_URL"), "name the fix: {message}");
+}
+
+#[test]
+fn a_deployment_with_no_signing_key_is_refused_by_name() {
+    let message = load(&[PUBLIC_URL])
+        .auth
+        .validate(Some("test"))
+        .expect_err("no key must stop the service")
+        .to_string();
+    assert!(
+        message.contains("APP__AUTH__ISSUER__SIGNING_KEY_FILE"),
+        "name the fix: {message}"
+    );
+}
+
+#[test]
+fn a_public_url_a_key_and_smtp_settings_from_the_environment_are_enough() {
+    let settings = load(&[
+        PUBLIC_URL, signing_key(),
+        ("APP__AUTH__EMAIL__TRANSPORT", "smtp"),
+        ("APP__AUTH__EMAIL__FROM", "sender@example.com"),
+        ("APP__AUTH__EMAIL__SMTP__HOST", "localhost"),
+        ("APP__AUTH__EMAIL__SMTP__PORT", "465"),
+        ("APP__AUTH__EMAIL__SMTP__TLS", "implicit"),
+    ]);
+    Accounts::new(&settings.auth).expect("a complete configuration including mail");
+}
+
+#[test]
+fn the_log_mailer_is_refused_for_anything_that_looks_like_a_deployment() {
+    // A verification link in a deployment's log is a session for whoever reads the log.
+    assert!(accounts::mail::LogMailer::for_profile(Some("production")).is_err());
+    // Unset is refused: nothing decides "development" by default.
+    assert!(__snake__::auth::mail::log_mailer_for(None, &accounts::testing::settings()).is_err());
+    // And a non-loopback public URL is refused whatever the profile says (security review F4 of
+    // #109): a deployment that set the wrong profile is still a deployment.
+    let deployed = accounts::AuthSettings {
+        public_url: "https://app.example.com".to_owned(),
+        ..accounts::testing::settings()
+    };
+    let error = __snake__::auth::mail::log_mailer_for(Some("local"), &deployed)
+        .expect_err("not loopback")
+        .to_string();
+    assert!(error.contains("auth.public_url"), "{error}");
+    __snake__::auth::mail::log_mailer_for(Some("local"), &accounts::testing::settings())
+        .expect("loopback, in development or tests");
+}
+
+async fn invalid_registration(accounts: &Accounts, forwarded: &str) -> StatusCode {
+    router(accounts).oneshot(
+        Request::post(format!("{}/auth.v1.AuthService/RegisterAccount", __snake__::API_PREFIX))
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", forwarded)
+            .body(Body::from(r#"{"email":"not-an-address","password":"long enough"}"#))
+            .unwrap(),
+    ).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn forwarded_headers_cannot_rotate_buckets_without_explicit_trust() {
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config { register_ip: 1, ..accounts::testing::rate_limit() },
+        ..accounts::testing::settings()
+    }).unwrap();
+    assert_eq!(invalid_registration(&accounts, "198.51.100.1").await, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_registration(&accounts, "198.51.100.2").await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn trusted_hops_pick_the_correct_entry_and_invalid_trusted_chains_are_rejected() {
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config {
+            register_ip: 1, trusted_proxy_hops: 2, ..accounts::testing::rate_limit()
+        },
+        ..accounts::testing::settings()
+    }).unwrap();
+    assert_eq!(invalid_registration(&accounts, "198.51.100.1, 203.0.113.1").await, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_registration(&accounts, "198.51.100.1, 203.0.113.2").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(invalid_registration(&accounts, "198.51.100.2, 203.0.113.1").await, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_registration(&accounts, "malformed, 203.0.113.3").await, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_registration(&accounts, "203.0.113.4").await, StatusCode::BAD_REQUEST);
+}
+
+/// Every `AuthError` the RPCs answer with, as the code and the exact message the wire carried
+/// before the RPC bodies moved into `Auth`'s methods: the literal strings, not the constants, so
+/// a constant that drifted is caught here too.
+#[test]
+fn every_auth_error_maps_to_todays_code_and_message() {
+    use __snake__::auth::service::{AuthError, InvalidInput, Refusal};
+    use connectrpc::ConnectError;
+
+    let address = accounts::email::canonicalize("not-an-address").expect_err("not an address").to_string();
+    let policy = accounts::password::check_policy("short").expect_err("too short").to_string();
+    let cases: Vec<(AuthError, ErrorCode, String)> = vec![
+        (AuthError::Invalid(InvalidInput::TooLong), ErrorCode::InvalidArgument, "authentication input is too long".into()),
+        (AuthError::Invalid(InvalidInput::Address(address.clone())), ErrorCode::InvalidArgument, address),
+        (AuthError::Invalid(InvalidInput::Policy(policy.clone())), ErrorCode::InvalidArgument, policy),
+        (AuthError::Invalid(InvalidInput::NameTooLong), ErrorCode::InvalidArgument, "the display name must be at most 100 characters".into()),
+        (AuthError::Invalid(InvalidInput::VerificationTokenTooLong), ErrorCode::InvalidArgument, "verification token is too long".into()),
+        (AuthError::Invalid(InvalidInput::ResetTokenTooLong), ErrorCode::InvalidArgument, "reset token is too long".into()),
+        (AuthError::Invalid(InvalidInput::ForwardedFor("a forwarded reason".into())), ErrorCode::InvalidArgument, "a forwarded reason".into()),
+        (
+            AuthError::Unauthenticated(Refusal::Credentials),
+            ErrorCode::Unauthenticated,
+            "invalid email or password; a new account has to confirm its address before it can sign in".into(),
+        ),
+        (
+            AuthError::Unauthenticated(Refusal::Refresh),
+            ErrorCode::Unauthenticated,
+            "the session has ended; sign in again".into(),
+        ),
+        (
+            AuthError::Unauthenticated(Refusal::Link),
+            ErrorCode::Unauthenticated,
+            "the link is invalid, used or expired, or the password is not the one it was registered with".into(),
+        ),
+        (
+            AuthError::Unauthenticated(Refusal::ResetLink),
+            ErrorCode::Unauthenticated,
+            "the link is invalid, used or expired; request a new one".into(),
+        ),
+        (
+            AuthError::PermissionDenied(__snake__::auth::service::WRONG_PASSWORD),
+            ErrorCode::PermissionDenied,
+            "the current password is not correct".into(),
+        ),
+        (
+            AuthError::FailedPrecondition(__snake__::auth::service::NO_PASSWORD),
+            ErrorCode::FailedPrecondition,
+            "this account has no password; use password reset to set one".into(),
+        ),
+        (AuthError::AlreadyExists, ErrorCode::AlreadyExists, "that address already has an account".into()),
+        (AuthError::Limited, ErrorCode::ResourceExhausted, "too many requests; try again later".into()),
+        (AuthError::Internal, ErrorCode::Internal, "internal error".into()),
+    ];
+    for (error, code, message) in cases {
+        let what = format!("{error:?}");
+        let mapped = ConnectError::from(error);
+        assert_eq!(mapped.code, code, "{what}");
+        assert_eq!(mapped.message.as_deref(), Some(message.as_str()), "{what}");
+    }
+}
+
+/// `Auth::caller` refuses a malformed trusted chain with the reason `client_ip` gives, which the
+/// RPC answers as `invalid_argument` — the 400 `trusted_hops_pick_…` sees through the router.
+#[tokio::test]
+async fn a_malformed_trusted_chain_is_invalid_input_with_client_ips_reason() {
+    use __snake__::auth::service::{AuthError, InvalidInput};
+
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config { trusted_proxy_hops: 1, ..accounts::testing::rate_limit() },
+        ..accounts::testing::settings()
+    }).unwrap();
+    let auth = accounts.service(dead_pool());
+    let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let reason = accounts::rate_limit::client_ip(peer, std::iter::once(b"malformed".as_slice()), 1)
+        .expect_err("malformed")
+        .to_string();
+    assert_eq!(
+        auth.caller(peer, std::iter::once(b"malformed".as_slice())),
+        Err(AuthError::Invalid(InvalidInput::ForwardedFor(reason))),
+    );
+    assert_eq!(
+        auth.caller(peer, std::iter::once(b"203.0.113.9".as_slice())).map(|caller| caller.ip),
+        Ok("203.0.113.9".parse().unwrap()),
+    );
+}
+
+/// Design §11 W22, the half for an issuer without web pages: a `cookie_key` reaching it is a
+/// deployment aimed at the wrong service, refused at load by name — whatever features
+/// `crates/accounts` was built with in this test run, since the field exists in every build.
+#[test]
+fn a_cookie_key_is_refused_by_name_on_an_issuer_without_web_pages() {
+    let settings = load(&[
+        PUBLIC_URL, signing_key(),
+        ("APP__AUTH__EMAIL__TRANSPORT", "smtp"),
+        ("APP__AUTH__EMAIL__FROM", "sender@example.com"),
+        ("APP__AUTH__EMAIL__SMTP__HOST", "localhost"),
+        ("APP__AUTH__EMAIL__SMTP__PORT", "465"),
+        ("APP__AUTH__EMAIL__SMTP__TLS", "implicit"),
+        ("APP__AUTH__COOKIE_KEY", accounts::testing::COOKIE_KEY),
+    ]);
+    let message = settings
+        .auth
+        .validate(Some("test"))
+        .expect_err("a cookie key on an issuer without web pages")
+        .to_string();
+    assert!(message.contains("auth.cookie_key"), "name it: {message}");
+    assert!(!message.contains(accounts::testing::COOKIE_KEY), "never echo it: {message}");
+    let message = Accounts::new(&settings.auth).expect_err("nor at the constructor").to_string();
+    assert!(message.contains("auth.cookie_key"), "{message}");
+}
+
+/// One RPC through the real router, as JSON: the status, and the error message if there is one.
+async fn call(router: &Router, method: &str, body: serde_json::Value, forwarded: Option<&str>) -> (StatusCode, Option<String>) {
+    let mut request = Request::post(format!("{}/auth.v1.AuthService/{method}", __snake__::API_PREFIX))
+        .header("content-type", "application/json");
+    if let Some(forwarded) = forwarded {
+        request = request.header("x-forwarded-for", forwarded);
+    }
+    let response = router.clone().oneshot(request.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let message = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|error| error.get("message").and_then(serde_json::Value::as_str).map(str::to_owned));
+    (status, message)
+}
+
+fn limited(rate_limit: accounts::rate_limit::Config) -> Accounts {
+    Accounts::new(&accounts::AuthSettings { rate_limit, ..accounts::testing::settings() }).unwrap()
+}
+
+const PASSPHRASE: &str = "a passphrase long enough for the policy";
+
+/// The RPC bounds its raw input before it reads the caller, so a request that is both oversized
+/// and carries a malformed trusted `X-Forwarded-For` gets the size answer, as before the bodies
+/// moved into `Auth` (review of 3a, LOW-2: P4).
+#[tokio::test]
+async fn the_rpc_bounds_its_input_before_it_reads_the_caller() {
+    let router = router(&limited(accounts::rate_limit::Config { trusted_proxy_hops: 1, ..accounts::testing::rate_limit() }));
+    let email = format!("{}@example.com", "a".repeat(accounts::email::MAX_RAW_BYTES));
+    let token = "t".repeat(65);
+    for (method, body, message) in [
+        ("RegisterAccount", serde_json::json!({"email": email, "password": PASSPHRASE}), "authentication input is too long"),
+        ("Login", serde_json::json!({"email": email, "password": PASSPHRASE}), "authentication input is too long"),
+        ("VerifyEmail", serde_json::json!({"token": token, "password": PASSPHRASE}), "verification token is too long"),
+        ("RequestPasswordReset", serde_json::json!({"email": email}), "authentication input is too long"),
+        ("ResetPassword", serde_json::json!({"token": token, "newPassword": PASSPHRASE}), "reset token is too long"),
+    ] {
+        let (status, answer) = call(&router, method, body, Some("malformed")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(answer.as_deref(), Some(message), "{method}");
+    }
+}
+
+/// Every core method bounds its input before any budget, database or password work — the bounds
+/// the web routes rely on, since they have no wrapper of their own (review of 3a, LOW-2: P6).
+/// Twice over budgets of one: a bound that came after an admission would answer `Limited` the
+/// second time.
+#[tokio::test]
+async fn every_core_method_bounds_its_input_before_any_budget_or_database() {
+    use __snake__::auth::service::{AuthError, Caller, InvalidInput};
+
+    let auth = limited(accounts::rate_limit::Config {
+        register_ip: 1, register_email: 1, login_ip: 1, verify_ip: 1, change_password_ip: 1,
+        reset_request_ip: 1, reset_request_email: 1, reset_ip: 1,
+        ..accounts::testing::rate_limit()
+    })
+    .service(dead_pool());
+    let caller = Caller { ip: "127.0.0.1".parse().unwrap() };
+    let email = format!("{}@example.com", "a".repeat(accounts::email::MAX_RAW_BYTES));
+    let password = "p".repeat(accounts::password::MAX_BYTES + 1);
+    let name = "n".repeat(401);
+    let token = "t".repeat(65);
+    let user = uuid::Uuid::now_v7();
+    let too_long = AuthError::Invalid(InvalidInput::TooLong);
+    for _ in 0..2 {
+        assert_eq!(auth.register(&caller, &email, PASSPHRASE, "").await.unwrap_err(), too_long);
+        assert_eq!(auth.register(&caller, "a@example.com", &password, "").await.unwrap_err(), too_long);
+        assert_eq!(auth.register(&caller, "a@example.com", PASSPHRASE, &name).await.unwrap_err(), too_long);
+        assert_eq!(auth.login(&caller, &email, PASSPHRASE).await.unwrap_err(), too_long);
+        assert_eq!(auth.login(&caller, "a@example.com", &password).await.unwrap_err(), too_long);
+        assert_eq!(
+            auth.verify_email(&caller, &token, PASSPHRASE).await.unwrap_err(),
+            AuthError::Invalid(InvalidInput::VerificationTokenTooLong),
+        );
+        assert_eq!(auth.verify_email(&caller, "t", &password).await.unwrap_err(), too_long);
+        assert_eq!(auth.change_password(&caller, user, &password, PASSPHRASE).await.unwrap_err(), too_long);
+        assert_eq!(auth.change_password(&caller, user, PASSPHRASE, &password).await.unwrap_err(), too_long);
+        assert_eq!(auth.request_reset(&caller, &email).await.unwrap_err(), too_long);
+        assert_eq!(
+            auth.complete_reset(&caller, &token, PASSPHRASE).await.unwrap_err(),
+            AuthError::Invalid(InvalidInput::ResetTokenTooLong),
+        );
+        assert_eq!(auth.complete_reset(&caller, "t", &password).await.unwrap_err(), too_long);
+    }
+}
+
+/// `Login` spends its network admission before it reads the address: an invalid address costs
+/// the admission like any other attempt (review of 3a, LOW-2: P1). Over a budget of one, the
+/// second, valid, attempt is refused before the (dead) database.
+#[tokio::test]
+async fn a_login_with_an_invalid_address_spends_the_network_admission() {
+    let router = router(&limited(accounts::rate_limit::Config { login_ip: 1, ..accounts::testing::rate_limit() }));
+    let (status, _) = call(&router, "Login", serde_json::json!({"email": "not-an-address", "password": PASSPHRASE}), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&router, "Login", serde_json::json!({"email": "someone@example.com", "password": PASSPHRASE}), None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "the invalid address spent the admission");
+}
+
+/// `ResetPassword` checks the password policy before its network admission (4b, decision 5): a
+/// policy refusal spends nothing (review of 3a, LOW-2: P9). Over a budget of one, the next
+/// request still gets through to the (dead) database, and only the one after it is refused.
+#[tokio::test]
+async fn a_reset_refused_by_the_policy_spends_no_admission() {
+    let router = router(&limited(accounts::rate_limit::Config { reset_ip: 1, ..accounts::testing::rate_limit() }));
+    let (status, _) = call(&router, "ResetPassword", serde_json::json!({"token": "t", "newPassword": "short"}), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&router, "ResetPassword", serde_json::json!({"token": "t", "newPassword": PASSPHRASE}), None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "the admission was still there: the request reached the store");
+    let (status, _) = call(&router, "ResetPassword", serde_json::json!({"token": "t", "newPassword": PASSPHRASE}), None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "and that request spent it");
+}
+
+/// `RegisterAccount` spends the address budget before argon2: an address over its budget is
+/// refused without password work (review of 3a, LOW-2: P2). The first request spends the
+/// budget (and fails at the dead store); with every argon2 permit held, the second must still
+/// answer 429 at once.
+#[tokio::test]
+async fn a_registration_over_the_address_budget_does_no_password_work() {
+    let router = router(&limited(accounts::rate_limit::Config { register_email: 1, ..accounts::testing::rate_limit() }));
+    let body = serde_json::json!({"email": "budget@example.com", "password": PASSPHRASE});
+    let (status, _) = call(&router, "RegisterAccount", body.clone(), None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "spent the budget, then the dead store");
+    let _holds = crate::accounts_pg::PASSWORD_WORK.lock().await;
+    let held = accounts::testing::hold_password_work().await;
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(10), call(&router, "RegisterAccount", body, None)).await;
+    drop(held);
+    let (status, _) = answered.expect("answered while every argon2 permit was held: no password work");
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}

@@ -92,7 +92,7 @@ jobs:
       # request compares against `origin/<base_ref>`, a push against the tip it replaced. A
       # baseline that cannot be resolved fails (`--require-base`) rather than passing unchecked.
       # A deliberate break passes with a `Proto-Breaking: <reason>` trailer in base..HEAD.
-      - name: proto breaking
+      - name: against the base (proto breaking, upgrade notes)
         env:
           PROTO_EVENT: ${{ github.event_name }}
           PROTO_BASE_REF: ${{ github.base_ref }}
@@ -111,6 +111,7 @@ jobs:
             fi
           fi
           devenv --profile ci-impure shell -- just proto::breaking "$base" --require-base
+          devenv --profile ci-impure shell -- just upgrade-notes "$base" --require-base
 
       - name: deny
         run: devenv --profile ci-impure shell -- just deny
@@ -131,8 +132,8 @@ jobs:
       - name: publish
         if: github.ref == 'refs/heads/master'
         env:
-          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
-          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
         run: devenv --profile ci-impure shell -- just publish::push
 
   # Android: the generated tree Gradle compiles against, then Gradle's lint, build and unit

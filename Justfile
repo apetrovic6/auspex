@@ -23,12 +23,14 @@ modules:
     for f in apps/*/Justfile services/*/Justfile; do dirname "$f"; done
 
 # (internal) run RECIPE in every module, failing fast
+[positional-arguments]
 [script('bash')]
-_each recipe:
+_each recipe *args:
     set -euo pipefail
+    shift
     for m in $(just modules); do
         echo '{{ style("command") }}'"$m/{{ recipe }}:"'{{ NORMAL }}'
-        just "$m/{{ recipe }}"
+        just "$m/{{ recipe }}" "$@"
         echo ''
     done
 
@@ -44,10 +46,8 @@ fix: (_each "fix")
 
 # validate formatting and lint everywhere
 #
-# Two passes on purpose. The workspace pass covers crates/, services/ and tools/, which have
-# no Justfile of their own; the module pass runs each module's own `check`, which is where
-# wasm32 clippy joins in. Without the first, library crates would never be linted or tested
-# by CI at all.
+# Format once, then lint both the workspace and the modules' own configurations. The
+# module pass is where wasm32 clippy, excluded shells and standalone feature sets join in.
 #
 # What the old comment here claimed — that this recipe reaches Gradle lint and swiftlint — it
 # does not. The module pass runs `just <module>/check`, and a module's `check` walks
@@ -57,13 +57,14 @@ fix: (_each "fix")
 # `cargo xtask check`.
 #
 # Neither pass reaches a platform project, so this is not where Gradle lint or swiftlint run.
-check: rust-check (_each "check")
+check: rust-check (_each "check" "aggregate")
 
 # build everything
 build: (_each "build")
+    @just rust::build ""
 
-# test everything (workspace crates, then each module's own tests)
-test: rust-test (_each "test")
+# test the workspace, then each module's own configuration unless it proves it has no tests
+test: rust-test (_each "test" "aggregate")
 
 # local development workflow
 dev: fmt check build test
@@ -78,16 +79,20 @@ dev: fmt check build test
 # network, and it can start failing without anything here changing, which is a reason to
 # report it on a schedule rather than to block the change under review (see the supply-chain
 # job's own comment). `gates.toml` records that split.
-ci: check-repo check build test typos taplo doc cross-check
+ci: check-repo check build test typos taplo nixfmt doc cross-check
 
 # --------------------------------------------------------------------------
 # Repository health
 # --------------------------------------------------------------------------
 
 # scaffold a new crate, e.g. `just add lib-crate billing` or `just add cli-app mytool`
-# `*flags` passes through to the CLI, e.g. `just add platform-android myapp --from-template`.
+# `*flags` passes through to the CLI, e.g. `just add platform-android myapp --from-template` or
+# `just add lib-crate billing --description "Billing rules for the EU entity."`.
+# Positional arguments rather than `{{ flags }}`: just joins a variadic with spaces and the shell
+# splits it again, so a quoted description would arrive as one argument per word (RT-83).
+[positional-arguments]
 add archetype name *flags:
-    nix run "git+https://forge.ugalabugala.org/manjo/rust-app-template?rev=$(nix eval --raw --impure -f nix/template-pin.nix)#add" -- {{ archetype }} {{ name }} {{ flags }}
+    nix run "git+https://forge.ugalabugala.org/manjo/rust-app-template?rev=$(nix eval --raw --impure -f nix/template-pin.nix)#add" -- "$@"
 
 # grow a Crux app — the client crate its shells share, or one more shell
 add-client app:
@@ -96,6 +101,49 @@ add-client app:
 add-shell app shell:
     nix run "git+https://forge.ugalabugala.org/manjo/rust-app-template?rev=$(nix eval --raw --impure -f nix/template-pin.nix)#add-shell" -- {{ app }} {{ shell }}
 
+# move this product to a newer template revision ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0030-products-update-by-regenerating-and-merging.md)): `just update [rev] [flags]`
+# `rev` is the template commit (a full SHA) whose CLI runs, and a CLI updates to its own revision,
+# so `rev` is the target; without one, the forge's default branch. The flags are the CLI's:
+# `--continue` after resolving conflicts, `--abort`, `--no-check`. In a product this runs
+# `nix run "git+<forge>?rev=<rev>#update"`. In the template there is nothing to update, and the
+# checkout's CLI refuses for want of a `.template/recipe.toml`.
+#
+# Run it inside the dev shell like every recipe here: the regeneration and `just ci` that update
+# ends with use the product's own tools. A product made before this recipe existed has none, and
+# takes it from its first update: `devenv shell -- nix run git+<forge>#update`.
+[positional-arguments]
+[script('bash')]
+update *args:
+    set -euo pipefail
+    # A first argument that is not a flag is the template revision whose CLI runs, and a CLI
+    # updates to its own revision. Without one, an update in progress resumes with the CLI that
+    # started it, and a new one runs the forge's default branch.
+    git rev-parse --git-dir >/dev/null 2>&1 || {
+        echo "just update: run this inside the product's git repository; update merges into it" >&2
+        exit 1
+    }
+    # `just update -- --continue` means `just update --continue`.
+    [ "${1:-}" != "--" ] || shift
+    rev=""
+    case "${1:-}" in
+        "" | -*)
+            state="$(git rev-parse --git-path template-update/state.toml)"
+            if [ -f "$state" ]; then
+                rev=$(sed -n 's/^target = "\([0-9a-f]\{40\}\)"$/\1/p' "$state")
+            fi
+            ;;
+        *)
+            # A full SHA, which is all nix's `?rev=` takes: a short one or a branch name would
+            # fail inside nix with a message about fetching, not about this argument.
+            if ! [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "just update: '$1' is not a full template commit SHA (40 lowercase hex characters); give one, or nothing for the forge's default branch" >&2
+                exit 2
+            fi
+            rev="$1"
+            shift
+            ;;
+    esac
+    nix run "git+https://forge.ugalabugala.org/manjo/rust-app-template${rev:+?rev=$rev}#update" -- "$@"
 
 # run the whole pipeline locally, exactly as a push does — `just pipeline`
 # One definition rather than a second spelling of the stages: this runs the same devenv task
@@ -215,6 +263,12 @@ check-repo:
     @just proto::check
     @just i18n::check-data
 
+# docs/upgrading.md only gained entries since `base`: the append-only half of the upgrade-notes
+# invariant, which needs history and so cannot live in `cargo xtask check` (a sandboxed
+# derivation in CI). CI runs it beside `proto::breaking`, against the same base; locally master.
+upgrade-notes base="master" *flags:
+    cargo xtask check-upgrade-notes {{ quote(base) }} {{ flags }}
+
 # print one value from versions.toml, e.g. `just version tools.boltffi`
 version key:
     @cargo xtask version {{ key }}
@@ -264,6 +318,12 @@ typos:
 taplo:
     taplo fmt --check
 
+# check Nix formatting; `nix fmt` and `just fmt` apply the same rule
+# `PRJ_ROOT=.`: `nix fmt` sets it for the script, and one inherited from another tool's shell
+# would otherwise point this check at a different tree.
+nixfmt:
+    PRJ_ROOT=. bash just/nixfmt.sh --check
+
 # --------------------------------------------------------------------------
 # Fast workspace-wide paths (for the inner development loop)
 # --------------------------------------------------------------------------
@@ -275,15 +335,67 @@ taplo:
 fmt:
     @just rust::fmt
     @taplo fmt
+    @PRJ_ROOT=. bash just/nixfmt.sh
 
 # clippy the whole workspace in one pass
 rust-check:
     @just rust::fmt-check
-    cargo clippy --all-targets -- --no-deps -D warnings
+    @just rust::clippy "" --all-targets
 
 # test the whole workspace in one pass
 rust-test:
-    cargo nextest run
+    @just rust::test ""
+
+# --------------------------------------------------------------------------
+# Local checks (never in CI: they start a `devenv up` process)
+# --------------------------------------------------------------------------
+
+# smoke-test the local S3 (nix/object-storage.nix): start rustfs alone, check every bucket in
+# `objectStorage.buckets` with a signed HEAD and against ListBuckets, then stop it. Run it after
+# bumping devenv or nixpkgs, since that file forces two settings of devenv's rustfs module.
+# It uses this checkout's real store (`.devenv/state/rustfs/data`) and creates nothing there
+# but the configured buckets, which `devenv up` creates anyway. It ends with `devenv processes
+# down`, also when a step fails, so it refuses to start while a stack is up here. It signs with
+# `objectStorage.accessKey`/`secretKey`, the keys a client is told to use, so a wrong option
+# fails here even when the server itself is healthy.
+[script('bash')]
+s3-smoke:
+    set -euo pipefail
+    if devenv processes list >/dev/null 2>&1; then
+        echo 's3-smoke: a `devenv up` stack is running in this checkout; stop it with `devenv processes down` first' >&2
+        exit 1
+    fi
+    trap 'devenv processes down >/dev/null 2>&1 || true' EXIT
+    devenv up rustfs -d
+    state=$(devenv processes list 2>/dev/null | awk '$1 == "rustfs" { print $2 }')
+    if [ "$state" != ready ]; then
+        devenv processes logs rustfs 2>/dev/null | tail -n 20 >&2 || true
+        echo "s3-smoke: rustfs is ${state:-not listed}, not ready" >&2
+        exit 1
+    fi
+    value() { devenv eval "$1" 2>/dev/null | jq -r --arg k "$1" '.[$k] | if type == "array" then .[] else . end'; }
+    endpoint=$(value objectStorage.endpoint)
+    region=$(value objectStorage.region)
+    access=$(value objectStorage.accessKey)
+    secret=$(value objectStorage.secretKey)
+    for key in "$access" "$secret"; do
+        if [ -z "$key" ] || [ "$key" = '***' ]; then
+            echo 's3-smoke: `devenv eval objectStorage.accessKey`/`secretKey` gave no usable key' >&2
+            exit 1
+        fi
+    done
+    sign=(--aws-sigv4 "aws:amz:$region:s3" --user "$access:$secret" --max-time 10)
+    listed=$(curl -sf "${sign[@]}" "$endpoint/") || { echo "s3-smoke: ListBuckets at $endpoint failed" >&2; exit 1; }
+    failed=0
+    for bucket in $(value objectStorage.buckets); do
+        head=$(curl -s -o /dev/null -w '%{http_code}' -I "${sign[@]}" "$endpoint/$bucket")
+        in_list=no
+        [[ $listed == *"<Name>$bucket</Name>"* ]] && in_list=yes
+        echo "s3-smoke: $bucket: HEAD $head, in ListBuckets: $in_list"
+        [ "$head" = 200 ] && [ "$in_list" = yes ] || failed=1
+    done
+    [ "$failed" = 0 ] || { echo "s3-smoke: a bucket is missing at $endpoint" >&2; exit 1; }
+    echo "s3-smoke: ok ($endpoint)"
 
 # --------------------------------------------------------------------------
 

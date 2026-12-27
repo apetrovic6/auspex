@@ -12,15 +12,15 @@ doctor:
 fix:
     @just rust::fmt
 
-check:
-    @just rust::fmt-check
+check scope='standalone':
+    @just rust::fmt-check {{ quote(scope) }}
     @just rust::clippy {{ pkg }} --all-targets
 
 build:
     @just rust::build {{ pkg }}
 
-test:
-    @just rust::test {{ pkg }}
+test scope='standalone':
+    @just rust::test {{ pkg }} {{ if scope == "aggregate" { "--skip-empty" } else { "" } }}
 
 # run the TUI app
 run:

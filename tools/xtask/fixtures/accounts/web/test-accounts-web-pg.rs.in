@@ -1,0 +1,1492 @@
+//! The issuer's web pages against Postgres: sign-in, registration, verification, the session
+//! cookie, how revocation reaches a browser, and the forgotten, reset and changed password.
+//!
+//! Written by `cargo xtask add-auth-accounts --web` (RT-64 slice 3, `docs/adr/0031`). A module of
+//! `accounts_pg.rs`, so it shares that suite's database, its outbox drains and the one inbox they
+//! all deliver to (a drain in either may claim the other's mail), and its `#[ignore]`: run with
+//!
+//! ```sh
+//! ACCOUNTS_TEST_DATABASE_URL=postgres://… cargo test -p __name__ -- --ignored
+//! ```
+//!
+//! A [`WebClient`] is a browser with one cookie jar that sends what our own pages send
+//! (`Sec-Fetch-Site: same-origin`), through the real router, from one socket peer.
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use http_body_util::BodyExt as _;
+use proto::r#gen::buffa::@PKG@::WhoamiRequest;
+use proto::r#gen::connect::@PKG@::@CLIENT@;
+use tower::ServiceExt as _;
+
+use super::*;
+
+/// What came back: the status, the headers, the body as text.
+#[derive(Debug, Clone)]
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: String,
+}
+
+impl Answer {
+    fn location(&self) -> Option<&str> {
+        self.headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect()
+    }
+
+    /// Everything a caller can compare between two answers, with `echoed` (the typed address)
+    /// taken out of the body: design §5's whole-response comparison.
+    fn shape(&self, echoed: &str) -> (StatusCode, Option<String>, Vec<String>, bool, String) {
+        let mut names: Vec<String> = self
+            .headers
+            .keys()
+            .filter(|name| *name != header::DATE)
+            .map(|name| name.as_str().to_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        (
+            self.status,
+            self.location().map(str::to_owned),
+            names,
+            !self.set_cookies().is_empty(),
+            self.body.replace(echoed, "<echoed>"),
+        )
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("JSON: {}", self.body))
+    }
+}
+
+/// A browser: the router, one `__Host-session` cookie, and our pages' own headers.
+#[derive(Clone)]
+struct WebClient {
+    router: axum::Router,
+    cookie: Option<String>,
+}
+
+impl WebClient {
+    fn new(db: &DatabaseConnection, accounts: &Accounts) -> Self {
+        Self {
+            router: rpc_router(db, accounts),
+            cookie: None,
+        }
+    }
+
+    async fn send(&mut self, method: &str, path: &str, form: Option<String>) -> Answer {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("sec-fetch-site", "same-origin");
+        if let Some(cookie) = &self.cookie {
+            request = request.header(header::COOKIE, format!("__Host-session={cookie}"));
+        }
+        if form.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(Body::from(form.unwrap_or_default())).unwrap())
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.expect("a body").to_bytes();
+        let answer = Answer {
+            status,
+            headers,
+            body: String::from_utf8(bytes.to_vec()).expect("UTF-8"),
+        };
+        // The jar: the last `__Host-session` set wins, and a cleared one empties it.
+        for set in answer.set_cookies() {
+            if let Some(rest) = set.strip_prefix("__Host-session=") {
+                let value = rest.split(';').next().unwrap_or_default();
+                self.cookie = (!value.is_empty()).then(|| value.to_owned());
+            }
+        }
+        answer
+    }
+
+    async fn get(&mut self, path: &str) -> Answer {
+        self.send("GET", path, None).await
+    }
+
+    async fn post(&mut self, path: &str) -> Answer {
+        self.send("POST", path, None).await
+    }
+
+    async fn form(&mut self, path: &str, fields: &[(&str, &str)]) -> Answer {
+        let body = fields
+            .iter()
+            .map(|(name, value)| format!("{}={}", encoded(name), encoded(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        self.send("POST", path, Some(body)).await
+    }
+
+    async fn sign_in(&mut self, email: &str, password: &str) -> Answer {
+        self.form("/auth/password/login", &[("email", email), ("password", password)])
+            .await
+    }
+
+    async fn session(&mut self) -> Answer {
+        self.post("/auth/session").await
+    }
+
+    async fn forgot(&mut self, email: &str) -> Answer {
+        self.form("/auth/password/forgot", &[("email", email)]).await
+    }
+
+    /// The reset form, the new password typed the same twice.
+    async fn reset(&mut self, token: &str, password: &str) -> Answer {
+        self.form(
+            "/auth/password/reset",
+            &[("token", token), ("password", password), ("confirm_password", password)],
+        )
+        .await
+    }
+
+    /// The change form, the new password typed the same twice.
+    async fn change(&mut self, current: &str, new: &str) -> Answer {
+        self.form(
+            "/auth/password/change",
+            &[("current_password", current), ("password", new), ("confirm_password", new)],
+        )
+        .await
+    }
+}
+
+/// `value`, form-encoded: everything but the unreserved characters as `%XX`.
+fn encoded(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The refresh token a sealed cookie value holds, opened with the issuer's key.
+fn opened(accounts: &Accounts, cookie: &str) -> String {
+    accounts::web::cookies::SessionValue::from_cookie_value(cookie, &accounts.web().cookie_key)
+        .expect("a cookie this issuer sealed")
+        .refresh_token
+}
+
+/// The family a refresh token belongs to.
+async fn family_of(db: &DatabaseConnection, token: &str) -> String {
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT family_id::text AS family FROM refresh_tokens \
+             WHERE token_hash = sha256(convert_to($1, 'UTF8'))",
+            [token.to_owned().into()],
+        ))
+        .await
+        .expect("the query runs")
+        .expect("a token");
+    row.try_get("", "family").expect("a family")
+}
+
+/// The live tokens in the family `token` belongs to.
+async fn live_in_family(db: &DatabaseConnection, token: &str) -> i64 {
+    scalar_i64(
+        db,
+        "SELECT count(*) FROM refresh_tokens WHERE revoked_at IS NULL AND family_id = \
+         (SELECT family_id FROM refresh_tokens WHERE token_hash = sha256(convert_to($1, 'UTF8')))",
+        token,
+    )
+    .await
+}
+
+/// A verified account for `email` (registered and verified through the RPCs), and a browser
+/// signed in to it through the sign-in form.
+async fn signed_in_browser(db: &DatabaseConnection, accounts: &Accounts, email: &str) -> WebClient {
+    verified_account(db, &client(db, accounts), email).await;
+    let mut web = WebClient::new(db, accounts);
+    let answer = web.sign_in(email, PASSWORD).await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    assert!(web.cookie.is_some(), "signed in");
+    web
+}
+
+/// The access token `/auth/session` answers with.
+async fn access_token(web: &mut WebClient) -> String {
+    let answer = web.session().await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    answer.json()["access_token"]
+        .as_str()
+        .expect("an access token")
+        .to_owned()
+}
+
+/// The `Set-Cookie` ADR 0029 decided: `__Host-` (no `Domain`, so no sibling subdomain can plant
+/// it), `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, and no lifetime of its own.
+fn assert_0029s_cookie(set: &str) {
+    let value = set
+        .strip_prefix("__Host-session=")
+        .and_then(|rest| rest.split(';').next())
+        .unwrap_or_else(|| panic!("not the session cookie: {set}"));
+    assert!(!value.is_empty(), "{set}");
+    assert_eq!(
+        set,
+        format!("__Host-session={value}; HttpOnly; Secure; SameSite=Strict; Path=/"),
+        "exactly 0029's attributes"
+    );
+}
+
+// -------------------------------------------------------------------------------------------------
+// The whole flow
+// -------------------------------------------------------------------------------------------------
+
+/// Register, follow the link (twice, as a mail scanner would first: W5), verify, use the session
+/// for a protected RPC, sign out, and find the old cookie dead.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn web_register_verify_session_logout() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let mut web = WebClient::new(&db, &accounts);
+    let email = address();
+
+    let registered = web
+        .form(
+            "/auth/password/register",
+            &[("email", &email), ("password", PASSWORD), ("display_name", "Ana")],
+        )
+        .await;
+    assert_eq!(registered.status, StatusCode::SEE_OTHER, "{}", registered.body);
+    assert_eq!(registered.location(), Some("/auth/login?registered=1"));
+    assert!(registered.set_cookies().is_empty(), "no session before the address is proven");
+
+    let token = verification_token(&db, &email).await;
+    for _ in 0..2 {
+        let page = web.get(&format!("/auth/verify-email?token={token}")).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains(&format!("value=\"{token}\"")), "{}", page.body);
+    }
+    let verified = web
+        .form("/auth/verify-email", &[("token", &token), ("password", PASSWORD)])
+        .await;
+    assert_eq!(verified.status, StatusCode::SEE_OTHER, "{}", verified.body);
+    assert_eq!(verified.location(), Some("/"), "a fixed target (W12)");
+    let set = verified.set_cookies();
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert_0029s_cookie(&set[0]);
+
+    let session = web.session().await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    let body = session.json();
+    assert_eq!(body["name"], "Ana");
+    assert!(body["expires_in"].as_i64().is_some_and(|seconds| seconds > 0));
+    assert_0029s_cookie(&session.set_cookies()[0]);
+    let access = body["access_token"].as_str().expect("an access token");
+    let whoami = @CLIENT@::new(
+        ServiceTransport::new(rpc_router(&db, &accounts)),
+        client_config().with_default_header(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {access}")).expect("ASCII"),
+        ),
+    )
+    .whoami(WhoamiRequest::default())
+    .await
+    .expect("the web session's access token is accepted");
+    assert_eq!(
+        whoami.into_owned().subject,
+        account_id(&db, &email).await.to_string()
+    );
+
+    let before_logout = web.cookie.clone().expect("a cookie");
+    let logout = web.post("/auth/logout").await;
+    assert_eq!(logout.status, StatusCode::OK);
+    assert_eq!(logout.body, r#"{"end_session_endpoint":null}"#);
+    assert!(web.cookie.is_none(), "cleared");
+    web.cookie = Some(before_logout);
+    let after = web.session().await;
+    assert_eq!(after.status, StatusCode::UNAUTHORIZED, "the old cookie's family is revoked");
+    assert!(web.cookie.is_none(), "and the 401 clears it");
+}
+
+/// W5: the link's page reads nothing and spends nothing, however often it is fetched.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn get_twice_then_post_still_verifies() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    client(&db, &accounts).register_account(register(&email)).await.expect("registered");
+    let token = verification_token(&db, &email).await;
+    let mut scanner = WebClient::new(&db, &accounts);
+    for _ in 0..3 {
+        assert_eq!(scanner.get(&format!("/auth/verify-email?token={token}")).await.status, StatusCode::OK);
+    }
+    let mut owner = WebClient::new(&db, &accounts);
+    let verified = owner
+        .form("/auth/verify-email", &[("token", &token), ("password", PASSWORD)])
+        .await;
+    assert_eq!(verified.status, StatusCode::SEE_OTHER, "{}", verified.body);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn verify_with_the_wrong_password_keeps_the_link() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    client(&db, &accounts).register_account(register(&email)).await.expect("registered");
+    let token = verification_token(&db, &email).await;
+    let mut web = WebClient::new(&db, &accounts);
+    let refused = web
+        .form("/auth/verify-email", &[("token", &token), ("password", "not the password")])
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert!(refused.body.contains(&format!("value=\"{token}\"")), "the token stays in the form");
+    assert!(refused.body.contains("role=\"alert\""), "{}", refused.body);
+    assert!(refused.set_cookies().is_empty(), "a refusal sets no cookie");
+    let verified = web
+        .form("/auth/verify-email", &[("token", &token), ("password", PASSWORD)])
+        .await;
+    assert_eq!(verified.status, StatusCode::SEE_OTHER, "the link still works");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn without_required_verification_register_signs_in_with_a_cookie() {
+    let db = database().await;
+    let accounts = accounts_with(false);
+    let mut web = WebClient::new(&db, &accounts);
+    let email = address();
+    let fields = [("email", email.as_str()), ("password", PASSWORD), ("display_name", "")];
+    let registered = web.form("/auth/password/register", &fields).await;
+    assert_eq!(registered.status, StatusCode::SEE_OTHER, "{}", registered.body);
+    assert_eq!(registered.location(), Some("/"));
+    assert_0029s_cookie(&registered.set_cookies()[0]);
+    assert_eq!(web.session().await.status, StatusCode::OK);
+
+    // ADR 0031's accepted enumeration, with verification off only: a taken address is 409.
+    let mut other = WebClient::new(&db, &accounts);
+    let taken = other.form("/auth/password/register", &fields).await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+    assert!(taken.set_cookies().is_empty(), "a refusal sets no cookie");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn session_name_is_the_display_name_or_the_email() {
+    let db = database().await;
+    let accounts = accounts_with(false);
+    for (name, falls_back) in [("Marija Horvat", false), ("", true)] {
+        let email = address();
+        let mut web = WebClient::new(&db, &accounts);
+        let registered = web
+            .form(
+                "/auth/password/register",
+                &[("email", &email), ("password", PASSWORD), ("display_name", name)],
+            )
+            .await;
+        assert_eq!(registered.status, StatusCode::SEE_OTHER, "{}", registered.body);
+        let body = web.session().await.json();
+        let canonical = accounts::email::canonicalize(&email).unwrap();
+        let want = if falls_back { canonical.as_str() } else { name };
+        assert_eq!(body["name"], want, "{name:?}");
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// The session's rotation (W17) and the refresh token's whereabouts (W3)
+// -------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn session_rotates_and_a_replay_inside_grace_stays_in_the_family() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let mut web = signed_in_browser(&db, &accounts, &address()).await;
+    let first = web.cookie.clone().unwrap();
+    assert_eq!(web.session().await.status, StatusCode::OK);
+    let second = web.cookie.clone().unwrap();
+    assert_ne!(opened(&accounts, &first), opened(&accounts, &second), "rotated");
+
+    // A second tab outside the Web Lock still holds `first`: inside the grace window it gets a
+    // successor in the same family.
+    let mut tab = web.clone();
+    tab.cookie = Some(first.clone());
+    assert_eq!(tab.session().await.status, StatusCode::OK);
+    let third = tab.cookie.clone().unwrap();
+    let family = family_of(&db, &opened(&accounts, &first)).await;
+    assert_eq!(family_of(&db, &opened(&accounts, &second)).await, family);
+    assert_eq!(family_of(&db, &opened(&accounts, &third)).await, family);
+    assert_eq!(web.session().await.status, StatusCode::OK, "the first tab is still signed in");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn a_replay_after_the_window_sweeps_the_family() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let mut web = signed_in_browser(&db, &accounts, &address()).await;
+    let first = web.cookie.clone().unwrap();
+    assert_eq!(web.session().await.status, StatusCode::OK);
+    db.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE refresh_tokens SET revoked_at = revoked_at - interval '1 hour' \
+         WHERE token_hash = sha256(convert_to($1, 'UTF8'))",
+        [opened(&accounts, &first).into()],
+    ))
+    .await
+    .expect("aged");
+
+    let mut thief = web.clone();
+    thief.cookie = Some(first);
+    let replay = thief.session().await;
+    assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+    assert!(thief.cookie.is_none(), "cleared");
+    let owner = web.session().await;
+    assert_eq!(owner.status, StatusCode::UNAUTHORIZED, "the whole family went");
+    assert!(web.cookie.is_none());
+}
+
+/// W17: tabs racing `/auth/session` with one cookie all get a session, in one family.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn concurrent_session_calls_share_one_family() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let web = signed_in_browser(&db, &accounts, &address()).await;
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let mut tab = web.clone();
+            tokio::spawn(async move {
+                let answer = tab.session().await;
+                (answer.status, tab.cookie)
+            })
+        })
+        .collect();
+    let mut families = std::collections::BTreeSet::new();
+    for handle in handles {
+        let (status, cookie) = handle.await.expect("joined");
+        assert_eq!(status, StatusCode::OK, "inside the grace window");
+        families.insert(family_of(&db, &opened(&accounts, &cookie.expect("rotated"))).await);
+    }
+    assert_eq!(families.len(), 1, "exactly one family: {families:?}");
+}
+
+/// W3: no body the web routes answer with carries a refresh token. Every `Set-Cookie` of a whole
+/// flow is opened with the test key, and every body searched for what it sealed.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn no_web_response_body_carries_the_refresh_token() {
+    let db = database().await;
+    let accounts = accounts_with(false);
+    let mut web = WebClient::new(&db, &accounts);
+    let email = address();
+    let mut answers = vec![
+        web.form("/auth/password/register", &[("email", &email), ("password", PASSWORD)])
+            .await,
+    ];
+    answers.push(web.session().await);
+    answers.push(web.session().await);
+    answers.push(web.sign_in(&email, PASSWORD).await);
+    answers.push(web.session().await);
+    answers.push(web.sign_in(&email, "wrong password").await);
+    answers.push(web.change(PASSWORD, NEW_PASSWORD).await);
+    answers.push(web.session().await);
+    answers.push(web.post("/auth/logout").await);
+    let tokens: Vec<String> = answers
+        .iter()
+        .flat_map(Answer::set_cookies)
+        .filter_map(|set| {
+            let value = set.strip_prefix("__Host-session=")?.split(';').next()?.to_owned();
+            (!value.is_empty()).then(|| opened(&accounts, &value))
+        })
+        .collect();
+    assert!(tokens.len() >= 4, "{tokens:?}");
+    for token in &tokens {
+        for answer in &answers {
+            assert!(!answer.body.contains(token.as_str()), "a body carries a refresh token");
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Uniform answers (W6)
+// -------------------------------------------------------------------------------------------------
+
+/// With verification required, registration answers the same whatever the address's state:
+/// new, taken, unverified (replaced), and a replacement the budget suppresses.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn register_answers_identically_for_every_address_state() {
+    let db = database().await;
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config {
+            replace_email: 1,
+            register_ip: 60_000,
+            register_email: 60_000,
+            ..accounts::testing::rate_limit()
+        },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let rpc = client(&db, &accounts);
+    let taken = address();
+    verified_account(&db, &client(&db, &accounts_with(true)), &taken).await;
+    let unverified = address();
+    rpc.register_account(register(&unverified)).await.expect("registered");
+    let suppressed = address();
+    rpc.register_account(register(&suppressed)).await.expect("registered");
+    rpc.register_account(register(&suppressed)).await.expect("replaced, spending the budget");
+
+    let mut shapes = Vec::new();
+    for (what, email) in [
+        ("new", address()),
+        ("taken", taken),
+        ("unverified", unverified),
+        ("suppressed", suppressed),
+    ] {
+        let mut web = WebClient::new(&db, &accounts);
+        let answer = web
+            .form("/auth/password/register", &[("email", &email), ("password", PASSWORD)])
+            .await;
+        assert_eq!(answer.location(), Some("/auth/login?registered=1"), "{what}");
+        shapes.push((what, answer.shape(&email)));
+    }
+    for (what, shape) in &shapes[1..] {
+        assert_eq!(shape, &shapes[0].1, "{what} answers as a new address does");
+    }
+}
+
+/// Every refused sign-in is the same page: unknown, wrong password, unverified with the right
+/// password, deactivated.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn sign_in_refusals_are_identical() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let rpc = client(&db, &accounts);
+    let known = address();
+    verified_account(&db, &rpc, &known).await;
+    let unverified = address();
+    rpc.register_account(register(&unverified)).await.expect("registered");
+    let deactivated = address();
+    verified_account(&db, &rpc, &deactivated).await;
+    db.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE users SET deactivated_at = now() WHERE email = $1",
+        [deactivated.clone().into()],
+    ))
+    .await
+    .expect("deactivated");
+
+    let mut shapes = Vec::new();
+    for (what, email, password) in [
+        ("unknown", address(), PASSWORD),
+        ("wrong password", known, "not the password"),
+        ("unverified", unverified, PASSWORD),
+        ("deactivated", deactivated, PASSWORD),
+    ] {
+        let mut web = WebClient::new(&db, &accounts);
+        let answer = web.sign_in(&email, password).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{what}");
+        assert!(answer.body.contains(&format!("value=\"{email}\"")), "{what}: echoed");
+        shapes.push((what, answer.shape(&email)));
+    }
+    for (what, shape) in &shapes[1..] {
+        assert_eq!(shape, &shapes[0].1, "{what} answers as an unknown address does");
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// One set of budgets (W7)
+// -------------------------------------------------------------------------------------------------
+
+/// The login failure budget is one, whichever transport spends it: two wrong passwords through
+/// the form leave the RPC refused, and the reverse.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn web_and_rpc_share_the_login_budget() {
+    let db = database().await;
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config {
+            login_failed_network: 2,
+            ..accounts::testing::rate_limit()
+        },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let rpc = client(&db, &accounts);
+
+    let through_the_form = address();
+    verified_account(&db, &rpc, &through_the_form).await;
+    let mut web = WebClient::new(&db, &accounts);
+    for _ in 0..2 {
+        assert_eq!(
+            web.sign_in(&through_the_form, "wrong password").await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let refused = rpc
+        .login(login(&through_the_form, PASSWORD))
+        .await
+        .expect_err("the form spent the budget");
+    assert_eq!(refused.code, ErrorCode::ResourceExhausted);
+
+    let through_the_rpc = address();
+    verified_account(&db, &rpc, &through_the_rpc).await;
+    for _ in 0..2 {
+        let error = rpc
+            .login(login(&through_the_rpc, "wrong password"))
+            .await
+            .expect_err("wrong");
+        assert_eq!(error.code, ErrorCode::Unauthenticated);
+    }
+    let answer = web.sign_in(&through_the_rpc, PASSWORD).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS, "the RPC spent the budget");
+    assert!(answer.set_cookies().is_empty(), "a refusal sets no cookie");
+}
+
+/// One form post is one network admission: with two, the third post is 429.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn a_web_login_spends_exactly_one_admission() {
+    let db = database().await;
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config {
+            login_ip: 2,
+            ..accounts::testing::rate_limit()
+        },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let mut web = WebClient::new(&db, &accounts);
+    for _ in 0..2 {
+        assert_eq!(
+            web.sign_in(&address(), PASSWORD).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        web.sign_in(&address(), PASSWORD).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+// -------------------------------------------------------------------------------------------------
+// Replaced and revoked sessions (W9, W10, W20)
+// -------------------------------------------------------------------------------------------------
+
+/// W9: a sign-in over another session's cookie starts a fresh family and ends the old one.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn signing_in_over_another_session_revokes_it() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let first = address();
+    let mut web = signed_in_browser(&db, &accounts, &first).await;
+    let replaced = web.cookie.clone().unwrap();
+    let second = address();
+    verified_account(&db, &client(&db, &accounts), &second).await;
+    let answer = web.sign_in(&second, PASSWORD).await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER);
+    let fresh = web.cookie.clone().unwrap();
+    assert_ne!(
+        family_of(&db, &opened(&accounts, &fresh)).await,
+        family_of(&db, &opened(&accounts, &replaced)).await,
+        "a fresh family"
+    );
+
+    assert_eq!(
+        live_in_family(&db, &opened(&accounts, &replaced)).await,
+        0,
+        "the sign-in ended the replaced family"
+    );
+    let mut old = web.clone();
+    old.cookie = Some(replaced);
+    assert_eq!(old.session().await.status, StatusCode::UNAUTHORIZED, "the replaced family ended");
+    assert_eq!(web.session().await.status, StatusCode::OK, "the new one stands");
+}
+
+/// W20: following a verification link while signed in as someone else signs in as the link's
+/// account, and ends the other's session in this browser.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn verifying_while_signed_in_as_another_replaces_that_session() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let other = address();
+    let mut web = signed_in_browser(&db, &accounts, &other).await;
+    let replaced = web.cookie.clone().unwrap();
+    let email = address();
+    client(&db, &accounts).register_account(register(&email)).await.expect("registered");
+    let token = verification_token(&db, &email).await;
+    let verified = web
+        .form("/auth/verify-email", &[("token", &token), ("password", PASSWORD)])
+        .await;
+    assert_eq!(verified.status, StatusCode::SEE_OTHER, "{}", verified.body);
+    assert_eq!(
+        live_in_family(&db, &opened(&accounts, &replaced)).await,
+        0,
+        "the verification ended the other account's family in this browser"
+    );
+    let access = access_token(&mut web).await;
+    assert!(!access.is_empty(), "a session for the link's account");
+    let mut old = web.clone();
+    old.cookie = Some(replaced);
+    assert_eq!(old.session().await.status, StatusCode::UNAUTHORIZED);
+}
+
+/// W10: logout revokes the family, so a copy of the cookie dies with it.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn logout_revokes_the_family_and_clears_the_cookie() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    let mut web = signed_in_browser(&db, &accounts, &email).await;
+    let copy = web.cookie.clone().unwrap();
+    let logout = web.post("/auth/logout").await;
+    assert_eq!(logout.status, StatusCode::OK);
+    assert_eq!(
+        logout.set_cookies(),
+        ["__Host-session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"]
+    );
+    assert_eq!(live_in_family(&db, &opened(&accounts, &copy)).await, 0, "the family is revoked");
+    let mut thief = web.clone();
+    thief.cookie = Some(copy);
+    let replay = thief.session().await;
+    assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+}
+
+/// W10: each revocation the RPCs and the store make ends the browser's session at its next
+/// `/auth/session`, which answers 401 and clears the cookie.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn revocations_end_the_web_session() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let rpc = client(&db, &accounts);
+    for what in ["sign out everywhere", "change password", "reset", "deactivate"] {
+        let email = address();
+        let mut web = signed_in_browser(&db, &accounts, &email).await;
+        match what {
+            "sign out everywhere" => {
+                let access = access_token(&mut web).await;
+                bearer_client(&db, &accounts, &access)
+                    .sign_out_everywhere(SignOutEverywhereRequest::default())
+                    .await
+                    .expect("signed out everywhere");
+            }
+            "change password" => {
+                let access = access_token(&mut web).await;
+                bearer_client(&db, &accounts, &access)
+                    .change_password(change(PASSWORD, "an entirely new passphrase"))
+                    .await
+                    .expect("changed");
+            }
+            "reset" => {
+                let token = reset_link(&db, &rpc, &email).await;
+                rpc.reset_password(reset(&token, "an entirely new passphrase"))
+                    .await
+                    .expect("reset");
+            }
+            _ => {
+                let user = account_id(&db, &email).await;
+                __snake__::auth::store::SqlStore::new(db.clone())
+                    .deactivate(user, chrono::Utc::now())
+                    .await
+                    .expect("deactivated");
+            }
+        }
+        let answer = web.session().await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(
+            answer.set_cookies(),
+            ["__Host-session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"],
+            "{what}: a 401 clears the cookie"
+        );
+        assert!(web.cookie.is_none(), "{what}");
+    }
+}
+
+/// W9: the cookie every sign-in, verification and refresh sets is 0029's exactly, and logout's
+/// clears it with the same attributes.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn cookie_attributes_are_0029s() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    verified_account(&db, &client(&db, &accounts), &email).await;
+    let mut web = WebClient::new(&db, &accounts);
+    let signed_in = web.sign_in(&email, PASSWORD).await;
+    let set = signed_in.set_cookies();
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert_0029s_cookie(&set[0]);
+    let refreshed = web.session().await;
+    let set = refreshed.set_cookies();
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert_0029s_cookie(&set[0]);
+    assert_eq!(
+        web.post("/auth/logout").await.set_cookies(),
+        ["__Host-session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"]
+    );
+}
+
+/// One form post [`every_form_refusal_does_the_same_password_work`] sends, and how it answers.
+struct FormCase {
+    what: &'static str,
+    path: &'static str,
+    fields: Vec<(&'static str, String)>,
+    expected: StatusCode,
+}
+
+impl FormCase {
+    fn new(what: &'static str, path: &'static str, first: (&'static str, String), password: &str, expected: StatusCode) -> Self {
+        Self { what, path, fields: vec![first, ("password", password.to_owned())], expected }
+    }
+}
+
+/// An account in each state a form must not tell apart: verified, unverified, deactivated, and
+/// a pending registration's live link.
+async fn accounts_in_every_state(db: &DatabaseConnection, accounts: &Accounts) -> (String, String, String, String) {
+    let rpc = client(db, accounts);
+    let known = address();
+    verified_account(db, &rpc, &known).await;
+    let unverified = address();
+    rpc.register_account(register(&unverified)).await.expect("registered");
+    let deactivated = address();
+    verified_account(db, &rpc, &deactivated).await;
+    db.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE users SET deactivated_at = now() WHERE email = $1",
+        [deactivated.clone().into()],
+    ))
+    .await
+    .expect("deactivated");
+    let pending = address();
+    rpc.register_account(register(&pending)).await.expect("registered");
+    let token = verification_token(db, &pending).await;
+    (known, unverified, deactivated, token)
+}
+
+/// Design §5's timing, made deterministic: every refusal a form gives does the same password
+/// work as the outcome it must not be told from, so none answers sooner. With every argon2
+/// permit held, each request below must still be waiting; released, each answers as §5 says.
+/// The hold is brief: every other test in this binary waits while it lasts, and the timed tests
+/// do not start while it lasts (`PASSWORD_WORK`, review of #152, INFO-6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn every_form_refusal_does_the_same_password_work() {
+    const LOGIN: &str = "/auth/password/login";
+    const REGISTER: &str = "/auth/password/register";
+    const VERIFY: &str = "/auth/verify-email";
+    let _holds = PASSWORD_WORK.lock().await;
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let (known, unverified, deactivated, token) = accounts_in_every_state(&db, &accounts).await;
+    let wrong = "not the password";
+    let cases = vec![
+        FormCase::new("sign-in, unknown", LOGIN, ("email", address()), PASSWORD, StatusCode::UNAUTHORIZED),
+        FormCase::new("sign-in, wrong password", LOGIN, ("email", known.clone()), wrong, StatusCode::UNAUTHORIZED),
+        FormCase::new("sign-in, unverified", LOGIN, ("email", unverified.clone()), PASSWORD, StatusCode::UNAUTHORIZED),
+        FormCase::new("sign-in, deactivated", LOGIN, ("email", deactivated), PASSWORD, StatusCode::UNAUTHORIZED),
+        FormCase::new("register, new", REGISTER, ("email", address()), PASSWORD, StatusCode::SEE_OTHER),
+        FormCase::new("register, taken", REGISTER, ("email", known), PASSWORD, StatusCode::SEE_OTHER),
+        FormCase::new("register, unverified", REGISTER, ("email", unverified), PASSWORD, StatusCode::SEE_OTHER),
+        FormCase::new("verify, a dead link", VERIFY, ("token", "A".repeat(43)), PASSWORD, StatusCode::UNAUTHORIZED),
+        FormCase::new("verify, the wrong password", VERIFY, ("token", token), wrong, StatusCode::UNAUTHORIZED),
+    ];
+
+    let held = accounts::testing::hold_password_work().await;
+    let mut waiting = Vec::new();
+    for case in cases {
+        let mut web = WebClient::new(&db, &accounts);
+        let (path, fields) = (case.path, case.fields);
+        let mut answer = tokio::spawn(async move {
+            let fields: Vec<(&str, &str)> =
+                fields.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            web.form(path, &fields).await.status
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut answer)
+                .await
+                .is_err(),
+            "{}: answered while every argon2 permit was held, so it did less password work",
+            case.what
+        );
+        waiting.push((case.what, answer, case.expected));
+    }
+    drop(held);
+    for (what, answer, expected) in waiting {
+        assert_eq!(answer.await.expect("joined"), expected, "{what}");
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// The forgotten password (W6, 4b's charges)
+// -------------------------------------------------------------------------------------------------
+
+/// W6: the forgot form answers the same for an unknown, unverified, deactivated and normal
+/// address — the same redirect to the same fixed page, which carries no address.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn forgot_answers_identically() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let states = four_states(&db, &client(&db, &accounts)).await;
+    let mut shapes = Vec::new();
+    for (what, email) in [
+        ("normal", &states.normal),
+        ("unverified", &states.unverified),
+        ("deactivated", &states.deactivated),
+        ("unknown", &states.unknown),
+    ] {
+        let mut web = WebClient::new(&db, &accounts);
+        let answer = web.forgot(email).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{what}: {}", answer.body);
+        assert_eq!(answer.location(), Some("/auth/password/forgot?sent=1"), "{what}");
+        assert!(answer.set_cookies().is_empty(), "{what}");
+        let sent = web.get("/auth/password/forgot?sent=1").await;
+        assert!(!sent.body.contains(email.as_str()), "{what}: the page names no address");
+        shapes.push((what, answer.shape(email), sent.shape(email)));
+    }
+    for (what, answer, sent) in &shapes[1..] {
+        assert_eq!(answer, &shapes[0].1, "{what} answers as a normal address does");
+        assert_eq!(sent, &shapes[0].2, "{what}'s page is a normal address's");
+    }
+}
+
+/// 4b's charges, spent once per form post and shared with the RPC: the network budget, and the
+/// address budget (keyed by the address, whatever account it has). Over either, 429 and the form
+/// again; the mail is the sender's, as for the RPC.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn forgot_spends_4bs_budgets_once_and_shares_them_with_the_rpc() {
+    let db = database().await;
+    let network = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config {
+            reset_request_ip: 2,
+            ..accounts::testing::rate_limit()
+        },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let mut web = WebClient::new(&db, &network);
+    for _ in 0..2 {
+        assert_eq!(web.forgot(&address()).await.status, StatusCode::SEE_OTHER);
+    }
+    let over = web.forgot(&address()).await;
+    assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "two posts, two admissions");
+    assert!(over.body.contains("action=\"/auth/password/forgot\""), "{}", over.body);
+    let refused = client(&db, &network)
+        .request_password_reset(forgot(&address()))
+        .await
+        .expect_err("the form spent the RPC's budget");
+    assert_eq!(refused.code, ErrorCode::ResourceExhausted);
+
+    let per_address = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config {
+            reset_request_email: 1,
+            ..accounts::testing::rate_limit()
+        },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let mut web = WebClient::new(&db, &per_address);
+    let (unknown, known) = (address(), address());
+    verified_account(&db, &client(&db, &per_address), &known).await;
+    for email in [&unknown, &known] {
+        assert_eq!(web.forgot(email).await.status, StatusCode::SEE_OTHER, "{email}");
+        assert_eq!(
+            web.forgot(email).await.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the same 429 whether the address has an account or not"
+        );
+    }
+    let token = newest_link(&db, &known, "reset_password").await;
+    assert!(!token.is_empty(), "the first request mailed a link");
+}
+
+// -------------------------------------------------------------------------------------------------
+// The reset link (W4, W5, W20, W21)
+// -------------------------------------------------------------------------------------------------
+
+/// W5 and the whole flow: the forgot form mails a link; fetching its page (twice, as a scanner
+/// would first) spends nothing; the post resets once, to `/auth/login?reset=1`, with no cookie;
+/// the new password signs in, and the link is spent.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn get_twice_then_post_still_resets_once() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    verified_account(&db, &client(&db, &accounts), &email).await;
+    let mut web = WebClient::new(&db, &accounts);
+    assert_eq!(web.forgot(&email).await.status, StatusCode::SEE_OTHER);
+    let token = newest_link(&db, &email, "reset_password").await;
+    let mut scanner = WebClient::new(&db, &accounts);
+    for _ in 0..2 {
+        let page = scanner.get(&format!("/auth/password/reset?token={token}")).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains(&format!("value=\"{token}\"")), "{}", page.body);
+    }
+    let reset = web.reset(&token, NEW_PASSWORD).await;
+    assert_eq!(reset.status, StatusCode::SEE_OTHER, "{}", reset.body);
+    assert_eq!(reset.location(), Some("/auth/login?reset=1"), "a fixed target (W12)");
+    assert!(reset.set_cookies().is_empty(), "a reset starts no session (4b)");
+    assert!(!reset.body.contains(&token), "{}", reset.body);
+    assert_eq!(web.sign_in(&email, PASSWORD).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(web.sign_in(&email, NEW_PASSWORD).await.status, StatusCode::SEE_OTHER);
+
+    let replay = WebClient::new(&db, &accounts).reset(&token, THIRD_PASSWORD).await;
+    assert_eq!(replay.status, StatusCode::UNAUTHORIZED, "a link resets once");
+    assert!(replay.body.contains("This link is invalid, used or expired. Request a new one."), "{}", replay.body);
+    assert_eq!(web.sign_in(&email, NEW_PASSWORD).await.status, StatusCode::SEE_OTHER);
+}
+
+/// Every dead link is the same 401 page, which offers a new link and never writes the token
+/// back: used, expired, made up, and one whose address changed. A token past the bound is the
+/// same page at 400, before anything.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn every_dead_reset_link_is_the_same_invalid_link_page() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let rpc = client(&db, &accounts);
+    let used = {
+        let email = address();
+        verified_account(&db, &rpc, &email).await;
+        let token = reset_link(&db, &rpc, &email).await;
+        rpc.reset_password(reset(&token, NEW_PASSWORD)).await.expect("spent");
+        token
+    };
+    let expired = {
+        let email = address();
+        verified_account(&db, &rpc, &email).await;
+        let token = reset_link(&db, &rpc, &email).await;
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE one_time_tokens SET expires_at = now() - interval '1 minute' \
+             WHERE token_hash = sha256(convert_to($1, 'UTF8'))",
+            [token.clone().into()],
+        ))
+        .await
+        .expect("expired");
+        token
+    };
+    let readdressed = {
+        let email = address();
+        verified_account(&db, &rpc, &email).await;
+        let token = reset_link(&db, &rpc, &email).await;
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE users SET email = $2 WHERE email = $1",
+            [
+                accounts::email::canonicalize(&email).unwrap().as_str().to_owned().into(),
+                accounts::email::canonicalize(&address()).unwrap().as_str().to_owned().into(),
+            ],
+        ))
+        .await
+        .expect("re-addressed");
+        token
+    };
+    let made_up = "B".repeat(43);
+    let mut shapes = Vec::new();
+    for (what, token) in [
+        ("used", used),
+        ("expired", expired),
+        ("re-addressed", readdressed),
+        ("made up", made_up),
+    ] {
+        let mut web = WebClient::new(&db, &accounts);
+        let answer = web.reset(&token, THIRD_PASSWORD).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{what}");
+        assert!(!answer.body.contains(&token), "{what}: the token is not written back");
+        assert!(answer.body.contains("<a href=\"/auth/password/forgot\">"), "{what}: {}", answer.body);
+        assert!(answer.set_cookies().is_empty(), "{what}");
+        shapes.push((what, answer.shape(&token)));
+    }
+    for (what, shape) in &shapes[1..] {
+        assert_eq!(shape, &shapes[0].1, "{what} answers as a used link does");
+    }
+    let long = "C".repeat(65);
+    let answer = WebClient::new(&db, &accounts).reset(&long, THIRD_PASSWORD).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert!(!answer.body.contains(&long));
+    assert!(answer.body.contains("This link is invalid, used or expired. Request a new one."));
+}
+
+/// A refusal before the link is spent keeps it, in the form and in the database: the policy, and
+/// two passwords that differ. The link then still resets.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn reset_policy_refusal_keeps_the_link() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let rpc = client(&db, &accounts);
+    let email = address();
+    verified_account(&db, &rpc, &email).await;
+    let token = reset_link(&db, &rpc, &email).await;
+    let mut web = WebClient::new(&db, &accounts);
+    for (what, answer) in [
+        ("the policy", web.reset(&token, "short").await),
+        (
+            "a mismatch",
+            web.form(
+                "/auth/password/reset",
+                &[("token", &token), ("password", NEW_PASSWORD), ("confirm_password", THIRD_PASSWORD)],
+            )
+            .await,
+        ),
+    ] {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{what}");
+        assert!(answer.body.contains(&format!("value=\"{token}\"")), "{what}: the token stays");
+        assert!(answer.body.contains("role=\"alert\""), "{what}");
+    }
+    assert_eq!(web.reset(&token, NEW_PASSWORD).await.status, StatusCode::SEE_OTHER, "the link still works");
+}
+
+/// Design §7 and Q10: a reset sets no cookie, and ends this browser's session when it was the
+/// same user's — the core revokes every family, so the next `/auth/session` is 401 and clears.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn reset_sets_no_cookie_and_ends_this_browsers_session() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    let mut web = signed_in_browser(&db, &accounts, &email).await;
+    let token = reset_link(&db, &client(&db, &accounts), &email).await;
+    let cookie = web.cookie.clone();
+    let reset = web.reset(&token, NEW_PASSWORD).await;
+    assert_eq!(reset.status, StatusCode::SEE_OTHER, "{}", reset.body);
+    assert!(reset.set_cookies().is_empty(), "no cookie set, none cleared");
+    assert_eq!(web.cookie, cookie);
+    let session = web.session().await;
+    assert_eq!(session.status, StatusCode::UNAUTHORIZED, "every family ended, this one too");
+    assert!(web.cookie.is_none(), "and the 401 cleared it");
+}
+
+/// W20: a reset link followed while signed in as someone else leaves that session alone.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn resetting_leaves_another_users_session() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let mut web = signed_in_browser(&db, &accounts, &address()).await;
+    let email = address();
+    verified_account(&db, &client(&db, &accounts), &email).await;
+    let token = reset_link(&db, &client(&db, &accounts), &email).await;
+    let reset = web.reset(&token, NEW_PASSWORD).await;
+    assert_eq!(reset.status, StatusCode::SEE_OTHER, "{}", reset.body);
+    assert_eq!(web.session().await.status, StatusCode::OK, "the other user is still signed in");
+    assert_eq!(
+        WebClient::new(&db, &accounts).sign_in(&email, NEW_PASSWORD).await.status,
+        StatusCode::SEE_OTHER
+    );
+}
+
+/// W21: with every argon2 permit held, a dead link through the form and a forgot post still
+/// answer, because neither does password work; a live link's reset hashes, so it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn a_dead_reset_link_via_the_form_does_no_password_work() {
+    let _holds = PASSWORD_WORK.lock().await;
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    verified_account(&db, &client(&db, &accounts), &email).await;
+    let live = reset_link(&db, &client(&db, &accounts), &email).await;
+    let mut web = WebClient::new(&db, &accounts);
+
+    let held = accounts::testing::hold_password_work().await;
+    let dead = tokio::time::timeout(std::time::Duration::from_secs(3), web.reset(&"D".repeat(43), NEW_PASSWORD))
+        .await
+        .expect("a dead link is answered without waiting for password work");
+    assert_eq!(dead.status, StatusCode::UNAUTHORIZED);
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(3), web.forgot(&address()))
+        .await
+        .expect("a forgot post does no password work");
+    assert_eq!(sent.status, StatusCode::SEE_OTHER);
+    let mut owner = web.clone();
+    let mut hashing = tokio::spawn(async move { owner.reset(&live, NEW_PASSWORD).await.status });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut hashing).await.is_err(),
+        "a live link's reset hashes, so it waits for the semaphore (the hold is real)"
+    );
+    drop(held);
+    assert_eq!(hashing.await.expect("joined"), StatusCode::SEE_OTHER);
+}
+
+// -------------------------------------------------------------------------------------------------
+// The password change (W2, W10, T11)
+// -------------------------------------------------------------------------------------------------
+
+/// Design §3.3: a change through the form ends every family — this browser's, another browser's
+/// and an RPC client's — and sets the fresh family's cookie, so this browser stays signed in.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn change_via_web_sets_a_fresh_family_and_ends_the_others() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    let mut web = signed_in_browser(&db, &accounts, &email).await;
+    let mut other = WebClient::new(&db, &accounts);
+    assert_eq!(other.sign_in(&email, PASSWORD).await.status, StatusCode::SEE_OTHER);
+    let rpc = client(&db, &accounts);
+    let rpc_session = rpc.login(login(&email, PASSWORD)).await.expect("signed in").into_owned();
+    let before = web.cookie.clone().unwrap();
+
+    let page = web.get("/auth/password/change").await;
+    assert_eq!(page.status, StatusCode::OK);
+    // The two new passwords must match: the form again, on the confirmation, and nothing changed.
+    let differ = web
+        .form(
+            "/auth/password/change",
+            &[("current_password", PASSWORD), ("password", NEW_PASSWORD), ("confirm_password", THIRD_PASSWORD)],
+        )
+        .await;
+    assert_eq!(differ.status, StatusCode::BAD_REQUEST, "{}", differ.body);
+    assert!(differ.body.contains("The two passwords are not the same."), "{}", differ.body);
+    assert!(differ.set_cookies().is_empty(), "a refusal sets no cookie");
+    assert_eq!(live_in_family(&db, &opened(&accounts, &before)).await, 1, "nothing ended");
+    let changed = web.change(PASSWORD, NEW_PASSWORD).await;
+    assert_eq!(changed.status, StatusCode::SEE_OTHER, "{}", changed.body);
+    assert_eq!(changed.location(), Some("/?changed=1"), "a fixed target (W12)");
+    let set = changed.set_cookies();
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert_0029s_cookie(&set[0]);
+    let after = web.cookie.clone().unwrap();
+    assert_ne!(
+        family_of(&db, &opened(&accounts, &after)).await,
+        family_of(&db, &opened(&accounts, &before)).await,
+        "a fresh family"
+    );
+    assert_eq!(live_in_family(&db, &opened(&accounts, &before)).await, 0, "this browser's old one ended");
+    assert_eq!(web.session().await.status, StatusCode::OK, "this browser is still signed in");
+    assert_eq!(other.session().await.status, StatusCode::UNAUTHORIZED, "the other browser is not");
+    let mut copy = web.clone();
+    copy.cookie = Some(before);
+    assert_eq!(copy.session().await.status, StatusCode::UNAUTHORIZED, "a copy of the old cookie is dead");
+    assert_eq!(
+        rpc.refresh(refresh(&rpc_session.refresh_token)).await.expect_err("ended").code,
+        ErrorCode::Unauthenticated
+    );
+    rpc.login(login(&email, PASSWORD)).await.expect_err("the old password is gone");
+    rpc.login(login(&email, NEW_PASSWORD)).await.expect("the new one works");
+}
+
+/// T11 through the form: the current password is checked, a wrong one is 403 on that field and
+/// spends the login failure budget the sign-in form and the RPCs share; the session stands.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn change_with_the_wrong_password_is_403_and_spends_the_login_budget() {
+    let db = database().await;
+    let accounts = Accounts::new(&accounts::AuthSettings {
+        rate_limit: accounts::rate_limit::Config {
+            login_failed_network: 2,
+            ..accounts::testing::rate_limit()
+        },
+        ..accounts::testing::web_settings()
+    })
+    .unwrap();
+    let email = address();
+    let mut web = signed_in_browser(&db, &accounts, &email).await;
+    for _ in 0..2 {
+        let wrong = web.change("not the password", NEW_PASSWORD).await;
+        assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
+        assert!(wrong.body.contains("The current password is not correct."), "{}", wrong.body);
+        let current = wrong
+            .body
+            .split("<input id=\"change-current\"")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("the current password's field");
+        assert!(current.contains("aria-invalid=\"true\""), "{current}");
+        assert!(wrong.set_cookies().is_empty(), "a refusal sets no cookie");
+    }
+    let over = web.change(PASSWORD, NEW_PASSWORD).await;
+    assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "the budget is spent, even for the right one");
+    let answer = WebClient::new(&db, &accounts).sign_in(&email, PASSWORD).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS, "and so is the sign-in form's");
+    assert_eq!(web.session().await.status, StatusCode::OK, "no change happened: the session stands");
+}
+
+/// A change needs a session that is live now: refused with 401, changing nothing, for a cookie
+/// whose token was revoked, rotated away, or has expired, or whose user was deactivated.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn change_without_a_live_cookie_is_401() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    for what in ["logged out", "rotated", "expired", "deactivated"] {
+        let email = address();
+        let mut web = signed_in_browser(&db, &accounts, &email).await;
+        let cookie = web.cookie.clone().unwrap();
+        let token = opened(&accounts, &cookie);
+        match what {
+            "logged out" => {
+                assert_eq!(web.post("/auth/logout").await.status, StatusCode::OK);
+            }
+            "rotated" => {
+                assert_eq!(web.session().await.status, StatusCode::OK);
+            }
+            "expired" => {
+                db.execute(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "UPDATE refresh_tokens SET expires_at = now() - interval '1 minute' \
+                     WHERE token_hash = sha256(convert_to($1, 'UTF8'))",
+                    [token.clone().into()],
+                ))
+                .await
+                .expect("expired");
+            }
+            _ => {
+                // The flag alone, not `deactivate`'s revocation too: the lookup must refuse on it.
+                db.execute(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "UPDATE users SET deactivated_at = now() WHERE email = $1",
+                    [accounts::email::canonicalize(&email).unwrap().as_str().to_owned().into()],
+                ))
+                .await
+                .expect("deactivated");
+            }
+        }
+        web.cookie = Some(cookie);
+        let answer = web.change(PASSWORD, NEW_PASSWORD).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{what}: {}", answer.body);
+        assert!(answer.body.contains("Your session has ended. Sign in again."), "{what}");
+        assert!(answer.set_cookies().is_empty(), "{what}: no cookie set, none cleared");
+        if what != "deactivated" {
+            let rpc = client(&db, &accounts);
+            rpc.login(login(&email, PASSWORD)).await.unwrap_or_else(|error| panic!("{what}: unchanged: {error:?}"));
+        }
+    }
+}
+
+/// An account with no password (a provider's only) cannot change one: 409, and nothing changes.
+#[tokio::test]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn change_without_a_password_identity_is_409() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    let email = address();
+    let mut web = signed_in_browser(&db, &accounts, &email).await;
+    db.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "DELETE FROM identities WHERE provider = 'password' AND user_id = \
+         (SELECT id FROM users WHERE email = $1)",
+        [accounts::email::canonicalize(&email).unwrap().as_str().to_owned().into()],
+    ))
+    .await
+    .expect("no password identity");
+    let answer = web.change(PASSWORD, NEW_PASSWORD).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+    assert!(answer.body.contains("This account has no password."), "{}", answer.body);
+    assert!(answer.set_cookies().is_empty(), "a refusal sets no cookie");
+    assert_eq!(web.session().await.status, StatusCode::OK, "the session stands");
+}
+
+/// The transaction holding `user`'s row lock, and its backend pid: a write of the user queues
+/// behind it until it ends.
+async fn hold_user_lock(db: &DatabaseConnection, user: uuid::Uuid) -> (sea_orm::DatabaseTransaction, i32) {
+    use sea_orm::TransactionTrait as _;
+    let lock = db.begin().await.expect("a transaction");
+    assert!(
+        !__snake__::auth::store::steps::lock_user(&lock, user).await.expect("locked"),
+        "active"
+    );
+    let pid = backend_pid(&lock).await;
+    (lock, pid)
+}
+
+/// Wait until a second backend, other than `first`, queues behind `holder` or behind `first`.
+async fn second_in_line(db: &DatabaseConnection, holder: i32, first: i32) {
+    for _ in 0..500 {
+        let row = db
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid <> $2 \
+                 AND ($1 = ANY(pg_blocking_pids(pid)) OR $2 = ANY(pg_blocking_pids(pid)))) AS queued",
+                [holder.into(), first.into()],
+            ))
+            .await
+            .expect("the query runs")
+            .expect("a row");
+        if row.try_get::<bool>("", "queued").expect("a bool") {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("nothing queued second behind backend {holder}");
+}
+
+/// A change through the form racing `SignOutEverywhere`, in both orders, forced with the user's
+/// row lock held while both queue on it. The change has checked the cookie and the password
+/// before it reaches the lock, so it goes ahead in either order, as the RPC's change does with an
+/// access token: after a sign-out, its fresh family is the account's only session; before one,
+/// the sign-out ends that family too. Either way the new password stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Postgres: ACCOUNTS_TEST_DATABASE_URL"]
+async fn change_racing_sign_out_everywhere() {
+    let db = database().await;
+    let accounts = accounts_with(true);
+    for sign_out_first in [true, false] {
+        let email = address();
+        let mut web = signed_in_browser(&db, &accounts, &email).await;
+        let access = access_token(&mut web).await;
+        let user = account_id(&db, &email).await;
+        let (lock, holder) = hold_user_lock(&db, user).await;
+        let everywhere = bearer_client(&db, &accounts, &access);
+        let sign_out = || tokio::spawn(async move {
+            everywhere.sign_out_everywhere(SignOutEverywhereRequest::default()).await
+        });
+        let mut tab = web.clone();
+        let change = || tokio::spawn(async move {
+            let answer = tab.change(PASSWORD, NEW_PASSWORD).await;
+            (answer, tab)
+        });
+        let (sign_out, change) = if sign_out_first {
+            let sign_out = sign_out();
+            let first = waiter_of(&db, holder).await;
+            let change = change();
+            second_in_line(&db, holder, first).await;
+            (sign_out, change)
+        } else {
+            let change = change();
+            let first = waiter_of(&db, holder).await;
+            let sign_out = sign_out();
+            second_in_line(&db, holder, first).await;
+            (sign_out, change)
+        };
+        lock.commit().await.expect("released");
+        sign_out.await.expect("joined").expect("signed out everywhere");
+        let (answer, mut tab) = change.await.expect("joined");
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{sign_out_first}: {}", answer.body);
+        let live = live_for_user(&db, user).await;
+        let session = tab.session().await.status;
+        if sign_out_first {
+            assert_eq!(live, 1, "the change came after: its fresh family is the only one");
+            assert_eq!(session, StatusCode::OK);
+        } else {
+            assert_eq!(live, 0, "the sign-out came after: it ended the change's family too");
+            assert_eq!(session, StatusCode::UNAUTHORIZED);
+        }
+        let rpc = client(&db, &accounts);
+        rpc.login(login(&email, NEW_PASSWORD)).await.expect("the change stands in either order");
+    }
+}

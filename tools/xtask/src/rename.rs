@@ -50,7 +50,15 @@ pub fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Files where the app's *path* may be rewritten. The CLI's own `rename.rs` carries the
 /// authoritative list; this is the product's subset — the same files, minus the ones that
 /// moved to the CLI (`skeletons.rs`) and the ones a product does not carry.
-pub const PROSE: &[&str] = &["README.md", "AGENTS.md", "Cargo.toml"];
+///
+/// `docs/rust-app-template.md` is the template's README carried into a product at `new`
+/// (RT-155), and its worked examples follow the renamed app, so a rename must reach it.
+pub const PROSE: &[&str] = &[
+    "README.md",
+    "AGENTS.md",
+    "Cargo.toml",
+    "docs/rust-app-template.md",
+];
 
 pub const PATHS_ONLY: &[&str] = &[
     ".forgejo/workflows/ci.yaml",

@@ -1,7 +1,9 @@
 # The CI pipeline, consumed from the pipeline library.
 #
-# The pipeline library owns dependency layering and standard stages. This module
-# supplies auspex's source, toolchain and product stages.
+# This module is now a thin wrapper: `mkPipeline` (nix/pipeline/pipeline.nix) owns the
+# crane layering and the stage definitions, and this file supplies the template's own
+# source, toolchain and the one template-only stage (`ci-cli-check`, which is an extraStage
+# here, not a built-in library stage, per amendment B).
 #
 # The library returns plain derivations; devenv is only one consumer (`outputs` below).
 {
@@ -10,7 +12,8 @@
   config,
   inputs,
   ...
-}: let
+}:
+let
   # The single shared toolchain — the same derivation the dev shell uses (nix/rust.nix).
   toolchain = import ./toolchain.nix {
     inherit pkgs lib;
@@ -21,40 +24,70 @@
 
   mkPipeline = import ./pipeline/pipeline.nix { inherit lib; };
 
-  result = mkPipeline ({
-    src = ../.;
-    inherit pkgs craneLib;
-    inherit inputs;
-    depsBase = ../nix/deps-base;
-    # Cross targets depend on the product's shells; L0 builds only for the host.
-    depsToolchain = import ./toolchain.nix {
+  result = mkPipeline (
+    {
+      src = ../.;
+      inherit pkgs craneLib;
+      inherit inputs;
+      depsBase = ../nix/deps-base;
+      # The bottom layer is shared across products only if nothing a product changes reaches it;
+      # the cross-target list does (nix/toolchain.nix, `hostOnly`).
+      depsToolchain = import ./toolchain.nix {
+        inherit pkgs lib;
+        rust-overlay = inputs.rust-overlay;
+        hostOnly = true;
+      };
+      # No `pname`: the library's default is the fixed name this file used to pass, so the flake
+      # (which passed none, and got the source's store basename) and devenv name the layers alike.
+      extraStages = import ./auspex/stages.nix { exports = import ./auspex/ci-exports.nix inputs; };
+    }
+    // import ./auspex/platform-args.nix {
       inherit pkgs lib;
-      rust-overlay = inputs.rust-overlay;
-      hostOnly = true;
-    };
-    extraStages = import ./auspex/stages.nix { exports = import ./auspex/ci-exports.nix inputs; };
-  } // import ./auspex/platform-args.nix { inherit pkgs lib; system = pkgs.stdenv.hostPlatform.system; });
+      system = pkgs.stdenv.hostPlatform.system;
+    }
+  );
 
-  outputs = result.packages;
+  # The Android Gradle/Maven dependency set and its replay wrapper, exposed as outputs so the
+  # ci-android job can `devenv build outputs.gradle-deps{,-replay}` and run the Gradle steps
+  # offline. Only meaningful when there is an Android app; the derivations are inert otherwise.
+  gradleDeps =
+    if result.discovery.androidApps != [ ] then
+      import ./gradle-deps.nix { inherit pkgs lib; }
+    else
+      null;
+
+  outputs =
+    result.packages
+    // (
+      if gradleDeps != null then
+        {
+          "gradle-deps" = gradleDeps.deps;
+          "gradle-deps-replay" = gradleDeps.replay;
+        }
+      else
+        { }
+    );
   hasAndroid = result.discovery.androidApps != [ ];
-in {
+in
+{
   inherit outputs;
 
   tasks."ci:run" = {
     description = "Run the full CI pipeline locally";
-    # Each host step runs in the profile its CI job enters (nix/profiles.nix), so a tool the
-    # profile lacks fails here as it fails on the runner (AUS-50, the template's RT-105 and
-    # RT-106). The task itself runs in the developer's shell, and a nested `devenv shell` inherits
-    # its environment: PATH would still carry protoc, the Android SDK and the rest, and
-    # ANDROID_HOME and the cargo Android linkers would still be set, which is a different
-    # environment, and a different sccache key, from the runner's. So `in_profile` enters the
-    # profile with `--clean`, keeping only what the host contributes on a runner too:
+    # Each host step runs in the profile its CI job enters (nix/profiles.nix), so a tool a
+    # profile lacks fails here as it fails on the runner (RT-105). The task itself runs in the
+    # developer's shell, and a nested `devenv shell` inherits its environment: PATH would still
+    # carry protoc, Android Studio's SDK and the rest, and ANDROID_HOME and the cargo Android
+    # linkers would still be set, which is a different environment, and a different sccache key,
+    # from the runner's. So `in_profile` enters the profile with `--clean`, keeping only what the
+    # host contributes on a runner too:
     #   - PATH, without its /nix/store and .devenv entries. Those are the developer shell's (and,
     #     on a machine where the host PATH itself holds store paths, some of the host's, which
     #     makes this run stricter than the runner, never looser).
     #   - the identity, locale, terminal and Nix variables a shell needs to work;
     #   - CARGO_HOME, RUSTC_WRAPPER and every SCCACHE_*/AWS_* variable, which are how a runner
-    #     supplies the compile cache.
+    #     supplies the compile cache;
+    #   - ROUND_TRIP_ROOT, which the workflow passes to the round trips, and CHECK_TEMPLATE_CACHE.
     #
     # The cleaned shell can lose the profile's PATH to the host's startup files (RT-106). Bash
     # running `-c <command>` reads no startup file, except under its remote-shell rule: stdin is
@@ -66,7 +99,7 @@ in {
     # in nixpkgs' bash). On NixOS that file sources /etc/profile unless __ETC_PROFILE_DONE is
     # set, and /etc/profile sources set-environment unless __NIXOS_SET_ENVIRONMENT_DONE is set,
     # which resets PATH to the system's: the step's tools are gone, or worse, the host's run
-    # instead. So, belt and braces:
+    # instead. Reproduced with a socketpair stdin and no markers, every run. So, belt and braces:
     #   - every step runs with stdin from /dev/null, which takes the socket half of the rule out
     #     of play on any host, for the check's own `bash -c` and every `bash -c` the step starts.
     #     No step reads stdin. SSH_CLIENT would trigger the rule whatever stdin is, but `--clean`
@@ -79,12 +112,7 @@ in {
     #     bash the step starts later; the two lines above are what covers those.
     # RT-105's recheck saw a reset in about 2 of 30 runs with the markers kept. Its cause is not
     # confirmed: this rule with the markers kept did not reproduce it (20 of 20 kept the
-    # profile's PATH in RT-106).
-    #
-    # The Android steps run in the ci-android profile, as the ci-android job's do. Without an
-    # `apps/*/platforms/android` (auspex today) the task neither builds `ci-android-generated`
-    # (the pipeline doesn't define it then) nor enters that profile: it prints the same skip the
-    # job does, and the loops find nothing (the template's RT-75).
+    # profile's PATH here).
     exec = ''
       set -euo pipefail
       cd "''${DEVENV_ROOT:-.}"
@@ -99,7 +127,7 @@ in {
       keep=__NIXOS_SET_ENVIRONMENT_DONE,__ETC_PROFILE_DONE,PATH,HOME,USER,LOGNAME,TERM,LANG,LC_ALL,TZ
       keep="$keep,TMPDIR,XDG_RUNTIME_DIR,XDG_CACHE_HOME,XDG_CONFIG_HOME,SSH_AUTH_SOCK"
       keep="$keep,NIX_PATH,NIX_CONFIG,NIX_REMOTE,NIX_SSL_CERT_FILE,SSL_CERT_FILE"
-      keep="$keep,CARGO_HOME,RUSTC_WRAPPER"
+      keep="$keep,CARGO_HOME,RUSTC_WRAPPER,ROUND_TRIP_ROOT,CHECK_TEMPLATE_CACHE"
       for var in $(compgen -e | grep -E '^(SCCACHE|AWS)_' || true); do keep="$keep,$var"; done
       in_profile() {
         local profile=$1
@@ -121,8 +149,7 @@ in {
           ' in_profile "$(${pkgs.coreutils}/bin/readlink -f ${lib.getExe pkgs.just})" "$@" </dev/null
       }
       echo '== derivation stages'
-      built=$(devenv build outputs.ci-pure ${lib.optionalString hasAndroid "outputs.ci-android-generated"})
-      printf '%s\n' "$built"
+      devenv build outputs.ci-pure ${lib.optionalString hasAndroid "outputs.ci-android-generated"}
       # Already proved by entering this task's shell; kept so the list stays the workflow's.
       echo '== developer shell evaluates'
       devenv eval shell.drvPath
@@ -132,13 +159,17 @@ in {
       # Local development compares the branch with origin/master, never a possibly absent
       # local master. On master use PROTO_BASE=<previous-tip> to check a landed push.
       in_profile ci-impure just proto::breaking "''${PROTO_BASE:-origin/master}" --require-base
+      echo '== upgrade notes'
+      # The same base as the wire check, as in the workflow's step.
+      in_profile ci-impure just upgrade-notes "''${PROTO_BASE:-origin/master}" --require-base
       echo '== deny'
       in_profile ci-impure just deny
       echo '== cross check'
       in_profile ci-impure just cross::check
       echo '== android generated tree'
       ${lib.optionalString hasAndroid ''
-        gen=$(${lib.getExe pkgs.jq} -er '."outputs.ci-android-generated"' <<< "$built")
+        gen=$(devenv build outputs.ci-android-generated \
+          | ${lib.getExe pkgs.jq} -r '."outputs.ci-android-generated"')
       ''}
       ${lib.optionalString (!hasAndroid) ''
         echo 'No Android platforms; skipping Android generation.'
@@ -153,23 +184,13 @@ in {
           in_profile ci-android just "apps/$app/generate-android"
         fi
       done
-      echo '== android lint'
-      for project in apps/*/platforms/android; do
-        [ -d "$project" ] || continue
-        app="''${project#apps/}"; app="''${app%%/*}"
-        in_profile ci-android just "apps/$app/platforms/android/check"
-      done
-      echo '== android build'
-      for project in apps/*/platforms/android; do
-        [ -d "$project" ] || continue
-        app="''${project#apps/}"; app="''${app%%/*}"
-        in_profile ci-android just "apps/$app/platforms/android/build"
-      done
-      echo '== android test'
-      for project in apps/*/platforms/android; do
-        [ -d "$project" ] || continue
-        app="''${project#apps/}"; app="''${app%%/*}"
-        in_profile ci-android just "apps/$app/platforms/android/test"
+      for recipe in check build test; do
+        echo "== android $recipe"
+        for project in apps/*/platforms/android; do
+          [ -d "$project" ] || continue
+          app="''${project#apps/}"; app="''${app%%/*}"
+          in_profile ci-android just "apps/$app/platforms/android/$recipe"
+        done
       done
     '';
   };

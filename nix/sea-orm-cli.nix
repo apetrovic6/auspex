@@ -12,7 +12,8 @@
 # 1.1.20 runtime (RT-30); the input itself is gone since RT-109. Nixpkgs packages no version we
 # could select either, so `fetchCrate` and `buildRustPackage` are the same shape
 # `nix/icu4x-datagen.nix` uses.
-{pkgs, ...}: let
+{ pkgs, ... }:
+let
   versions = import ./versions.nix;
 
   sea-orm-cli = pkgs.rustPlatform.buildRustPackage rec {
@@ -34,8 +35,8 @@
 
     # sea-orm-cli's dependency tree reaches openssl-sys through sqlx's TLS stack, and
     # openssl-sys looks for the library with pkg-config at build time.
-    nativeBuildInputs = [pkgs.pkg-config];
-    buildInputs = [pkgs.openssl];
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [ pkgs.openssl ];
 
     # The crate's tests need a database, and the repository's interest is in the binary it
     # runs against a schema rather than in sea-orm-cli's own correctness.
@@ -48,10 +49,14 @@
     meta = with pkgs.lib; {
       description = "CLI for generating SeaORM entities from a live database schema";
       homepage = "https://github.com/SeaQL/sea-orm";
-      license = with licenses; [licenses.asl20 licenses.mit];
+      license = with licenses; [
+        licenses.asl20
+        licenses.mit
+      ];
       mainProgram = "sea-orm-cli";
     };
   };
-in {
-  packages = [sea-orm-cli];
+in
+{
+  packages = [ sea-orm-cli ];
 }

@@ -9,10 +9,10 @@ mod adr;
 mod advisory_pr;
 mod api;
 mod deny;
+mod deps_base;
 mod gates;
 mod i18n_resources;
 mod invariants;
-mod locks;
 mod platform;
 mod rename;
 mod repo;
@@ -21,8 +21,8 @@ mod swift_keywords;
 mod versions;
 
 use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
-use xtask::{cargo_lock, recipe};
+use clap::{Args, Parser, Subcommand};
+use xtask::{cargo_lock, locks, recipe, upgrade_notes};
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "Repository tooling", version)]
@@ -49,6 +49,12 @@ enum Command {
     CheckVersions,
     /// Verify the workspace layout conventions hold
     CheckInvariants,
+    /// Verify docs/upgrading.md only gained entries since a base commit
+    ///
+    /// The half of the upgrade-notes invariant that needs history, so it runs on the host beside
+    /// `proto::breaking`, against the same base; `cargo xtask check` holds the other half
+    /// (`tools/xtask/src/upgrade_notes.rs`).
+    CheckUpgradeNotes(UpgradeNotes),
     /// Run the supply-chain gate, and on failure say which of its two answers it needs
     ///
     /// `just deny` runs this, and `jobs::supply_chain` runs `just deny` on every push and on the
@@ -127,6 +133,15 @@ enum Command {
         #[arg(long)]
         table: Option<String>,
     },
+    /// Print what `new-feature` reads from a sea-orm entity file (one line per column)
+    ///
+    /// Hidden: `check-archetypes` runs it on sea-orm-cli's real output and on the committed
+    /// fixture and compares the two (RT-51). Reads; writes nothing.
+    #[command(hide = true)]
+    EntityFields {
+        /// A `src/entities/<table>.rs`, as sea-orm-cli writes it
+        path: std::path::PathBuf,
+    },
     /// Add one method to an existing feature: rpc, messages, domain types, handler, auth
     NewRpc {
         /// The service that owns the feature
@@ -189,6 +204,28 @@ enum Command {
         ///
         /// Embeds the `bff` module in `crates/oidc`, wires `/auth/*` routes into the service,
         /// and adds cookie encryption key configuration.
+        #[arg(long)]
+        web: bool,
+    },
+    /// Make a service the product's own token issuer: accounts, passwords, refresh families
+    ///
+    /// Writes `crates/accounts` (and `crates/oidc`, whose local verifier checks the tokens) if the
+    /// repository has none, `proto/auth/v1/auth.proto`, and into the service: the accounts schema,
+    /// the SQL store, `auth.v1.AuthService`, `/.well-known/jwks.json`, the `[auth]` section and the
+    /// verifier in place of `NoIdentities` (`docs/adr/0031`). Requires `add-database`; refuses a
+    /// service that ran `add-auth-oidc`. Generates no key: a deployment supplies one.
+    AddAuthAccounts {
+        /// The service
+        service: String,
+        /// Exact version of the accounts migration (UTC `YYYYMMDD_HHMMSS`); resolved once when
+        /// omitted, and recorded, so a replay writes the same migration file.
+        #[arg(long)]
+        timestamp: Option<String>,
+        /// Also serve the issuer's own sign-in pages and ADR 0029's session cookie at `/auth/*`
+        ///
+        /// On a service that is already the issuer, installs only that: the recipe then holds
+        /// both runs, and replaying them writes what one `--web` run writes. The recorded
+        /// `--timestamp` is accepted and unused, as no migration is written.
         #[arg(long)]
         web: bool,
     },
@@ -268,7 +305,43 @@ fn report_check(
 }
 
 fn main() -> Result<()> {
-    let mut cli = Cli::parse();
+    run(Cli::parse(), std::env::args().skip(1).collect(), &mut Real)
+}
+
+/// What a run does to the world beyond its own bookkeeping: the generator or check, and the
+/// lock refresh after it, and the tree they act on. A trait so a test can run [`run`] and see
+/// which of them it called, rather than asserting a predicate and trusting `main` to act on it
+/// (RT-89).
+trait Effects {
+    /// The tree the run records into and whose lock it refreshes. It must be the tree
+    /// `dispatch` writes, so it is answered here, beside `dispatch`, and nowhere else.
+    fn root(&self) -> std::path::PathBuf;
+    fn dispatch(&mut self, command: Command, breakdown: bool) -> Result<Vec<recipe::Source>>;
+    fn refresh_lock(&mut self, root: &std::path::Path) -> Result<()>;
+}
+
+/// The effects `main` runs with.
+struct Real;
+
+impl Effects for Real {
+    /// Where every generator writes: they call `repo::root()` themselves.
+    fn root(&self) -> std::path::PathBuf {
+        repo::root()
+    }
+
+    fn dispatch(&mut self, command: Command, breakdown: bool) -> Result<Vec<recipe::Source>> {
+        dispatch(command, breakdown)
+    }
+
+    fn refresh_lock(&mut self, root: &std::path::Path) -> Result<()> {
+        cargo_lock::refresh(root)
+    }
+}
+
+/// `main`'s body. `command_line` is the arguments after the program name, which a recorded
+/// run records as its step.
+fn run(mut cli: Cli, command_line: Vec<String>, effects: &mut impl Effects) -> Result<()> {
+    let root = &effects.root();
     let breakdown = cli.breakdown;
     let recording = matches!(
         cli.command,
@@ -278,20 +351,24 @@ fn main() -> Result<()> {
             | Command::NewDomain { .. }
             | Command::AddDatabase { .. }
             | Command::AddAuthOidc { .. }
-    ) && repo::is_product(&repo::root());
+            | Command::AddAuthAccounts { .. }
+    ) && repo::is_product(root);
     let edits_manifests = edits_manifests(&cli.command);
     if recording {
-        recipe::read(&repo::root())?;
+        recipe::read(root)?;
     }
     let mut args: Vec<String> = if recording {
-        std::env::args()
-            .skip(1)
+        command_line
+            .into_iter()
             .filter(|arg| arg != "--breakdown")
             .collect()
     } else {
         Vec::new()
     };
-    if let Command::NewMigration { timestamp, .. } = &mut cli.command
+    // Both generators that write a migration name it by the time it was made. Resolved once,
+    // here, and recorded with the step, so `cli replay` writes the same file ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0030-products-update-by-regenerating-and-merging.md)).
+    if let Command::NewMigration { timestamp, .. } | Command::AddAuthAccounts { timestamp, .. } =
+        &mut cli.command
         && timestamp.is_none()
     {
         let resolved = api::migration_timestamp();
@@ -300,27 +377,48 @@ fn main() -> Result<()> {
         }
         *timestamp = Some(resolved);
     }
-    let inputs = dispatch(cli.command, breakdown)?;
-    // Refresh even if recording fails, and record even if resolution fails: the
-    // generator's files already exist and a replay needs their invocation.
+    let inputs = effects.dispatch(cli.command, breakdown)?;
+    // The generator's files are written, so the lock is refreshed whether or not recording works,
+    // and a refresh failure does not skip the recording a replay needs.
     let refreshed = if edits_manifests {
-        cargo_lock::refresh(&repo::root())
+        effects.refresh_lock(root)
     } else {
         Ok(())
     };
     if recording {
-        recipe::append_with_inputs(&repo::root(), recipe::Tool::Xtask, args, &inputs)?;
+        recipe::append_with_inputs(root, recipe::Tool::Xtask, args, &inputs)?;
     }
     refreshed
 }
 
-/// Source-only generators need no resolution; manifest writers must leave CI's
-/// `--locked` workspace complete (RT-76).
+/// A migration version `main` resolved before dispatch, for the two generators that take one.
+const fn resolved(timestamp: Option<&str>) -> &str {
+    timestamp.expect("timestamp resolved before dispatch")
+}
+
+/// The generators that write a `Cargo.toml` (`api/feature.rs`, `database.rs`, `auth.rs`,
+/// `accounts.rs`), and so leave `Cargo.lock` to catch up (RT-76: `cargo_lock::refresh` runs after
+/// each). `new-migration`, `new-rpc` and `new-domain` write sources only. A new generator that adds
+/// a member or a dependency belongs here, or a product's first ci-pure fails `--locked` on it —
+/// `check-archetypes` runs the next cargo call `--locked` to catch exactly that.
 const fn edits_manifests(command: &Command) -> bool {
     matches!(
         command,
-        Command::NewFeature { .. } | Command::AddDatabase { .. } | Command::AddAuthOidc { .. }
+        Command::NewFeature { .. }
+            | Command::AddDatabase { .. }
+            | Command::AddAuthOidc { .. }
+            | Command::AddAuthAccounts { .. }
     )
+}
+
+#[derive(Args)]
+struct UpgradeNotes {
+    /// The commit to compare against: CI passes its event base; locally master
+    #[arg(default_value = "master")]
+    base: String,
+    /// Fail rather than warn when the base is not a commit in this clone
+    #[arg(long)]
+    require_base: bool,
 }
 
 fn dispatch(command: Command, breakdown: bool) -> Result<Vec<recipe::Source>> {
@@ -333,17 +431,13 @@ fn dispatch(command: Command, breakdown: bool) -> Result<Vec<recipe::Source>> {
             table,
             fields,
             timestamp,
-        } => {
-            api::new_migration(
-                &service,
-                &name,
-                table.as_deref(),
-                &fields,
-                timestamp
-                    .as_deref()
-                    .expect("timestamp resolved before dispatch"),
-            )?;
-        }
+        } => api::new_migration(
+            &service,
+            &name,
+            table.as_deref(),
+            &fields,
+            resolved(timestamp.as_deref()),
+        )?,
         Command::NewFeature {
             service,
             name,
@@ -381,13 +475,34 @@ fn dispatch(command: Command, breakdown: bool) -> Result<Vec<recipe::Source>> {
                 web,
             },
         )?,
+        Command::AddAuthAccounts {
+            service,
+            timestamp,
+            web,
+        } => api::add_auth_accounts(&service, resolved(timestamp.as_deref()), web)?,
         Command::NewAdr { title, date } => adr::new(&title, date.as_deref())?,
         Command::I18nResources { app, platform } => i18n_resources::generate(&app, platform)?,
         Command::Version { key } => {
             println!("{}", versions::get(&key)?);
         }
+        Command::EntityFields { path } => print!("{}", api::entity_fields(&path)?),
         Command::Deny { fix } => deny::run(fix)?,
         Command::AdvisoryPr => advisory_pr::run()?,
+        check @ (Command::Check
+        | Command::CheckVersions
+        | Command::CheckInvariants
+        | Command::CheckUpgradeNotes(_)) => repository_check(&check, breakdown)?,
+    }
+    Ok(Vec::new())
+}
+
+/// The repository checks, out of [`dispatch`] to keep it under clippy's line limit: it sat at
+/// exactly the limit when `check-upgrade-notes` arrived.
+fn repository_check(command: &Command, breakdown: bool) -> Result<()> {
+    match command {
+        Command::CheckUpgradeNotes(notes) => {
+            upgrade_notes::check_against_base(&repo::root(), &notes.base, notes.require_base)?;
+        }
         Command::CheckVersions => {
             let r = versions::check()?;
             if !report_check("versions", breakdown, r.checked, &r.problems, &r.breakdown) {
@@ -420,12 +535,31 @@ fn dispatch(command: Command, breakdown: bool) -> Result<Vec<recipe::Source>> {
                     &i.problems,
                     &i.breakdown,
                 );
+            // After the reports, and whatever they found: a note about the dependency snapshot,
+            // never a failure (RT-87; the module says why).
+            deps_base::note(&repo::root(), breakdown);
             if !ok {
                 bail!("repository checks failed");
             }
         }
+        _ => unreachable!("dispatch sends only the repository checks here"),
     }
-    Ok(Vec::new())
+    Ok(())
+}
+
+/// Held by every test in this binary that spawns a process or takes `recipe`'s flock. A child
+/// spawned while another test holds that flock inherits the descriptor until it execs, and the
+/// holder's next lock then reports "held by another generator": the race `cargo_lock`'s tests note
+/// (30 of 60 lib runs when they mixed). At the crate root so the generators' tests that run
+/// rustfmt (`api::accounts`) take it too.
+#[cfg(test)]
+static SPAWN_OR_FLOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SPAWN_OR_FLOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -438,18 +572,213 @@ mod tests {
             .command
     }
 
+    /// Records what [`run`] asked of the world, in order, and fails where it is told to.
+    #[derive(Default)]
+    struct Recorded {
+        root: std::path::PathBuf,
+        events: Vec<String>,
+        fail_dispatch: bool,
+        fail_refresh: bool,
+    }
+
+    impl Effects for Recorded {
+        fn root(&self) -> std::path::PathBuf {
+            self.root.clone()
+        }
+
+        fn dispatch(&mut self, _: Command, _: bool) -> Result<Vec<recipe::Source>> {
+            self.events.push("dispatch".to_owned());
+            if self.fail_dispatch {
+                bail!("the generator failed");
+            }
+            Ok(Vec::new())
+        }
+
+        fn refresh_lock(&mut self, root: &std::path::Path) -> Result<()> {
+            self.events.push(format!("refresh {}", root.display()));
+            if self.fail_refresh {
+                bail!("the refresh failed");
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs `args` the way `main` does, in a directory that is not a product (so nothing is
+    /// recorded), and returns the outcome and what it did.
+    fn run_with(args: &[&str], mut effects: Recorded) -> (Result<()>, Vec<String>, String) {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let cli = Cli::try_parse_from(std::iter::once("xtask").chain(args.iter().copied()))
+            .expect("the arguments parse");
+        let command_line = args.iter().map(|arg| (*arg).to_owned()).collect();
+        effects.root = root.path().to_path_buf();
+        let outcome = run(cli, command_line, &mut effects);
+        (outcome, effects.events, root.path().display().to_string())
+    }
+
+    const MANIFEST_GENERATORS: [&[&str]; 4] = [
+        &["new-feature", "api", "lake"],
+        &["add-database", "api"],
+        &["add-auth-oidc", "api"],
+        &["add-auth-accounts", "api"],
+    ];
+
     #[test]
     fn every_generator_that_writes_a_manifest_refreshes_the_lock() {
-        for args in [
-            &["new-feature", "api", "lake"][..],
-            &["add-database", "api"],
-            &["add-auth-oidc", "api"],
-        ] {
+        for args in MANIFEST_GENERATORS {
             assert!(
                 edits_manifests(&command(args)),
                 "{args:?} writes a Cargo.toml"
             );
+            let (outcome, events, root) = run_with(args, Recorded::default());
+            outcome.expect("the run succeeds");
+            assert_eq!(
+                events,
+                ["dispatch".to_owned(), format!("refresh {root}")],
+                "{args:?}: the lock of the workspace it ran in is refreshed after the generator"
+            );
         }
+    }
+
+    #[test]
+    fn a_failed_generator_refreshes_nothing_and_a_failed_refresh_fails_the_run() {
+        let (outcome, events, _) = run_with(
+            MANIFEST_GENERATORS[1],
+            Recorded {
+                fail_dispatch: true,
+                ..Recorded::default()
+            },
+        );
+        assert!(outcome.is_err());
+        assert_eq!(events, ["dispatch"]);
+
+        let (outcome, events, _) = run_with(
+            MANIFEST_GENERATORS[1],
+            Recorded {
+                fail_refresh: true,
+                ..Recorded::default()
+            },
+        );
+        let error = outcome.expect_err("a lock the generator left stale is an error");
+        assert!(format!("{error:#}").contains("the refresh failed"));
+        assert_eq!(events.len(), 2, "{events:?}");
+    }
+
+    /// A root holding a live lock that names `app`, and a snapshot lock that seeds `boltffi`.
+    fn seeded_root() -> (tempfile::TempDir, &'static str) {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let live = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        let snapshot = format!(
+            "{live}\n[[package]]\nname = \"boltffi\"\nversion = \"0.3.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        );
+        std::fs::write(root.path().join("Cargo.lock"), live).expect("the live lock");
+        let snapshot_lock = root.path().join(cargo_lock::SNAPSHOT_LOCK);
+        std::fs::create_dir_all(snapshot_lock.parent().expect("a parent")).expect("deps-base");
+        std::fs::write(snapshot_lock, snapshot).expect("the snapshot lock");
+        (root, live)
+    }
+
+    fn lock(root: &std::path::Path) -> String {
+        std::fs::read_to_string(root.join("Cargo.lock")).expect("the lock")
+    }
+
+    #[test]
+    fn mains_effects_record_and_refresh_the_tree_the_generators_write() {
+        // The generators find their tree with `repo::root()`; a run that recorded or refreshed
+        // anywhere else would write one tree and lock another.
+        assert_eq!(Real.root(), repo::root());
+    }
+
+    #[test]
+    fn mains_effects_refresh_the_lock_with_cargo() {
+        // A package with no dependencies, its own workspace: cargo resolves it offline with no
+        // registry, no index and no network, and rewrites the seeded lock without the entry
+        // nothing needs. A resolver that never runs, or always fails, leaves `boltffi` in or
+        // returns an error. (Here rather than in `cargo_lock`'s tests: see the note there.)
+        let _serial = serial();
+        let (root, _) = seeded_root();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .expect("the manifest");
+        std::fs::create_dir_all(root.path().join("src")).expect("src");
+        std::fs::write(root.path().join("src/lib.rs"), "").expect("lib.rs");
+
+        Real.refresh_lock(root.path())
+            .expect("cargo resolves a dependency-free workspace offline");
+        let lock = lock(root.path());
+        assert!(lock.contains("name = \"app\""), "{lock}");
+        assert!(
+            !lock.contains("boltffi"),
+            "cargo pruned the seeded entry: {lock}"
+        );
+    }
+
+    #[test]
+    fn a_real_refresh_cargo_cannot_resolve_reports_cargo_and_restores_the_lock() {
+        // No `Cargo.toml`: cargo fails offline and online without touching a registry. The
+        // message must be cargo's own (naming the manifest it was pointed at), not only the
+        // refresh's frame around it, so a resolver that never reached cargo fails here.
+        let _serial = serial();
+        let (root, live) = seeded_root();
+        let error = Real
+            .refresh_lock(root.path())
+            .expect_err("cargo cannot resolve a missing manifest");
+        let message = format!("{error:#}");
+        let manifest = root.path().join("Cargo.toml").display().to_string();
+        assert!(
+            message.contains("manifest path") && message.contains(&manifest),
+            "{message}"
+        );
+        assert_eq!(lock(root.path()), live, "the seeded entry is rolled back");
+    }
+
+    #[test]
+    fn a_failed_refresh_still_records_the_generator() {
+        // The files are written by then, so a replay needs the step whatever the lock did.
+        let _serial = serial();
+        let root = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(
+            root.path().join("flake.nix"),
+            "{ inputs.template.url = \"git+https://example.org/template\"; }\n",
+        )
+        .expect("flake.nix");
+        xtask::recipe::create(
+            root.path(),
+            xtask::recipe::New {
+                name: None,
+                authors: "A <a@example.org>".into(),
+                repository: "https://example.org".into(),
+                license: "MIT".into(),
+                description: "a product".into(),
+                app: "counter".into(),
+                org: "io.example".into(),
+                drop_example: false,
+                no_service: false,
+            },
+        )
+        .expect("a recipe");
+        let cli = Cli::try_parse_from(["xtask", "add-database", "api"]).expect("parses");
+        let mut effects = Recorded {
+            root: root.path().to_path_buf(),
+            fail_refresh: true,
+            ..Recorded::default()
+        };
+        let command_line = vec!["add-database".to_owned(), "api".to_owned()];
+        let outcome = run(cli, command_line, &mut effects);
+        let message = format!(
+            "{:#}",
+            outcome.expect_err("the refresh failure is returned")
+        );
+        assert!(message.contains("the refresh failed"), "{message}");
+        let steps = recipe::read(root.path()).expect("the recipe").steps;
+        assert_eq!(
+            steps.len(),
+            1,
+            "the generator's step is recorded: {steps:?}"
+        );
+        assert_eq!(steps[0].args, ["add-database", "api"]);
     }
 
     #[test]
@@ -464,6 +793,108 @@ mod tests {
                 !edits_manifests(&command(args)),
                 "{args:?} writes no Cargo.toml"
             );
+            let (outcome, events, _) = run_with(args, Recorded::default());
+            outcome.expect("the run succeeds");
+            assert_eq!(events, ["dispatch"], "{args:?}");
         }
+    }
+
+    #[test]
+    fn the_recipe_records_web() {
+        // Replay runs the recorded step again ([ADR 0030](https://forge.ugalabugala.org/manjo/rust-app-template/src/commit/dac18c56345f47c0413a8784080100323e63c289/docs/adr/0030-products-update-by-regenerating-and-merging.md)): `--web` must be in it, and so must the
+        // version resolved for it, which add-web mode accepts and does not use.
+        let _serial = serial();
+        let root = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(
+            root.path().join("flake.nix"),
+            "{ inputs.template.url = \"git+https://example.org/template\"; }\n",
+        )
+        .expect("flake.nix");
+        xtask::recipe::create(
+            root.path(),
+            xtask::recipe::New {
+                name: None,
+                authors: "A <a@example.org>".into(),
+                repository: "https://example.org".into(),
+                license: "MIT".into(),
+                description: "a product".into(),
+                app: "counter".into(),
+                org: "io.example".into(),
+                drop_example: false,
+                no_service: false,
+            },
+        )
+        .expect("a recipe");
+        let args = ["add-auth-accounts", "api", "--web"];
+        let cli = Cli::try_parse_from(std::iter::once("xtask").chain(args)).expect("parses");
+        let Command::AddAuthAccounts { web, .. } = &cli.command else {
+            panic!("add-auth-accounts parses as itself");
+        };
+        assert!(web, "--web reaches the generator");
+        let mut effects = Recorded {
+            root: root.path().to_path_buf(),
+            ..Recorded::default()
+        };
+        run(cli, args.map(str::to_owned).to_vec(), &mut effects).expect("the run succeeds");
+        let steps = recipe::read(root.path()).expect("the recipe").steps;
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let recorded = &steps[0].args;
+        assert_eq!(
+            recorded[..4],
+            ["add-auth-accounts", "api", "--web", "--timestamp"]
+        );
+        assert_eq!(recorded.len(), 5, "{recorded:?}");
+    }
+
+    /// `check-upgrade-notes` against real history, in a tempdir repository. Here rather than in
+    /// the library's tests because it spawns git, and `serial` lives in this binary.
+    #[test]
+    fn upgrade_notes_against_a_base_commit() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        };
+        let notes = |entries: &[(&str, &str)]| {
+            let mut text = "# Upgrading\n\n".to_owned();
+            for (date, body) in entries {
+                text.push_str(&["## ", date, " — Entry ", date, "\n\n", body, "\n\n"].concat());
+            }
+            std::fs::create_dir_all(root.join("docs")).expect("docs/");
+            std::fs::write(root.join(upgrade_notes::PATH), text).expect("write notes");
+        };
+        let check = |base: &str| upgrade_notes::check_against_base(root, base, true);
+        git(&["init", "--quiet"]);
+        std::fs::write(root.join("README.md"), "x\n").expect("README");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "no notes yet"]);
+        git(&["tag", "before-notes"]);
+        notes(&[("2026-11-14", "Set a.")]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "notes"]);
+        git(&["tag", "base"]);
+
+        check("before-notes").expect("a base without the file is the first notes");
+        check("base").expect("unchanged");
+        notes(&[("2026-11-14", "Set a."), ("2026-12-01", "Set b.")]);
+        check("base").expect("appended");
+        notes(&[("2026-11-14", "Set A."), ("2026-12-01", "Set b.")]);
+        let error = check("base").expect_err("edited");
+        assert!(format!("{error:#}").contains("edited"), "{error:#}");
+        notes(&[("2026-12-01", "Set b.")]);
+        let error = check("base").expect_err("removed");
+        assert!(format!("{error:#}").contains("removed"), "{error:#}");
+        check("0000000000000000000000000000000000000000").expect("a first push");
+        let error = check("no-such-ref").expect_err("an unknown base, required");
+        assert!(format!("{error:#}").contains("required"), "{error:#}");
     }
 }

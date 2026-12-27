@@ -14,9 +14,11 @@
   config,
   inputs,
   ...
-}: {
+}:
+{
   packages =
-    if config.toolset.protoPlugins
-    then (import ./proto-tools.nix {inherit pkgs inputs;}).packages
-    else [pkgs.buf];
+    if config.toolset.protoPlugins then
+      (import ./proto-tools.nix { inherit pkgs inputs; }).packages
+    else
+      [ pkgs.buf ];
 }

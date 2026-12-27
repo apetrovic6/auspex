@@ -150,16 +150,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1794748391,
-        "narHash": "sha256-MjUpowh0/MjyqyRUCzd8nJJCgmAep2al0m1h26Z/Tzw=",
+        "lastModified": 1798211074,
+        "narHash": "sha256-yQ+LHterQCGJxZbr6KxGDrAr9sN7xUYmTY70EuUDxVU=",
         "ref": "refs/heads/master",
-        "rev": "28bc0e2f5c6c18ef6b26530dd379c38680c6468e",
-        "revCount": 432,
+        "rev": "dac18c56345f47c0413a8784080100323e63c289",
+        "revCount": 762,
         "type": "git",
         "url": "https://forge.ugalabugala.org/manjo/rust-app-template"
       },
       "original": {
-        "rev": "28bc0e2f5c6c18ef6b26530dd379c38680c6468e",
+        "rev": "dac18c56345f47c0413a8784080100323e63c289",
         "type": "git",
         "url": "https://forge.ugalabugala.org/manjo/rust-app-template"
       }
