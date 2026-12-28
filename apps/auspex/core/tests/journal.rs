@@ -187,17 +187,17 @@ fn a_list_that_changed_is_started_from_its_first() {
     assert_eq!(journal(&shell).unit.as_deref(), Some("c.service"));
 }
 
+/// So an open view never belongs to a machine that the new list no longer has.
 #[test]
-fn a_machine_gone_from_the_new_list_closes_its_view() {
+fn nothing_opens_while_the_list_is_out() {
     let mut shell = started(units(&["a.service"]));
-    shell.send(Event::Refresh);
-    let mut list = shell.take_inventory();
-    // Opened again while the list is still out.
     shell.send(Event::Journal);
-    assert!(shell.view().journal.is_some());
-    let without = FLEET.replace("luna", "sol");
-    shell.resolve(&mut list, Ok(inventory(&without)));
+    shell.send(Event::Refresh);
     assert_eq!(shell.view().journal, None);
+    shell.journals.clear();
+    shell.send(Event::Journal);
+    assert_eq!(shell.view().journal, None);
+    assert!(shell.journals.is_empty());
 }
 
 #[test]
