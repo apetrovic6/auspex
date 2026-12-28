@@ -833,7 +833,10 @@ pub fn status_text(view: &ViewModel, ui: &Ui) -> (String, Option<String>) {
         SourceStatus::NotConfigured => None,
         SourceStatus::NotAsked => Some("alerts: not asked".to_owned()),
         SourceStatus::Pending => Some("alerts: …".to_owned()),
-        SourceStatus::Available => Some("alerts: ok".to_owned()),
+        SourceStatus::Available => Some(match view.alerts_unmatched {
+            0 => "alerts: ok".to_owned(),
+            n => format!("alerts: {n} unmatched"),
+        }),
         SourceStatus::Unavailable { .. } => Some("alerts: down".to_owned()),
     };
     let mut parts = vec![mode_label(view).to_owned()];

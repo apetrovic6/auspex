@@ -581,14 +581,22 @@ It needs no `[prometheus]`, and Prometheus needs no Alertmanager. A machine with
 gets the `⚠` badge and the count in its reason, whether or not it is reachable; the detail panel's
 `alerts` row lists them as `Name (severity): summary`, and `--json` has them in `alerts`. The
 status bar says `alerts: …`, `alerts: ok` or `alerts: down`. A failed or unanswered request makes
-the alerts **unknown** (`alerts: null`, `unknown` in the panel), never "none", and does not change
-the exit status. Without the section nothing is asked and nothing on screen changes.
+the alerts **unknown** (`alerts: null`, `unknown` in the panel), never "none"; so does an answer that
+is not a v2 alert list, such as an alert without a `status.state`. A failed request does not change
+the exit status. As for every source, a request still out when the global deadline (`settle`)
+expires does: the scan was cut short. Without the section nothing is asked and nothing on screen
+changes.
 
 **Which machine an alert is about** is its `instance` label, against each machine's label:
 `machines.<name>.prometheus_instance`, else `<name>:9100`. An exact match wins. Failing that, the
 host part is compared (`luna:9633`, a second exporter, is luna's), but only when one machine has
 that host: an alert for a host two machines share is shown on neither. An alert with no `instance`
 label or no `alertname` is not shown.
+
+An alert whose `instance` matches no machine, or a host two share, is on no row. The status bar
+counts them, `alerts: 3 unmatched` in place of `alerts: ok`, without naming them: a server also
+watches things outside the fleet. If every machine reads `none` next to such a count, the server's
+labels differ from the machines' (`luna.example:9100` is not `luna`): set `prometheus_instance`.
 
 ## CI badge
 

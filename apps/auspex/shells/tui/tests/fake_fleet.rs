@@ -671,6 +671,37 @@ fn alertmanager_unavailable_is_said_on_stderr_and_is_not_a_failure() {
     );
 }
 
+/// A server that never answers is cut off by `timeouts.probe`, well before the global deadline.
+#[test]
+fn a_hung_alertmanager_is_cut_off_by_the_probe_timeout() {
+    let Some(t) = tools(&[]) else { return };
+    let dir = tempdir();
+    // Never accepted: the connection opens and no answer comes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (nix, eval, ssh) = (
+        nix_ok(&t, dir.path()),
+        eval_ok(&t, dir.path()),
+        ssh_ok(&t, dir.path()),
+    );
+    let cfg = config(
+        dir.path(),
+        &format!(
+            "[timeouts]\nprobe = 5\nsettle = 30\n[alertmanager]\nurl = \"http://127.0.0.1:{port}\"\n"
+        ),
+    );
+    let mut cmd = auspex(dir.path());
+    cmd.args(["--json", "--config"])
+        .arg(&cfg)
+        .arg("--flake")
+        .arg(flake_dir(dir.path()));
+    with_fakes(&mut cmd, &nix, &eval, &ssh);
+    let out = run_within(&mut cmd, LIMIT);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("no answer within 5000 ms"), "{stderr}");
+}
+
 /// Review C5: an empty fleet printed nothing at all.
 #[test]
 fn plain_with_no_machines_says_so() {

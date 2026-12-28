@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Cancelled;
 use crate::http::{HttpClient, base_url, join};
-use crate::text::last_line;
+use crate::text::capped;
 
 /// The largest answer read: 2 MiB, about 2,000 alerts of the usual size.
 pub const BODY_CAP: usize = 2 * 1024 * 1024;
@@ -106,7 +106,9 @@ struct Item {
     labels: Labels,
     #[serde(default)]
     annotations: Annotations,
-    status: Option<Status>,
+    /// Required, as in the v2 API: an item without it is not an alert, and reading the list
+    /// as "none firing" would be a lie.
+    status: Status,
 }
 
 #[derive(Deserialize, Default)]
@@ -123,11 +125,11 @@ struct Annotations {
 
 #[derive(Deserialize)]
 struct Status {
-    state: Option<String>,
+    state: String,
 }
 
 fn fired(item: Item) -> Option<FiredAlert> {
-    if item.status?.state.as_deref() != Some("active") {
+    if item.status.state != "active" {
         return None;
     }
     let instance = item.labels.instance.filter(|i| !i.is_empty())?;
@@ -140,12 +142,47 @@ fn fired(item: Item) -> Option<FiredAlert> {
 }
 
 fn parse(body: &[u8]) -> Result<Vec<FiredAlert>, String> {
-    let answer: Answer = serde_json::from_slice(body).map_err(|e| {
-        // serde quotes the offending value, which is the server's text.
-        format!(
-            "alertmanager: malformed answer: {}",
-            last_line(&e.to_string()).unwrap_or_default()
-        )
-    })?;
+    // serde quotes the offending value, which is the server's text: hence the cap.
+    let answer: Answer = serde_json::from_slice(body)
+        .map_err(|e| capped(&format!("alertmanager: malformed answer: {e}")))?;
     Ok(answer.0.into_iter().filter_map(fired).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::MAX_REASON;
+
+    #[test]
+    fn a_malformed_answer_does_not_put_its_body_in_the_reason() {
+        let long = "A".repeat(1_000_000);
+        for body in [format!("\"{long}\""), format!(r#"[{{"labels":"{long}"}}]"#)] {
+            let e = parse(body.as_bytes()).unwrap_err();
+            assert!(e.starts_with("alertmanager: malformed answer"), "{e:.80}");
+            assert!(
+                e.chars().count() <= MAX_REASON && e.ends_with('…'),
+                "{e:.300}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_item_without_a_state_makes_the_answer_malformed() {
+        for status in [
+            "",
+            r#","status":null"#,
+            r#","status":{}"#,
+            r#","status":{"state":null}"#,
+        ] {
+            let body = format!(r#"[{{"labels":{{"alertname":"A","instance":"a"}}{status}}}]"#);
+            let e = parse(body.as_bytes()).unwrap_err();
+            assert!(
+                e.starts_with("alertmanager: malformed answer"),
+                "{status}: {e}"
+            );
+        }
+        // A state this build does not know is only not active.
+        let body = r#"[{"labels":{"alertname":"A","instance":"a"},"status":{"state":"new"}}]"#;
+        assert_eq!(parse(body.as_bytes()), Ok(Vec::new()));
+    }
 }

@@ -57,7 +57,7 @@ mod roll;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use auspex_domain::alerts::{Alert, assign};
+use auspex_domain::alerts::{Assigned, assign};
 use auspex_domain::ci::{FleetCi, Plan, plan};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::diff::{DiffState, PackageDiff, diff_closures};
@@ -562,7 +562,7 @@ pub struct Model {
     alertmanager: SourceStatus,
     /// Each machine's firing alerts; `None` until Alertmanager has answered, and after it
     /// failed: unknown, never "none".
-    alerts: Option<BTreeMap<String, Vec<Alert>>>,
+    alerts: Option<Assigned>,
     /// The CI badge (`[forge]`): `HEAD` of the fleet checkout and what the forge says of it.
     ci: CiSlot,
     /// What each `[[runners.forge]]` entry has answered this refresh, by index; `None` while out.
@@ -941,7 +941,7 @@ impl App for Auspex {
                         alerts: model
                             .alerts
                             .as_ref()
-                            .and_then(|a| a.get(&r.machine.name))
+                            .and_then(|a| a.machines.get(&r.machine.name))
                             .map(Vec::as_slice),
                         ..r.facts(Outstanding {
                             prometheus: prometheus_out,
@@ -1016,6 +1016,7 @@ impl App for Auspex {
             report,
             prometheus: model.prometheus.clone(),
             alertmanager: model.alertmanager.clone(),
+            alerts_unmatched: model.alerts.as_ref().map_or(0, |a| a.unmatched),
             binary_cache: model.config.as_ref().is_some_and(|c| c.binary_cache),
             selected: model.view.index(&names),
             search: (!model.view.query.is_empty()).then(|| SearchView {

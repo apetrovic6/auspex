@@ -120,17 +120,25 @@ fn host(instance: &str) -> Option<String> {
     )
 }
 
+/// What [`assign`] made of the alerts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assigned {
+    /// Every machine's alerts, empty when nothing is firing for it, sorted by name, severity and
+    /// summary.
+    pub machines: BTreeMap<String, Vec<Alert>>,
+    /// How many alerts went to no machine: no label matched, or two machines share the host.
+    /// Only counted, never named: a server also watches things outside the fleet.
+    pub unmatched: usize,
+}
+
 /// Which alerts are each machine's, given each machine's `instance` label.
 ///
-/// Every machine has an entry, empty when nothing is firing for it, sorted by name, severity and
-/// summary. An alert goes to the machines whose label is exactly its `instance`. Failing that, to
+/// Every machine has an entry. An alert goes to the machines whose label is exactly its `instance`. Failing that, to
 /// the one machine whose label has the same host (`luna:9633` is luna's when its label is
 /// `luna:9100`); when two machines share that host it goes to neither.
 #[must_use]
-pub fn assign(
-    fired: &[FiredAlert],
-    machines: &BTreeMap<String, String>,
-) -> BTreeMap<String, Vec<Alert>> {
+pub fn assign(fired: &[FiredAlert], machines: &BTreeMap<String, String>) -> Assigned {
+    let mut unmatched = 0;
     let mut exact: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut hosts: HashMap<String, Vec<&str>> = HashMap::new();
     for (machine, label) in machines {
@@ -149,6 +157,7 @@ pub fn assign(
                 _ => &[],
             },
         };
+        unmatched += usize::from(owners.is_empty());
         for machine in owners {
             if let Some(alerts) = out.get_mut(*machine) {
                 alerts.push(f.alert.clone());
@@ -158,7 +167,10 @@ pub fn assign(
     for alerts in out.values_mut() {
         alerts.sort();
     }
-    out
+    Assigned {
+        machines: out,
+        unmatched,
+    }
 }
 
 #[cfg(test)]
@@ -186,7 +198,7 @@ mod tests {
     #[test]
     fn the_exact_label_wins_over_a_shared_host() {
         let m = machines(&[("a", "h:9100"), ("b", "h:9200")]);
-        let out = assign(&[fired("h:9200", "X")], &m);
+        let out = assign(&[fired("h:9200", "X")], &m).machines;
         assert_eq!(names(&out, "a"), Vec::<&str>::new());
         assert_eq!(names(&out, "b"), ["X"]);
     }
@@ -194,7 +206,7 @@ mod tests {
     #[test]
     fn another_port_of_the_one_machine_on_a_host_is_its_alert() {
         let m = machines(&[("luna", "luna:9100"), ("sol", "sol:9100")]);
-        let out = assign(&[fired("luna:9633", "Smart"), fired("sol", "Bare")], &m);
+        let out = assign(&[fired("luna:9633", "Smart"), fired("sol", "Bare")], &m).machines;
         assert_eq!(names(&out, "luna"), ["Smart"]);
         assert_eq!(names(&out, "sol"), ["Bare"]);
     }
@@ -202,7 +214,7 @@ mod tests {
     #[test]
     fn an_ambiguous_host_is_nobodys() {
         let m = machines(&[("a", "h:9100"), ("b", "h:9200")]);
-        let out = assign(&[fired("h:9633", "X"), fired("h", "Y")], &m);
+        let out = assign(&[fired("h:9633", "X"), fired("h", "Y")], &m).machines;
         assert!(out.values().all(Vec::is_empty), "{out:?}");
         assert_eq!(out.len(), 2, "every machine has an entry");
     }
@@ -218,18 +230,19 @@ mod tests {
                 fired("[fd00::2]:9100", "Other"),
             ],
             &m,
-        );
+        )
+        .machines;
         assert_eq!(names(&out, "six"), ["Bracketed", "Port", "Spelled"]);
         assert_eq!(names(&out, "bare"), ["Other"]);
         // The last group of a bare IPv6 is not a port.
-        let out = assign(&[fired("fd00::2:9100", "No")], &m);
+        let out = assign(&[fired("fd00::2:9100", "No")], &m).machines;
         assert!(out.values().all(Vec::is_empty), "{out:?}");
     }
 
     #[test]
     fn a_label_without_a_port_matches_any_port() {
         let m = machines(&[("nas", "nas.lab")]);
-        let out = assign(&[fired("nas.lab:9100", "Up")], &m);
+        let out = assign(&[fired("nas.lab:9100", "Up")], &m).machines;
         assert_eq!(names(&out, "nas"), ["Up"]);
     }
 
@@ -239,14 +252,15 @@ mod tests {
         let out = assign(
             &[fired("b:9100", "X"), fired("", "Y"), fired(":9100", "Z")],
             &m,
-        );
+        )
+        .machines;
         assert!(out["a"].is_empty(), "{out:?}");
     }
 
     #[test]
     fn two_machines_configured_with_one_label_both_get_it() {
         let m = machines(&[("a", "h:9100"), ("b", "h:9100")]);
-        let out = assign(&[fired("h:9100", "X")], &m);
+        let out = assign(&[fired("h:9100", "X")], &m).machines;
         assert_eq!(names(&out, "a"), ["X"]);
         assert_eq!(names(&out, "b"), ["X"]);
     }
@@ -257,7 +271,23 @@ mod tests {
         let one = [fired("a:9100", "B"), fired("a:9100", "A")];
         let two = [fired("a:9100", "A"), fired("a:9100", "B")];
         assert_eq!(assign(&one, &m), assign(&two, &m));
-        assert_eq!(names(&assign(&one, &m), "a"), ["A", "B"]);
+        assert_eq!(names(&assign(&one, &m).machines, "a"), ["A", "B"]);
+    }
+
+    #[test]
+    fn alerts_no_machine_gets_are_counted() {
+        let m = machines(&[("a", "h:9100"), ("b", "h:9200"), ("c", "c:9100")]);
+        let got = assign(
+            &[
+                fired("h:9633", "Ambiguous"),
+                fired("elsewhere:9100", "Outside"),
+                fired("elsewhere:9100", "Outside"),
+                fired("c:9100", "Mine"),
+            ],
+            &m,
+        );
+        assert_eq!(got.unmatched, 3);
+        assert_eq!(assign(&[fired("h:9100", "X")], &m).unmatched, 0);
     }
 
     #[test]

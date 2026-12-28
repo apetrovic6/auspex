@@ -1440,6 +1440,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_missing_http_client_is_noted_for_alertmanager_alone() {
+        let mut real = Real::for_actions(OsString::from("nix"), None);
+        let noted = |r: &Real| r.notes().iter().any(|n| n.contains("Alertmanager"));
+        assert!(!noted(&real));
+        real.alertmanager_url = Some("http://127.0.0.1:1".to_owned());
+        assert!(noted(&real), "{:?}", real.notes());
+    }
+
+    #[tokio::test]
+    async fn a_hung_alertmanager_request_is_cancelled() {
+        // Never accepted: the connection opens and no answer comes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut real = Real::for_actions(OsString::from("nix"), None);
+        real.http = HttpClient::new();
+        real.http_timeout = Duration::from_secs(60);
+        real.alertmanager_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.cancel();
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(10), real.alerts(&cancel)).await;
+        assert_eq!(answer.expect("cancelled at once"), Err(Cancelled));
+    }
+
     /// `u` runs the fleet's pinned `clan`, found from its lock. An environment variable that
     /// named another binary would silently replace it in the release build, so none is read:
     /// the only way to name one is the tests' constructor.

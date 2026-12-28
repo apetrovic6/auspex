@@ -618,15 +618,17 @@ fn alerts_answer() -> String {
         // No machine to give it to, and nothing to call it: skipped, not an error.
         {"labels": {"alertname": "NoInstance"}, "status": {"state": "active"}},
         {"labels": {"instance": "terra:9100"}, "status": {"state": "active"}},
-        {"labels": {"alertname": "NoStatus", "instance": "terra:9100"}},
         {"labels": {"alertname": "Bare", "instance": "luna"}, "status": {"state": "active"}},
     ])
     .to_string()
 }
 
-/// `n` empty alerts.
+/// `n` alerts with nothing but a state.
 fn many(n: usize) -> String {
-    format!("[{}]", vec!["{}"; n].join(","))
+    format!(
+        "[{}]",
+        vec![r#"{"status":{"state":"active"}}"#; n].join(",")
+    )
 }
 
 fn am_route(_method: &str, target: &str) -> Reply {

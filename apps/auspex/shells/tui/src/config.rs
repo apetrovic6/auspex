@@ -234,7 +234,8 @@ pub struct RunnerForgeSettings {
 pub struct MachineSettings {
     /// Wins over the inventory's `deploy.targetHost`.
     pub target: Option<String>,
-    /// The Prometheus `instance` label; default `<name>:9100`.
+    /// The machine's `instance` label, under which Prometheus has its metrics and
+    /// Alertmanager its alerts; default `<name>:9100`.
     pub prometheus_instance: Option<String>,
     /// `public`: the machine faces the internet, so updating it asks for its name to be typed
     /// instead of `y` (default `false`).

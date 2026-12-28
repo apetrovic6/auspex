@@ -280,7 +280,10 @@ impl Shell {
                     self.issued.push(r.operation.id);
                     self.evals.push(r);
                 }
-                Effect::Alerts(r) => self.alerts.push(r),
+                Effect::Alerts(r) => {
+                    self.issued.push(r.operation.id);
+                    self.alerts.push(r);
+                }
                 Effect::Prometheus(r) => {
                     self.issued.push(r.operation.id);
                     self.prometheus.push(r);

@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Cancelled;
 use crate::http::{HttpClient, base_url, join};
-use crate::text::last_line;
+use crate::text::capped;
 
 /// The largest answer read: 2 MiB.
 ///
@@ -202,17 +202,15 @@ pub(crate) fn parse(
     instances: &BTreeSet<String>,
     now: SystemTime,
 ) -> Result<BTreeMap<String, PromSample>, String> {
-    let doc: Answer =
-        serde_json::from_slice(body).map_err(|e| format!("prometheus: malformed JSON: {e}"))?;
+    // serde quotes the offending value, which is the server's text: hence the cap.
+    let doc: Answer = serde_json::from_slice(body)
+        .map_err(|e| capped(&format!("prometheus: malformed JSON: {e}")))?;
     match doc.status.as_deref() {
         Some("success") => {}
         Some("error") => {
             let what = doc.error.as_deref().unwrap_or("");
             let kind = doc.error_type.as_deref().unwrap_or("");
-            return Err(format!(
-                "prometheus error: {}",
-                last_line(&format!("{kind}: {what}")).unwrap_or_default()
-            ));
+            return Err(capped(&format!("prometheus error: {kind}: {what}")));
         }
         _ => return Err("prometheus: answer has no status".to_owned()),
     }
@@ -285,4 +283,33 @@ pub(crate) fn parse(
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::MAX_REASON;
+
+    #[test]
+    fn a_bad_answer_does_not_put_its_body_in_the_reason() {
+        let long = "A".repeat(1_000_000);
+        for (body, start) in [
+            (format!("\"{long}\""), "prometheus: malformed JSON"),
+            (
+                format!(r#"{{"status":"success","data":"{long}"}}"#),
+                "prometheus: malformed JSON",
+            ),
+            (
+                format!(r#"{{"status":"error","errorType":"{long}","error":"{long}"}}"#),
+                "prometheus error",
+            ),
+        ] {
+            let e = parse(body.as_bytes(), &BTreeSet::new(), UNIX_EPOCH).unwrap_err();
+            assert!(e.starts_with(start), "{e:.80}");
+            assert!(
+                e.chars().count() <= MAX_REASON && e.ends_with('…'),
+                "{e:.300}"
+            );
+        }
+    }
 }

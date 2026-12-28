@@ -1,4 +1,5 @@
-//! The HTTP client the Prometheus and narinfo adapters share.
+//! The HTTP client the adapters that ask a server share (Prometheus, Alertmanager, narinfo, the
+//! forge).
 //!
 //! hyper-util's client over hyper-rustls, with rustls on the `ring` provider and Mozilla's
 //! roots compiled in (`webpki-roots`), so it needs no system CA bundle and no OpenSSL.

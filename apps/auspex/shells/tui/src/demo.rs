@@ -15,6 +15,8 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use auspex_core::effects::{
@@ -453,14 +455,16 @@ pub enum Fault {
     FreezeGate,
 }
 
-/// The script. `Demo::default()` is what `--demo` runs; the two fields exist for the shell's
-/// own tests, to make the evaluator misbehave in the two ways the shell must not hide.
+/// The script. `Demo::default()` is what `--demo` runs; the fields exist for the shell's
+/// own tests, to make the evaluator or Alertmanager misbehave in ways the shell must not hide.
 #[derive(Debug, Default)]
 pub struct Demo {
     /// Machines the evaluator finishes without a result for.
     pub omit_from_eval: Vec<String>,
     /// The evaluator's stream ends with no `Finished` at all.
     pub end_without_finished: bool,
+    /// Alertmanager never answers; set when the request is cancelled.
+    pub hang_alerts: Option<Arc<AtomicBool>>,
     /// Run `u` and `b` for real, with these adapters (fake `clan` and `nix` programs), over the
     /// scripted fleet. `None`: actions are scripted too and touch nothing.
     pub real_actions: Option<Box<crate::backend::Real>>,
@@ -579,6 +583,11 @@ impl Demo {
         &self,
         cancel: &CancellationToken,
     ) -> Result<AlertsAnswer, Cancelled> {
+        if let Some(cancelled) = &self.hang_alerts {
+            cancel.cancelled().await;
+            cancelled.store(true, Ordering::SeqCst);
+            return Err(Cancelled);
+        }
         after(260, cancel).await?;
         let fired = [
             (

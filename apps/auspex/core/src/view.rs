@@ -32,6 +32,9 @@ pub struct ViewModel {
     pub prometheus: SourceStatus,
     /// Whether the alerts are known, for the status bar and the detail panel.
     pub alertmanager: SourceStatus,
+    /// Firing alerts that name an instance no one machine has, so no row shows them; `0` while
+    /// the alerts are unknown.
+    pub alerts_unmatched: usize,
     /// Whether a binary cache is configured (`cache.url`), so a shell can say which of the two
     /// reasons a preview is `not_cached`: the cache does not have the pending closure, or there
     /// is no cache to ask.

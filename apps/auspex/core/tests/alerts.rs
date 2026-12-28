@@ -118,6 +118,7 @@ fn it_holds_settling_and_the_answer_reaches_each_machine() {
     assert_eq!(names(&shell.row("terra")), Some(vec!["Smart"]));
     assert_eq!(names(&shell.row("luna")), Some(vec!["Down"]));
     assert_eq!(names(&shell.row("sol")), Some(vec![]), "none, not unknown");
+    assert_eq!(view.alerts_unmatched, 1, "luna:9100 is nobody's");
     let terra = shell.row("terra");
     assert_eq!(terra.badges, [Badge::InSync, Badge::FailedUnits]);
     assert_eq!(terra.reason.as_deref(), Some("1 alert firing"));
@@ -161,11 +162,28 @@ fn the_deadline_leaves_the_alerts_unknown() {
 }
 
 #[test]
+fn a_list_that_misses_the_deadline_leaves_nothing_to_ask_about() {
+    let mut shell = Shell::new();
+    shell.send(Event::Start(config()));
+    let generation = shell.view().refresh.generation;
+    shell.send(Event::DeadlinePassed { generation });
+    assert_eq!(shell.view().alertmanager, SourceStatus::NotAsked);
+}
+
+#[test]
 fn a_refresh_clears_the_alerts_and_drops_the_old_answer() {
     let mut shell = scanned(config());
     let mut ask = shell.take_alerts();
-    shell.resolve(&mut ask, Ok(vec![fired("terra:9100", "Old")]));
+    shell.resolve(
+        &mut ask,
+        Ok(vec![
+            fired("terra:9100", "Old"),
+            fired("elsewhere:9100", "Out"),
+        ]),
+    );
+    assert_eq!(shell.view().alerts_unmatched, 1);
     shell.send(Event::Refresh);
+    assert_eq!(shell.view().alerts_unmatched, 0);
     assert_eq!(shell.view().alertmanager, SourceStatus::Pending);
     let mut list = shell.take_inventory();
     shell.resolve(&mut list, Ok(inventory(THREE)));
