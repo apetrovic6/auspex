@@ -59,11 +59,22 @@ pub fn flags(view: &JournalView, wide: bool) -> Option<String> {
     (!said.is_empty()).then(|| format!("[{}]", said.join(" · ")))
 }
 
-/// Whether the view says something in words, read from its top, instead of showing journal lines,
-/// read from the newest.
+/// Where reading the view starts, and so what its scroll offset counts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFrom {
+    /// A sentence in words: its first row.
+    Top,
+    /// Journal lines: the newest.
+    Newest,
+}
+
+/// Where reading `view` starts.
 #[must_use]
-pub fn is_sentence(view: &JournalView) -> bool {
-    !matches!(&view.state, JournalState::Read(Journal::Lines { lines, .. }) if !lines.is_empty())
+pub const fn read_from(view: &JournalView) -> ReadFrom {
+    match &view.state {
+        JournalState::Read(Journal::Lines { lines, .. }) if !lines.is_empty() => ReadFrom::Newest,
+        _ => ReadFrom::Top,
+    }
 }
 
 /// The view's text, unwrapped, oldest line first.

@@ -1559,7 +1559,7 @@ fn draw_journal(
     let last_start = rows.len().saturating_sub(inner_height.max(1));
     ui.input.journal_back = ui.input.journal_back.min(last_start);
     // A journal is read from its newest line; a sentence, from its first row.
-    let start = if journal::is_sentence(journal) {
+    let start = if journal::read_from(journal) == journal::ReadFrom::Top {
         ui.input.journal_back
     } else {
         last_start - ui.input.journal_back

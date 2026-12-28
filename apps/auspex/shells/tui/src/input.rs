@@ -15,6 +15,7 @@ use auspex_core::{ConfirmKind, Event, Mode, Phase, ViewModel};
 use auspex_domain::text::sanitize_line;
 use crossterm::event::KeyCode;
 
+use crate::journal::ReadFrom;
 use crate::keymap::{Action, Key, Keymap, Lookup};
 
 /// How soon a second refresh may restart a machine list that is still being read.
@@ -87,7 +88,7 @@ pub struct Input {
     /// Its first visible line, set and clamped as [`Self::diff_scroll`] is.
     pub runners_scroll: usize,
     /// How many rows the journal view (`J`) is scrolled up from its newest line; 0 follows the
-    /// end. Whether the view is open is the core's ([`Screen::journal_open`]). The drawing
+    /// end. Whether the view is open is the core's ([`Screen::journal`]). The drawing
     /// clamps it, as it does the other scrolls.
     pub journal_back: usize,
     /// The Log tab's own state: which text, and where it is scrolled to.
@@ -101,12 +102,9 @@ pub struct Input {
 pub struct Screen {
     /// The core's help overlay is open.
     pub help_open: bool,
-    /// The core's journal view is open.
-    pub journal_open: bool,
-    /// It holds a sentence, read from its top: [`Input::journal_back`] then counts down from
-    /// there, so the scroll keys act mirrored. From the view the key acts on, not from the last
-    /// frame drawn, which may be of another state.
-    pub journal_from_top: bool,
+    /// The core's journal view, when it is open, and where it is read from. From the view the key
+    /// acts on, not from the last frame drawn, which may be of another state.
+    pub journal: Option<ReadFrom>,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -129,11 +127,7 @@ impl Screen {
     pub fn from_view(view: &ViewModel, page: usize, since_refresh: Duration) -> Self {
         Self {
             help_open: view.help_open,
-            journal_open: view.journal.is_some(),
-            journal_from_top: view
-                .journal
-                .as_ref()
-                .is_some_and(crate::journal::is_sentence),
+            journal: view.journal.as_ref().map(crate::journal::read_from),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -196,7 +190,7 @@ impl Input {
             if screen.help_open {
                 return vec![Event::CloseHelp];
             }
-            if screen.journal_open {
+            if screen.journal.is_some() {
                 return vec![Event::JournalClose];
             }
             if self.diff_open {
@@ -248,7 +242,7 @@ impl Input {
         // Over the diff overlay a plain quit key (`q`, Esc by default) closes it; a quit key
         // that is a control chord (`ctrl-c` by default) still quits, as it does from help. It
         // is the keymap's own Quit binding either way, so a rebound or unbound chord follows.
-        if (self.diff_open || self.log_open || self.runners_open || screen.journal_open)
+        if (self.diff_open || self.log_open || self.runners_open || screen.journal.is_some())
             && action == Action::Quit
             && key.ctrl
         {
@@ -271,8 +265,8 @@ impl Input {
     ) -> Vec<Event> {
         let n = count.unwrap_or(1);
         let half = screen.page.max(1);
-        if screen.journal_open {
-            return self.journal_action(action, n, half, screen.journal_from_top);
+        if let Some(from) = screen.journal {
+            return self.journal_action(action, n, half, from == ReadFrom::Top);
         }
         if self.diff_open {
             return self.diff_action(action, n, half);
