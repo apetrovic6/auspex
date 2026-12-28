@@ -210,7 +210,11 @@ pub(crate) fn parse(
         Some("error") => {
             let what = doc.error.as_deref().unwrap_or("");
             let kind = doc.error_type.as_deref().unwrap_or("");
-            return Err(capped(&format!("prometheus error: {kind}: {what}")));
+            // The prefix goes on after the last line is taken: `query` looks for it.
+            return Err(format!(
+                "prometheus error: {}",
+                capped(&format!("{kind}: {what}"))
+            ));
         }
         _ => return Err("prometheus: answer has no status".to_owned()),
     }
@@ -307,9 +311,19 @@ mod tests {
             let e = parse(body.as_bytes(), &BTreeSet::new(), UNIX_EPOCH).unwrap_err();
             assert!(e.starts_with(start), "{e:.80}");
             assert!(
-                e.chars().count() <= MAX_REASON && e.ends_with('…'),
+                e.chars().count() <= MAX_REASON + "prometheus error: ".len() && e.ends_with('…'),
                 "{e:.300}"
             );
         }
+    }
+
+    #[test]
+    fn an_error_of_several_lines_keeps_its_prefix_and_last_line() {
+        let body =
+            br#"{"status":"error","errorType":"x","error":"several errors:\nquery timed out"}"#;
+        assert_eq!(
+            parse(body, &BTreeSet::new(), UNIX_EPOCH).unwrap_err(),
+            "prometheus error: query timed out"
+        );
     }
 }
