@@ -1,0 +1,30 @@
+┌ cypramundi ──────────────────────────┐
+│badges    ↑ update pending            │
+│status    update pending              │
+│reason    pending                     │
+│          nixos-system-cypramundi-25.1│
+│          1.20261101.6a2f1c0          │
+│diff      not cached (d)              │
+│host      root@198.51.100.4:2222      │
+│          (config override)           │
+│class     nixos  tags: base, server   │
+│lints     none                        │
+│current   i4payi4p                    │
+│          nixos-system-cypramundi-25.1│
+│          1.20261019.b81e2d4          │
+│pending   8jx7iv6h                    │
+│          nixos-system-cypramundi-25.1│
+│          1.20261101.6a2f1c0          │
+│revision  6a2f1c0e9d8b7a6f5e4d3c2b1a0f│
+│          9e8d7c6b5a40-dirty          │
+│behind    12 commits behind HEAD;     │
+│          deployed with uncommitted   │
+│          changes                     │
+│systemd   running                     │
+│failed    none                        │
+│alerts    none                        │
+│uptime    14d 0h (prometheus)         │
+│disk      93.5 GiB of 233.7 GiB used, │
+└──────────────────────────────────────┘
+log: eval results stored in the cache: …
+OBSERVE │ settled │ 0 pending │ prom: o…

@@ -7,16 +7,16 @@
 │ ✓    europa               in sync                  ││lints     none                                                  │
 │ ✓⟳   ganymede             in sync                  ││current   27bglqx1 nixos-system-alfrost-25.11.20261101.6a2f1c0  │
 │ ✓    genetor              in sync                  ││pending   27bglqx1 nixos-system-alfrost-25.11.20261101.6a2f1c0  │
-│ ✓    io                   in sync                  ││revision  6a2f1c0e9d                                            │
-│ ↑◆   luna                 update pending           ││systemd   running                                               │
+│ ✓    io                   in sync                  ││revision  6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40              │
+│ ↑◆   luna                 update pending           ││behind    up to date with HEAD                                  │
 │ ✗⚠   mars          ┌ confirm ───────────────────────────────────────────────────────────────────┐                    │
 │ ✓    mechanicus-for│turn on act mode? updates will be possible. y/N                             │                    │
 │ ✓    phobos        │                                                                            │                    │
-│ ↑◆   sol           │y confirms; any other key cancels                                           │GiB free            │
-│ ✓⚠   terra         └────────────────────────────────────────────────────────────────────────────┘                    │
-│ ✓    titan                in sync                  ││load      0.40 0.35 0.30 (prometheus)                           │
-│ ✗    triton               unreachable              ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
-│ !    vulcan               eval error               ││                                                                │
+│ ↑◆   sol           │y confirms; any other key cancels                                           │                    │
+│ ✓⚠   terra         └────────────────────────────────────────────────────────────────────────────┘GiB free            │
+│ ✓    titan                in sync                  ││          (prometheus)                                          │
+│ ✗    triton               unreachable              ││load      0.40 0.35 0.30 (prometheus)                           │
+│ !    vulcan               eval error               ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │

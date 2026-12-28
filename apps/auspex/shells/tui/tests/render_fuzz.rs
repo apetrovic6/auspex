@@ -136,6 +136,7 @@ fn poison(view: &mut ViewModel) {
         m.build_host = Some(n.to_owned());
         m.target_error = Some(n.to_owned());
         m.deployed_revision = Some(long.clone());
+        m.commits_behind_unknown = Some(long.clone());
         m.failed_units = Some(vec![n.to_owned(), long.clone()]);
         m.system_state = Some(n.to_owned());
     }
@@ -331,6 +332,7 @@ async fn a_megabyte_revision_draws_the_narrow_detail_quickly() {
     let huge = "a".repeat(1_000_000);
     for m in &mut view.report.machines {
         m.deployed_revision = Some(huge.clone());
+        m.commits_behind_unknown = Some(huge.clone());
         m.reason = Some(huge.clone());
     }
     bounded_for(

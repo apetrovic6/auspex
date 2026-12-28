@@ -7,16 +7,16 @@
 │ ✓    europa               in s│ctrl-u        half a page up                          │                               │
 │ ✓⟳   ganymede             in s│gg home       first row (5gg: row 5)                  │lfrost-25.11.20261101.6a2f1c0  │
 │ ✓    genetor              in s│G end         last row (5G: row 5)                    │lfrost-25.11.20261101.6a2f1c0  │
-│ ✓    io                   in s│/             search names                            │                               │
+│ ✓    io                   in s│/             search names                            │b1a0f9e8d7c6b5a40              │
 │ ↑◆   luna                 upda│n             next match                              │                               │
 │ ✗⚠   mars                 unre│N             previous match                          │                               │
 │ ✓    mechanicus-forge-wo… in s│enter tab     machine detail (narrow)                 │                               │
 │ ✓    phobos               in s│L             log tab: action output (Tab: notes)     │                               │
-│ ↑◆   sol                  upda│d             package diff (q closes)                 │sed, 128.3 GiB free            │
-│ ✓⚠   terra                in s│R             CI runners tab (q closes)               │                               │
-│ ✓    titan                in s│J             failed unit's journal (again: next)     │eus)                           │
-│ ✗    triton               unre│A             toggle act mode (asks first)            │ee (prometheus)                │
-│ !    vulcan               eval│u             update the machine (act mode)           │                               │
+│ ↑◆   sol                  upda│d             package diff (q closes)                 │                               │
+│ ✓⚠   terra                in s│R             CI runners tab (q closes)               │sed, 128.3 GiB free            │
+│ ✓    titan                in s│J             failed unit's journal (again: next)     │                               │
+│ ✗    triton               unre│A             toggle act mode (asks first)            │eus)                           │
+│ !    vulcan               eval│u             update the machine (act mode)           │ee (prometheus)                │
 │                               │U             update all that are pending (act mode)  │                               │
 │                               │b             build its pending system here           │                               │
 │                               │s             ssh to the machine (act mode)           │                               │

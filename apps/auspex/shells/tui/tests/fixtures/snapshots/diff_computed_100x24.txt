@@ -13,12 +13,12 @@
 │ ✓    mechanicus-forge… in sync            ││          nixos-system-luna-25.11.20261019.b81e2d4   │
 │ ✓    phobos            in sync            ││pending   g1j4m7qa                                   │
 │ ↑◆   sol               update pending     ││          nixos-system-luna-25.11.20261101.6a2f1c0   │
-│ ✓⚠   terra             in sync            ││revision  6a2f1c0e9d                                 │
-│ ✓    titan             in sync            ││systemd   running                                    │
-│ ✗    triton            unreachable        ││failed    none                                       │
-│ !    vulcan            eval error         ││alerts    none                                       │
+│ ✓⚠   terra             in sync            ││revision  6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40   │
+│ ✓    titan             in sync            ││behind    3 commits behind HEAD                      │
+│ ✗    triton            unreachable        ││systemd   running                                    │
+│ !    vulcan            eval error         ││failed    none                                       │
+│                                           ││alerts    none                                       │
 │                                           ││uptime    14d 0h (prometheus)                        │
-│                                           ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free │
 └───────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                         ? help

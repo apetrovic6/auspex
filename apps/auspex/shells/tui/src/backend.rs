@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use auspex_core::effects::{
-    ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest, CacheRequest,
-    ClosureAnswer, DeployedClosureRequest, EvalRequest, ForgeHeadAnswer, ForgeHeadRequest,
-    ForgeStatusAnswer, ForgeStatusRequest, InventoryAnswer, InventoryRequest, JournalAnswer,
-    JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest, PendingClosureRequest,
-    PreflightAnswer, PreflightRequest, ProbeRequest, PrometheusAnswer, PrometheusRequest,
-    ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
+    ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest, BehindRequest,
+    CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest, ForgeHeadAnswer,
+    ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, InventoryAnswer, InventoryRequest,
+    JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest,
+    PendingClosureRequest, PreflightAnswer, PreflightRequest, ProbeRequest, PrometheusAnswer,
+    PrometheusRequest, ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
 };
+use auspex_domain::behind::{BehindAnswer, BehindUnknown};
 use auspex_domain::fleet::ConnectTimeout;
 use auspex_domain::observe::ProbeOutcome;
 use auspex_domain::preflight::TreeState;
@@ -31,8 +32,8 @@ use auspex_effects::kube::{self, KubeParams};
 use auspex_effects::nix::{self, EvalItem, EvalMachine, EvalParams, FlakeRef};
 use auspex_effects::ssh::{self, ControlDir, ProbeParams};
 use auspex_effects::{
-    CancellationToken, Cancelled, act, alertmanager, dns, journal, narinfo, preflight, prometheus,
-    runners as forge_runners,
+    CancellationToken, Cancelled, act, alertmanager, behind, dns, journal, narinfo, preflight,
+    prometheus, runners as forge_runners,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -183,6 +184,22 @@ impl Backend {
             Self::Real(r) => r.forge_head(op, cancel).await,
             // The demo configures no forge, so the core never asks; if it did, say so.
             Self::Demo(_) => Ok(Err("the demo has no forge".to_owned())),
+        }
+    }
+
+    /// `Effect::Behind`: how far behind `HEAD` a deployed commit is.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn commits_behind(
+        &self,
+        op: &BehindRequest,
+        cancel: &CancellationToken,
+    ) -> Result<BehindAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.commits_behind(op, cancel).await,
+            Self::Demo(d) => d.commits_behind(op, cancel).await,
         }
     }
 
@@ -914,6 +931,25 @@ impl Real {
             .and_then(|f| f.token.as_ref().ok())
             .and_then(Option::as_ref);
         forge::head(&git, &flake, op.want_origin, token, cancel).await
+    }
+
+    /// `Effect::Behind` with the real `git`, the whole look bounded as one `HEAD` read is.
+    async fn commits_behind(
+        &self,
+        op: &BehindRequest,
+        cancel: &CancellationToken,
+    ) -> Result<BehindAnswer, Cancelled> {
+        let flake = match FlakeRef::new(&op.flake) {
+            Ok(f) => f,
+            Err(e) => {
+                let why = self.fleet_error(&op.flake, &e.0);
+                return Ok(Err(BehindUnknown::Git(why)));
+            }
+        };
+        let mut git = GitParams::new();
+        git.program = &self.git;
+        git.timeout = self.http_timeout;
+        behind::commits_behind(&git, &flake, &op.commit, cancel).await
     }
 
     /// `Effect::Runners`: the runners and the queue of one forge entry, with its token.

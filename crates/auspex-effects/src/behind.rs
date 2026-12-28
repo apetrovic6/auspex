@@ -1,0 +1,121 @@
+//! How many commits a deployed revision is behind `HEAD` of the fleet checkout.
+//!
+//! Three `git` commands in the fleet directory, all read-only, all through [`crate::cache`]'s
+//! hardened runner with no way to a remote, under one time budget: is the checkout shallow, is
+//! the commit here, and how many commits are on each side of it. The only argument that is not a
+//! constant is a [`DeployedCommit`]'s id, which is nothing but hex digits.
+//!
+//! `HEAD` is the local checkout's: nothing is fetched first.
+
+use std::path::Path;
+
+use auspex_domain::behind::{
+    BehindAnswer, BehindUnknown, CommitsBehind, DeployedCommit, parse_left_right,
+};
+use auspex_domain::text::sanitize_line;
+use tokio_util::sync::CancellationToken;
+
+use crate::Cancelled;
+use crate::cache::{GitFailure, GitParams, git_offline};
+use crate::nix::FlakeRef;
+use crate::preflight::within;
+
+/// The most output of any of these commands kept: each prints one short line.
+const CAP: usize = 4096;
+
+/// The most of git's own words kept in a reason.
+const WHY_CHARS: usize = 300;
+
+/// Where `commit` stands against `HEAD` of the fleet checkout, in at most `params.timeout` in
+/// all. A fleet that is not a local directory is an answer, not a failure.
+///
+/// # Errors
+///
+/// [`Cancelled`] when `cancel` fired; the process group has been killed and reaped.
+pub async fn commits_behind(
+    params: &GitParams<'_>,
+    flake: &FlakeRef,
+    commit: &DeployedCommit,
+    cancel: &CancellationToken,
+) -> Result<BehindAnswer, Cancelled> {
+    let Some(dir) = flake.local_dir() else {
+        return Ok(Err(BehindUnknown::NotARepository(
+            "it is not a local directory".to_owned(),
+        )));
+    };
+    let budget = params.timeout;
+    let child = cancel.child_token();
+    Ok(
+        within(budget, &child, look(params, &dir, commit, &child), cancel)
+            .await?
+            .unwrap_or_else(|| {
+                Err(BehindUnknown::Git(format!(
+                    "counting commits timed out after {budget:?}"
+                )))
+            }),
+    )
+}
+
+fn why(failure: GitFailure) -> String {
+    sanitize_line(&failure.into_message())
+        .chars()
+        .take(WHY_CHARS)
+        .collect()
+}
+
+async fn look(
+    params: &GitParams<'_>,
+    dir: &Path,
+    commit: &DeployedCommit,
+    cancel: &CancellationToken,
+) -> Result<BehindAnswer, Cancelled> {
+    // Asked first: in a shallow clone the commit may well be here and the count still be wrong.
+    let args = ["rev-parse", "--is-shallow-repository"];
+    match git_offline(params, dir, &args, CAP, cancel).await? {
+        Ok(out) if out == b"false\n" => {}
+        Ok(out) if out == b"true\n" => return Ok(Err(BehindUnknown::Shallow)),
+        Ok(_) => {
+            return Ok(Err(BehindUnknown::Git(
+                "git rev-parse did not say whether the checkout is shallow".to_owned(),
+            )));
+        }
+        // git died with its own `fatal`: no repository here (or one it will not touch, which it
+        // says). Other statuses are not git's word: `prlimit` exits 127 when there is no git.
+        Err(
+            e @ GitFailure::Exited {
+                code: Some(128), ..
+            },
+        ) => {
+            return Ok(Err(BehindUnknown::NotARepository(why(e))));
+        }
+        Err(e) => return Ok(Err(BehindUnknown::Git(why(e)))),
+    }
+
+    // The id git resolves must be the one asked for: a 40-digit text is also an abbreviation
+    // in a SHA-256 repository, and a 64-digit one can be a branch name in a SHA-1 one.
+    let object = format!("{}^{{commit}}", commit.id());
+    let args = ["rev-parse", "--verify", "--quiet", &object];
+    match git_offline(params, dir, &args, CAP, cancel).await? {
+        Ok(out) if out.strip_suffix(b"\n") == Some(commit.id().as_bytes()) => {}
+        // `--quiet` makes "there is no such commit" a silent exit 1.
+        Ok(_) | Err(GitFailure::Exited { code: Some(1), .. }) => {
+            return Ok(Err(BehindUnknown::NotInCheckout));
+        }
+        Err(e) => return Ok(Err(BehindUnknown::Git(why(e)))),
+    }
+
+    let range = format!("{}...HEAD", commit.id());
+    let args = ["rev-list", "--count", "--left-right", &range, "--"];
+    let out = match git_offline(params, dir, &args, CAP, cancel).await? {
+        Ok(out) => out,
+        Err(e) => return Ok(Err(BehindUnknown::Git(why(e)))),
+    };
+    Ok(match parse_left_right(&out) {
+        Ok((not_in_head, behind)) => Ok(CommitsBehind {
+            behind,
+            not_in_head,
+            dirty: commit.dirty(),
+        }),
+        Err(why) => Err(BehindUnknown::Git(why)),
+    })
+}

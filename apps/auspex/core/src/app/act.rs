@@ -1194,6 +1194,7 @@ pub(super) fn refresh_machine(model: &mut Model, name: &str) -> Vec<Command<Effe
     let mut commands = model.cancel_where(|p| match p {
         Pending::Probe(n)
         | Pending::Cache(n)
+        | Pending::Behind(n)
         | Pending::Deployed(n)
         | Pending::Update(n)
         | Pending::EvalOne(n) => n == name,
@@ -1208,6 +1209,7 @@ pub(super) fn refresh_machine(model: &mut Model, name: &str) -> Vec<Command<Effe
     row.probe = None;
     row.cache = NarCache::NotApplicable;
     row.diff = super::DiffSlot::Idle;
+    row.behind = None;
     row.deployed_paths = None;
     if !fleet_eval_out {
         row.eval = None;

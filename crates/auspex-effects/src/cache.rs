@@ -424,6 +424,35 @@ pub(crate) async fn git_typed(
     memory: Option<u64>,
     cancel: &CancellationToken,
 ) -> Result<Result<Vec<u8>, GitFailure>, Cancelled> {
+    git_run(params, dir, args, cap, memory, &[], cancel).await
+}
+
+/// What keeps git off the network. In a partial clone, asking for an object that is not there
+/// makes git fetch it from the promisor remote: `GIT_NO_LAZY_FETCH` stops that, and the empty
+/// `GIT_ALLOW_PROTOCOL` (no transport is allowed) does for a git too old to know the first.
+const GIT_OFFLINE_ENV: &[(&str, &str)] = &[("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "")];
+
+/// [`git_typed`] that can never reach a remote ([`GIT_OFFLINE_ENV`]).
+pub(crate) async fn git_offline(
+    params: &GitParams<'_>,
+    dir: &Path,
+    args: &[&str],
+    cap: usize,
+    cancel: &CancellationToken,
+) -> Result<Result<Vec<u8>, GitFailure>, Cancelled> {
+    let memory = Some(GIT_MEMORY_LIMIT);
+    git_run(params, dir, args, cap, memory, GIT_OFFLINE_ENV, cancel).await
+}
+
+async fn git_run(
+    params: &GitParams<'_>,
+    dir: &Path,
+    args: &[&str],
+    cap: usize,
+    memory: Option<u64>,
+    env: &[(&str, &str)],
+    cancel: &CancellationToken,
+) -> Result<Result<Vec<u8>, GitFailure>, Cancelled> {
     // The subcommand, for messages: the first argument that is not a global option or the
     // value of `-c` (the tree check passes `--no-optional-locks -c k=v status …`).
     let mut rest = args.iter();
@@ -454,6 +483,7 @@ pub(crate) async fn git_typed(
     // operator's repository.
     cmd.current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(env.iter().copied())
         .args(GIT_HARDENING)
         .args(args);
     for v in GIT_ENV_REMOVED {

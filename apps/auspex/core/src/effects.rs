@@ -27,6 +27,8 @@ use std::fmt;
 use std::net::IpAddr;
 
 use auspex_domain::alerts::FiredAlert;
+pub use auspex_domain::behind::BehindAnswer;
+use auspex_domain::behind::DeployedCommit;
 use auspex_domain::ci::{CiStatus, HeadFacts};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::EvalOutcome;
@@ -254,6 +256,28 @@ pub type ForgeStatusAnswer = Result<CiStatus, String>;
 
 impl Operation for ForgeStatusRequest {
     type Output = ForgeStatusAnswer;
+}
+
+/// How many commits `commit` is behind `HEAD` of the fleet checkout.
+///
+/// Asked once a machine's probe is in and reports a commit id. A machine with no revision, or
+/// with text that is not one, is answered by the core: nothing else ever reaches `git`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BehindRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The refresh it belongs to.
+    pub generation: Generation,
+    /// The machine that reported it.
+    pub machine: String,
+    /// The fleet flake, as configured.
+    pub flake: String,
+    /// The deployed commit, validated.
+    pub commit: DeployedCommit,
+}
+
+impl Operation for BehindRequest {
+    type Output = BehindAnswer;
 }
 
 /// List one forge entry's CI runners and its waiting jobs (the runners view).
@@ -937,6 +961,8 @@ pub enum Effect {
     ForgeHead(ForgeHeadRequest),
     /// [`ForgeStatusRequest`]: the forge's combined status of that commit.
     ForgeStatus(ForgeStatusRequest),
+    /// [`BehindRequest`]: how far behind `HEAD` a machine's deployed commit is.
+    Behind(BehindRequest),
     /// [`RunnersRequest`]: one forge entry's runners and queue.
     Runners(RunnersRequest),
     /// [`CacheRequest`].

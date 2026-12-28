@@ -9,20 +9,20 @@
 │ ✓    genetor       ┌ confirm ───────────────────────────────────────────────────────────────────┐                    │
 │ ✓    io            │fleet repository: HEAD 1a2b3c4d5e6f, dirty (9f8e7d6c)                       │0261019.b81e2d4     │
 │›↑◆   luna          │                                                                            │0261101.6a2f1c0     │
-│ ✗⚠   mars          │warning: the fleet repository has uncommitted changes to 2 tracked files:   │                    │
+│ ✗⚠   mars          │warning: the fleet repository has uncommitted changes to 2 tracked files:   │6b5a40              │
 │ ✓    mechanicus-for│  the update deploys them, and no commit says what was deployed             │                    │
 │ ✓    phobos        │warning: the fleet repository's HEAD is 1 commit ahead of origin/main:      │                    │
 │ ↑◆   sol           │  what is deployed has not been pushed                                      │                    │
 │ ✓⚠   terra         │                                                                            │                    │
-│ ✓    titan         │update luna to g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0? y/N       │GiB free            │
-│ ✗    triton        │                                                                            │                    │
+│ ✓    titan         │update luna to g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0? y/N       │                    │
+│ ✗    triton        │                                                                            │GiB free            │
 │ !    vulcan        │y confirms; any other key cancels                                           │                    │
-│                    └────────────────────────────────────────────────────────────────────────────┘eus)                │
+│                    └────────────────────────────────────────────────────────────────────────────┘                    │
+│                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      linux 6.12.38 → 6.12.41, +3 −2 ~12                    │
 │                                                    ││critical  linux 6.12.38 → 6.12.41, systemd 256.10 → 257.2, glibc│
 │                                                    ││          2.40-66 → 2.40-77, nix rebuilt                        │
 │                                                    ││counts    4 other major-version changes; +3 −2 ~12  1 rebuilt … │
-│                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘

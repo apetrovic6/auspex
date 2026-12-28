@@ -8,16 +8,16 @@
 │ ✓⟳   ganymede             in sync                  ││lint      192.168.1.30 is also io, vulcan: deploys refused      │
 │ ✓    genetor       ┌ confirm ───────────────────────────────────────────────────────────────────┐.20261101.6a2f1c0   │
 │ ✓    io            │refused: europa's target resolves to 192.168.1.30, which io and vulcan      │.20261101.6a2f1c0   │
-│ ↑◆   luna          │  also resolve to: an update could land on the wrong machine                │                    │
+│ ↑◆   luna          │  also resolve to: an update could land on the wrong machine                │6b5a40              │
 │ ✗⚠   mars          │warning: the fleet repository has uncommitted changes to 2 tracked files:   │                    │
 │ ✓    mechanicus-for│  the update deploys them, and no commit says what was deployed             │                    │
 │ ✓    phobos        │warning: the fleet repository's HEAD is 1 commit ahead of origin/main:      │                    │
 │ ↑◆   sol           │  what is deployed has not been pushed                                      │                    │
-│ ✓⚠   terra         │                                                                            │GiB free            │
-│ ✓    titan         │europa will not be updated.                                                 │                    │
+│ ✓⚠   terra         │                                                                            │                    │
+│ ✓    titan         │europa will not be updated.                                                 │GiB free            │
 │ ✗    triton        │                                                                            │                    │
-│ !    vulcan        │any key closes                                                              │eus)                │
-│                    └────────────────────────────────────────────────────────────────────────────┘                    │
+│ !    vulcan        │any key closes                                                              │                    │
+│                    └────────────────────────────────────────────────────────────────────────────┘eus)                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │

@@ -30,10 +30,10 @@ pub mod fault;
 pub mod view;
 
 pub use app::{
-    ALERTMANAGER_TIMED_OUT, Auspex, CACHE_LOOKUP_FAILED, CI_CHECKING, CI_TIMED_OUT, EVAL_MISSING,
-    EVAL_TIMED_OUT, Event, INVENTORY_TIMED_OUT, JOURNAL_TIMEOUT_SECONDS, Model,
-    PENDING_SYSTEM_MISMATCH, PREVIEW_NO_SLOT, PREVIEW_TIMED_OUT, PROBE_TIMED_OUT,
-    PROMETHEUS_TIMED_OUT, RUNNERS_TIMED_OUT, SYSTEM_CHANGED,
+    ALERTMANAGER_TIMED_OUT, Auspex, BEHIND_TIMED_OUT, CACHE_LOOKUP_FAILED, CI_CHECKING,
+    CI_TIMED_OUT, EVAL_MISSING, EVAL_TIMED_OUT, Event, INVENTORY_TIMED_OUT,
+    JOURNAL_TIMEOUT_SECONDS, Model, PENDING_SYSTEM_MISMATCH, PREVIEW_NO_SLOT, PREVIEW_TIMED_OUT,
+    PROBE_TIMED_OUT, PROMETHEUS_TIMED_OUT, RUNNERS_TIMED_OUT, SYSTEM_CHANGED,
 };
 pub use auspex_domain::report::{FleetError, FleetErrorKind};
 pub use config::{
@@ -42,10 +42,11 @@ pub use config::{
 };
 pub use crux_core::Core;
 pub use effects::{
-    ActionEnd, ActionKind, ActionRequest, ActionResult, AwaitAnswer, AwaitRequest, Effect,
-    ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, Generation,
-    JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest, LogOp, LogRequest,
-    PreflightAnswer, PreflightRequest, RequestId, RunnersRequest, ShellEnd, ShellRequest,
+    ActionEnd, ActionKind, ActionRequest, ActionResult, AwaitAnswer, AwaitRequest, BehindAnswer,
+    BehindRequest, Effect, ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer,
+    ForgeStatusRequest, Generation, JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply,
+    KubeRequest, LogOp, LogRequest, PreflightAnswer, PreflightRequest, RequestId, RunnersRequest,
+    ShellEnd, ShellRequest,
 };
 pub use view::{
     ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView, JournalState, JournalView,

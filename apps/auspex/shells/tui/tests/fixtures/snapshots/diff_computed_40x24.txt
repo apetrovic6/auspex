@@ -16,9 +16,9 @@
 │pending   g1j4m7qa                    │
 │          nixos-system-luna-25.11.2026│
 │          1101.6a2f1c0                │
-│revision  6a2f1c0e9d                  │
-│systemd   running                     │
-│failed    none                        │
+│revision  6a2f1c0e9d8b7a6f5e4d3c2b1a0f│
+│          9e8d7c6b5a40                │
+│behind    3 commits behind HEAD       │
 └──────────────────────────────────────┘
 log: eval results stored in the cache: …
 OBSERVE │ settled │ 0 pending │ prom: o…

@@ -7,16 +7,16 @@
 │ ✓    europa        ┌ confirm ───────────────────────────────────────────────────────────────────┐                    │
 │ ✓⟳   ganymede      │update 2 machines:                                                          │1.20261101.6a2f1c0  │
 │ ✓    genetor       │fleet repository: HEAD 5e1f0c9a47b3                                         │1.20261101.6a2f1c0  │
-│ ✓    io            │in parallel, at most 2 at a time: luna, sol                                 │                    │
+│ ✓    io            │in parallel, at most 2 at a time: luna, sol                                 │6b5a40              │
 │ ↑◆   luna          │at most 2 machines updating at once: 2 of the machines in parallel          │                    │
 │ ✗⚠   mars          │skipped cypramundi: marked public: its name has to be typed, so update it   │                    │
 │ ✓    mechanicus-for│  with u                                                                    │                    │
 │ ✓    phobos        │each machine is checked at its turn: a refusal skips it, a failure stops    │                    │
-│ ↑◆   sol           │  its rolling group, and a fleet repository that is not as it was at the y  │GiB free            │
-│ ✓⚠   terra         │  (a new warning, another commit, other uncommitted changes) refuses it     │                    │
+│ ↑◆   sol           │  its rolling group, and a fleet repository that is not as it was at the y  │                    │
+│ ✓⚠   terra         │  (a new warning, another commit, other uncommitted changes) refuses it     │GiB free            │
 │ ✓    titan         │                                                                            │                    │
-│ ✗    triton        │update 2 machines as listed above? y/N                                      │eus)                │
-│ !    vulcan        │                                                                            │                    │
+│ ✗    triton        │update 2 machines as listed above? y/N                                      │                    │
+│ !    vulcan        │                                                                            │eus)                │
 │                    │y confirms; any other key cancels                                           │                    │
 │                    └────────────────────────────────────────────────────────────────────────────┘                    │
 │                                                    ││                                                                │

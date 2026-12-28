@@ -360,7 +360,8 @@ Acceptance:
 - **Full probe** per class, plus Alertmanager alerts.
 - **Badges `⚠` and `⟳`.** `J` opens a failed unit's journal; `R` reboots after typed
   confirmation.
-- **"N commits behind",** and how many of those commits touch files that machine imports.
+- **"N commits behind"** (built), and how many of those commits touch files that machine
+  imports (not built).
 - **The Forgejo CI badge.**
 - **A CI runners view** (a tab, plus a summary line in the status bar), one row per runner:
   - **From the Forgejo API of each forge** (forge.ugalabugala.org and forge.noosphere.uk; both

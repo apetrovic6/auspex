@@ -23,7 +23,13 @@
       "current_system": "/nix/store/27bglqx15afjpv048dimsy37bhlqx16a-nixos-system-alfrost-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/27bglqx15afjpv048dimsy37bhlqx16a-nixos-system-alfrost-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -78,7 +84,9 @@
       "current_system": "/nix/store/h3m7sczi3n8sdzj4n9vd0j5p9wf0k5qa-nixos-system-callisto-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/h3m7sczi3n8sdzj4n9vd0j5p9wf0k5qa-nixos-system-callisto-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": null,
+      "commits_behind_unknown": "the deployed commit is not in this checkout (a pull may help)",
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -135,7 +143,13 @@
       "current_system": "/nix/store/49gls05binw17djqy39flsz5bhnv17cj-nixos-system-cerberus-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/49gls05binw17djqy39flsz5bhnv17cj-nixos-system-cerberus-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "degraded",
       "failed_units": [
         "forgejo-runner.service"
@@ -224,7 +238,13 @@
           "bytes": false
         }
       },
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40-dirty",
+      "commits_behind": {
+        "behind": 12,
+        "not_in_head": 0,
+        "dirty": true
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -280,6 +300,8 @@
       "pending_system": "/nix/store/rlga61wpjd83zsmhb61wqkf94zsmic72-nixos-system-deimos-25.11.20261101.6a2f1c0",
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -335,7 +357,13 @@
       "current_system": "/nix/store/cr7m3hycs7m3iycs8m3izcs8n3izds8n-nixos-system-europa-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/cr7m3hycs7m3iycs8m3izcs8n3izds8n-nixos-system-europa-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -405,7 +433,13 @@
       "current_system": "/nix/store/qib5zqjc6zrkd60sld71vlf82vmg92wn-nixos-system-ganymede-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/qib5zqjc6zrkd60sld71vlf82vmg92wn-nixos-system-ganymede-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -463,6 +497,8 @@
       "pending_system": "/nix/store/pia4xpha3xnh93wng92wmg82vmf81vlf-darwin-system-genetor-25.11.20261101.6a2f1c0",
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": "no revision set: import auspex's configurationRevision module",
       "system_state": null,
       "failed_units": null,
       "alerts": [],
@@ -518,7 +554,13 @@
       "current_system": "/nix/store/dvar8n5l3i0gycvar7n5l2i0gxcvaq7n-nixos-system-io-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/dvar8n5l3i0gycvar7n5l2i0gxcvaq7n-nixos-system-io-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -915,7 +957,13 @@
           "bytes": false
         }
       },
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 3,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -975,6 +1023,8 @@
       "pending_system": "/nix/store/bp4hxan3hw9m2gv8m1fs7l0ds6kzcr5j-nixos-system-mars-25.11.20261101.6a2f1c0",
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": [
@@ -1012,7 +1062,13 @@
       "current_system": "/nix/store/37chmsy38cimsz38dinsz48djnvz49dj-nixos-system-mechanicus-forge-world-archive-node-01-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/37chmsy38cimsz38dinsz48djnvz49dj-nixos-system-mechanicus-forge-world-archive-node-01-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1068,7 +1124,13 @@
       "current_system": "/nix/store/nf6xmd5xmd5wlc4wlc4vkb3vkb3sja2s-nixos-system-phobos-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/nf6xmd5xmd5wlc4wlc4vkb3vkb3sja2s-nixos-system-phobos-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1156,7 +1218,13 @@
           "bytes": false
         }
       },
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 1,
+        "not_in_head": 2,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1213,7 +1281,13 @@
       "current_system": "/nix/store/xwwvsrrqpnnmlkkjihhgfddcbaa98776-nixos-system-terra-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/xwwvsrrqpnnmlkkjihhgfddcbaa98776-nixos-system-terra-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [
@@ -1274,7 +1348,13 @@
       "current_system": "/nix/store/xvsrqnmlkihgfcba97654210zxwvsqpn-nixos-system-titan-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/xvsrqnmlkihgfcba97654210zxwvsqpn-nixos-system-titan-25.11.20261101.6a2f1c0",
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1330,6 +1410,8 @@
       "pending_system": "/nix/store/i4paxh3n9wg2m8vf1l7sd0k6rczj5qby-nixos-system-triton-25.11.20261101.6a2f1c0",
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": [],
@@ -1359,7 +1441,13 @@
       "current_system": "/nix/store/wvrpnlkigfca976421zxwsrpmljhgdca-nixos-system-vulcan-25.11.20261101.6a2f1c0",
       "pending_system": null,
       "package_diff": null,
-      "deployed_revision": "6a2f1c0e9d",
+      "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
+      "commits_behind": {
+        "behind": 0,
+        "not_in_head": 0,
+        "dirty": false
+      },
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],

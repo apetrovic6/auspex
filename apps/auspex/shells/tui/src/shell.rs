@@ -556,6 +556,16 @@ impl Shell {
                     shell.backend.forge_head(&op, &token).await
                 });
             }
+            Effect::Behind(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                let gate = self.gate(&token);
+                self.one_shot(op.id, request, async move {
+                    let _permit = gate.await?;
+                    shell.backend.commits_behind(&op, &token).await
+                });
+            }
             Effect::ForgeStatus(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);

@@ -1,0 +1,30 @@
+┌ machines (18) ─────────────────────────────────────┐┌ sol ───────────────────────────────────────────────────────────┐
+│ ✓    alfrost              in sync                  ││badges    ↑ update pending  ◆ cached                            │
+│ ✓    callisto             in sync                  ││status    update pending                                        │
+│ ✓⚠   cerberus             in sync                  ││reason    pending nixos-system-sol-25.11.20261101.6a2f1c0       │
+│ ↑    cypramundi           update pending           ││diff      failed (d)                                            │
+│ ?    deimos               not installed            ││host      root@192.168.1.12 (inventory deploy.targetHost)       │
+│ ✓    europa               in sync                  ││build     localhost                                             │
+│ ✓⟳   ganymede             in sync                  ││class     nixos  tags: k8s, k8s-server                          │
+│ ✓    genetor              in sync                  ││lints     none                                                  │
+│ ✓    io                   in sync                  ││current   8kx7jw7i nixos-system-sol-25.11.20261019.b81e2d4      │
+│ ↑◆   luna                 update pending           ││pending   mc4vj91q nixos-system-sol-25.11.20261101.6a2f1c0      │
+│ ✗⚠   mars                 unreachable              ││revision  6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40              │
+│ ✓    mechanicus-forge-wo… in sync                  ││behind    diverged: 1 commit behind HEAD, 2 not in HEAD         │
+│ ✓    phobos               in sync                  ││systemd   running                                               │
+│›↑◆   sol                  update pending           ││failed    none                                                  │
+│ ✓⚠   terra                in sync                  ││alerts    none                                                  │
+│ ✓    titan                in sync                  ││uptime    14d 0h (prometheus)                                   │
+│ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│ !    vulcan               eval error               ││          (prometheus)                                          │
+│                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
+│                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
+│                                                    ││diff      failed: deployed closure query timed out after 120s   │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+└────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
+log: eval results stored in the cache: cypramundi, deimos, luna
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

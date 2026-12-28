@@ -803,6 +803,28 @@ nothing is asked); this login may not read the journal (journalctl opened no fil
 permission, or printed only its "not seeing messages from other users" hint: log in as root or
 join `systemd-journal`); or what else failed.
 
+## Commits behind
+
+For each machine that reports a deployed revision, the detail panel says under it how that commit
+stands against `HEAD` of the local fleet checkout: up to date, N commits behind, or diverged (N
+behind, and M commits that `HEAD` does not have). `--json` has `commits_behind`
+(`{"behind", "not_in_head", "dirty"}`) and, when that is `null`, `commits_behind_unknown` with the
+reason. Unknown is never shown as 0. The reasons:
+
+- no revision set: the machine needs the `configurationRevision` module (shown at the end of Package preview);
+- the revision is not a full commit id (40 or 64 lowercase hex digits, with or without `-dirty`;
+  nothing else from a machine is ever given to git);
+- the commit is not in this checkout: a pull may help;
+- the checkout is a shallow clone, where a count would be too small;
+- the fleet is not a local git repository;
+- git failed or did not answer within `timeouts.probe`.
+
+`HEAD` is the checkout's, as it is evaluated: **uncommitted edits there are not commits**, so a
+machine can be "up to date" and still have an update pending. auspex never fetches, so commits
+you have not pulled are not counted. In a nested flake (`?dir=`) every commit of the repository
+counts. A machine deployed from a dirty tree is counted from the commit it was built on, and the
+panel says it was deployed with uncommitted changes. The count never changes a machine's status.
+
 ## Package preview
 
 For a machine whose update is pending, auspex shows **what** would change, nvd-style: the

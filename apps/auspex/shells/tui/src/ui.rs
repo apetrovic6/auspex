@@ -17,6 +17,7 @@ use auspex_core::{
     JournalView, Mode, Phase, SourceStatus, ViewModel,
 };
 use auspex_domain::alerts::Alert;
+use auspex_domain::behind;
 use auspex_domain::fleet::{Lint, TargetSource};
 use auspex_domain::observe::{HealthSource, StorePath};
 use auspex_domain::report::MachineReport;
@@ -531,6 +532,13 @@ pub fn detail_lines(
             .clone()
             .unwrap_or_else(|| "not set".to_owned()),
     ));
+    if let Some(text) = behind::describe(
+        m.deployed_revision.as_deref(),
+        m.commits_behind.as_ref(),
+        m.commits_behind_unknown.as_deref(),
+    ) {
+        out.push(("behind", text));
+    }
     if let Some(state) = &m.system_state {
         out.push(("systemd", state.clone()));
     }
