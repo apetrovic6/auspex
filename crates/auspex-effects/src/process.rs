@@ -570,7 +570,7 @@ pub enum End {
 /// Output caps for [`run`].
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Bytes of stdout kept (the head).
+    /// Bytes of stdout kept: the head for [`run`], the tail for `run_tail`.
     pub stdout: usize,
     /// Bytes of stderr kept (the tail).
     pub stderr: usize,

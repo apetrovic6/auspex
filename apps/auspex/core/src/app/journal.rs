@@ -3,7 +3,8 @@
 //! Fetched only when the view is opened, never at a refresh. The request is **not** in
 //! `outstanding`: it holds no part of the fleet unsettled and the global deadline does not
 //! concern it. It is cancelled when the view closes, when it moves to another unit, when the
-//! selected machine changes and when a refresh starts (or auspex quits), which also closes the
+//! selected machine changes, when that machine is probed again on its own (after an update)
+//! and when a refresh starts (or auspex quits), which also closes the
 //! view. An answer is accepted only for the request the view is waiting for.
 //!
 //! The unit's name is the machine's own word, so nothing is asked unless it passes
@@ -27,8 +28,10 @@ pub const JOURNAL_TIMEOUT_SECONDS: u64 = 60;
 #[derive(Debug)]
 pub(super) struct Open {
     view: JournalView,
-    /// The unit as the probe printed it: what "the next one" is found from.
-    unit: Option<String>,
+    /// The failed units as they were when the view last chose one, and which it chose: the
+    /// next is found by index, so a repeated name cannot hold the view on one place.
+    units: Vec<String>,
+    at: usize,
     /// The request still out.
     pending: Option<RequestId>,
 }
@@ -43,8 +46,11 @@ fn look(row: &Row, unit: Option<&str>) -> Result<(UnitName, MachineClass), Journ
     }
     match &row.probe {
         None => return Err(JournalState::NotProbed),
-        Some(ProbeOutcome::Unreachable { reason } | ProbeOutcome::Failed { reason }) => {
+        Some(ProbeOutcome::Unreachable { reason }) => {
             return Err(JournalState::Unreachable(reason.clone()));
+        }
+        Some(ProbeOutcome::Failed { reason }) => {
+            return Err(JournalState::ProbeFailed(reason.clone()));
         }
         Some(ProbeOutcome::Observed(o)) if o.failed_units.is_none() => {
             return Err(JournalState::UnitsUnknown);
@@ -74,7 +80,8 @@ fn selected(model: &Model) -> Option<usize> {
 }
 
 /// `J`: opens the view on the selected machine's first failed unit, or moves an open one to the
-/// machine's next (round to the first). With one unit, or a state to show, it asks again.
+/// machine's next (round to the first; also the first when the list has changed since). With
+/// one unit, or a state to show, it asks again.
 pub(super) fn press(model: &mut Model) -> Command<Effect, Event> {
     let Some(index) = selected(model) else {
         return Command::done();
@@ -84,12 +91,12 @@ pub(super) fn press(model: &mut Model) -> Command<Effect, Event> {
     let at = model
         .journal
         .as_ref()
-        .and_then(|open| open.unit.as_ref())
-        .and_then(|shown| units.iter().position(|u| u == shown))
-        .map_or(0, |i| (i + 1) % units.len());
+        .filter(|open| !units.is_empty() && open.units == units)
+        .map_or(0, |open| (open.at + 1) % units.len());
     let unit = units.get(at).cloned();
     let position = unit.is_some().then_some((at + 1, units.len()));
     let machine = row.machine.name.clone();
+    let units = units.to_vec();
     let looked = look(row, unit.as_deref());
     let target = row.target.as_ref().ok().map(|r| r.target.clone());
 
@@ -127,7 +134,8 @@ pub(super) fn press(model: &mut Model) -> Command<Effect, Event> {
             position,
             state,
         },
-        unit,
+        units,
+        at,
         pending,
     });
     commands.push(render());
@@ -143,6 +151,14 @@ pub(super) fn close_commands(model: &mut Model) -> Vec<Command<Effect, Event>> {
         .map(|id| Command::notify_shell(CancelRequest { id }).into())
         .into_iter()
         .collect()
+}
+
+/// Closes the view when it shows `machine`, which is about to be probed again.
+pub(super) fn close_for(model: &mut Model, machine: &str) -> Vec<Command<Effect, Event>> {
+    match &model.journal {
+        Some(open) if open.view.machine == machine => close_commands(model),
+        _ => Vec::new(),
+    }
 }
 
 /// Closes the view when the selection is no longer the machine it shows.

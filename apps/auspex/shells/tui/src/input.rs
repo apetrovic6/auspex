@@ -90,6 +90,9 @@ pub struct Input {
     /// end. Whether the view is open is the core's ([`Screen::journal_open`]). The drawing
     /// clamps it, as it does the other scrolls.
     pub journal_back: usize,
+    /// The drawing's word that the view holds a sentence, read from its top: `journal_back`
+    /// then counts down from there, so the scroll keys act mirrored.
+    pub journal_from_top: bool,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -354,6 +357,16 @@ impl Input {
     /// unit, or close it. Nothing else, as for the diff.
     fn journal_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
         let step = n.saturating_mul(half / 2).max(1);
+        // A sentence is counted from its top, not from the end, so up and down swap.
+        let action = match action {
+            Action::Up if self.journal_from_top => Action::Down,
+            Action::Down if self.journal_from_top => Action::Up,
+            Action::HalfPageUp if self.journal_from_top => Action::HalfPageDown,
+            Action::HalfPageDown if self.journal_from_top => Action::HalfPageUp,
+            Action::Top if self.journal_from_top => Action::Bottom,
+            Action::Bottom if self.journal_from_top => Action::Top,
+            other => other,
+        };
         match action {
             Action::Quit => return vec![Event::JournalClose],
             Action::Journal => {

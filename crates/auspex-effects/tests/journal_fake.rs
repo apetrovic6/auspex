@@ -224,3 +224,122 @@ async fn cancelling_kills_and_reaps_the_whole_group() {
     assert_eq!(answer, Err(Cancelled));
     assert!(left.is_empty(), "the group is killed: {left:?}");
 }
+
+/// The hint comes before whatever happens next for a login outside the groups; so do the
+/// warnings. A failure after either keeps its own words.
+#[tokio::test]
+async fn a_failure_after_a_hint_or_a_warning_is_not_a_permission() {
+    for said in [
+        "Hint: You are currently not seeing messages from other users and the system.",
+        "Warning: some journal files were not opened due to insufficient permissions.",
+    ] {
+        let Some(answer) = answer_of(&format!(
+            "printf 'one entry\\n'\nprintf '{said}\\nFailed to iterate through journal: Bad message\\n' >&2\nexit 1"
+        ))
+        .await
+        else {
+            return;
+        };
+        let why = answer.unwrap_err();
+        assert!(why.starts_with("journal query exited 1: "), "{why}");
+        assert!(why.ends_with("Bad message"), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn sshs_own_255_is_a_failure_whatever_its_stderr_says() {
+    let Some(answer) = answer_of(
+        "printf 'No journal files were opened due to insufficient permissions.\\n' >&2\nexit 255",
+    )
+    .await
+    else {
+        return;
+    };
+    let why = answer.unwrap_err();
+    assert!(why.starts_with("journal query exited 255"), "{why}");
+}
+
+#[tokio::test]
+async fn output_held_open_past_the_exit_is_not_shown_as_the_whole_journal() {
+    let Some(t) = tools(&["cat", "sleep"]) else {
+        return;
+    };
+    let dir = tempdir();
+    let program = warm_ssh(
+        &t,
+        dir.path(),
+        "printf 'only the start\\n'\n@sleep@ 30 &\necho $! > '@dir@/pid'",
+    );
+    let answer = ask(&program, dir.path(), PATIENT).await;
+    let pids = wait_for_pids(&dir.path().join("pid"), 1);
+    cleanup(&pids);
+    let why = answer.unwrap_err();
+    assert!(why.contains("not read to the end"), "{why}");
+}
+
+#[tokio::test]
+async fn a_connection_that_fails_is_the_answer_and_no_query_runs() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let dir = tempdir();
+    // No master, the connection is refused; a query run anyway would succeed.
+    let program = t.script(
+        dir.path(),
+        "ssh-refused",
+        r#"for arg; do
+  case "$arg" in
+    -O) exit 255;;
+    true) echo 'Permission denied (publickey).' >&2; exit 255;;
+  esac
+done
+echo run > '@dir@/ran'
+echo 'an entry'"#,
+    );
+    let why = ask(&program, dir.path(), PATIENT).await.unwrap_err();
+    assert!(why.contains("Permission denied (publickey)."), "{why}");
+    assert!(!dir.path().join("ran").exists());
+}
+
+/// The body of [`the_journal_query_never_prompts`], run in a child test process whose
+/// environment has `SSH_ASKPASS` set, as `ssh.rs` does for the probe. Does nothing unless
+/// started that way.
+#[tokio::test]
+async fn the_journal_query_never_prompts_inner() {
+    if std::env::var_os("AUSPEX_TEST_ASKPASS_INNER").is_none() {
+        return;
+    }
+    let Some(t) = tools(&["cat"]) else { return };
+    let dir = tempdir();
+    let program = warm_ssh(
+        &t,
+        dir.path(),
+        "printf '%s|%s\\n' \"${SSH_ASKPASS_REQUIRE-unset}\" \"${SSH_ASKPASS-unset}\" > '@dir@/env'\n\
+         if (exec 3</dev/tty) 2>/dev/null; then echo tty > '@dir@/tty'; fi\n\
+         echo 'an entry'",
+    );
+    ask(&program, dir.path(), PATIENT).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("env")).unwrap(),
+        "never|unset\n",
+        "SSH_ASKPASS_REQUIRE=never, SSH_ASKPASS removed"
+    );
+    assert!(!dir.path().join("tty").exists(), "a session of its own");
+}
+
+#[test]
+fn the_journal_query_never_prompts() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "the_journal_query_never_prompts_inner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("AUSPEX_TEST_ASKPASS_INNER", "1")
+        .env("SSH_ASKPASS", "/nonexistent/askpass")
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "the inner test ran: {said}");
+}

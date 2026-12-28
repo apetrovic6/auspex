@@ -1497,9 +1497,36 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ctx: 
     frame.render_widget(Paragraph::new(shown), inner);
 }
 
-/// The journal view (`J`): a failed unit's entries, wrapped, showing the newest first.
+/// What marks a row that continues the journal line above it.
+const WRAPPED: &str = "↪ ";
+
+/// A journal line as rows of at most `width` cells, each with its gutter mark.
 ///
-/// `ui.input.journal_back` counts rows up from the end and is clamped here and written back.
+/// journalctl indents the later lines of a message, and that is all that tells them from a new
+/// entry. So the indent (at most half the width) goes before every row, and every row but the
+/// first is marked: only a line of journalctl's own output starts at the left edge unmarked.
+fn journal_rows(line: &str, width: usize) -> Vec<(&'static str, String)> {
+    let rest = line.trim_start_matches(' ');
+    let indent = (line.len() - rest.len()).min(width / 2);
+    let pad = " ".repeat(indent);
+    if indent + rest.width() <= width {
+        return vec![("", format!("{pad}{rest}"))];
+    }
+    let room = width.saturating_sub(indent + WRAPPED.width()).max(1);
+    wrap(rest, room)
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mark = if i == 0 { "" } else { WRAPPED };
+            (mark, format!("{pad}{row}"))
+        })
+        .collect()
+}
+
+/// The journal view (`J`): a failed unit's journal, wrapped, showing the newest first.
+///
+/// `ui.input.journal_back` counts rows from where reading starts (the end of a journal, the top
+/// of a sentence) and is clamped here and written back.
 fn draw_journal(
     frame: &mut Frame,
     area: Rect,
@@ -1517,27 +1544,27 @@ fn draw_journal(
     };
     frame.render_widget(Clear, rect);
     let width = usize::from(rect.width.saturating_sub(2)).max(1);
-    let rows: Vec<(JKind, String)> = journal::lines(journal)
+    let rows: Vec<(JKind, &str, String)> = journal::lines(journal)
         .into_iter()
         .flat_map(|(kind, text)| {
-            // `wrap` splits at blanks, which would eat a continuation line's indent.
-            let wrapped = if text.width() <= width {
-                vec![text]
+            let wrapped = if kind == JKind::Entry {
+                journal_rows(&text, width)
             } else {
-                wrap(&text, width)
+                wrap(&text, width).into_iter().map(|r| ("", r)).collect()
             };
-            wrapped.into_iter().map(move |r| (kind, r))
+            wrapped.into_iter().map(move |(mark, r)| (kind, mark, r))
         })
         .collect();
     let inner_height = usize::from(rect.height.saturating_sub(2));
     let last_start = rows.len().saturating_sub(inner_height.max(1));
     ui.input.journal_back = ui.input.journal_back.min(last_start);
-    // Entries are read from the newest; a sentence, from its first row.
-    let entries = rows.iter().any(|(k, _)| *k == JKind::Entry);
-    let start = if entries {
-        last_start - ui.input.journal_back
+    // A journal is read from its newest line; a sentence, from its first row.
+    let sentence = !rows.iter().any(|(k, ..)| *k == JKind::Entry);
+    ui.input.journal_from_top = sentence;
+    let start = if sentence {
+        ui.input.journal_back
     } else {
-        0
+        last_start - ui.input.journal_back
     };
     let position = if rows.len() > inner_height {
         format!(
@@ -1559,15 +1586,19 @@ fn draw_journal(
         .next()
         .filter(|_| journal.position.is_some_and(|(_, of)| of > 1))
         .map_or_else(String::new, |k| format!("{k} next  "));
+    // Ahead of the title, so that it is the unit's name that gives way when space runs out.
+    let flags =
+        journal::flags(journal, rect.width >= 80).map_or_else(String::new, |f| format!(" {f}"));
+    let room = usize::from(rect.width.saturating_sub(4)).saturating_sub(flags.width());
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(Span::styled(
-            cut(
-                &format!(" {} ", journal::title(journal)),
-                usize::from(rect.width.saturating_sub(4)),
+        .title(Line::from(vec![
+            Span::styled(flags, theme.style(Role::Warning)),
+            Span::styled(
+                cut(&format!(" {} ", journal::title(journal)), room),
+                theme.style(Role::Title),
             ),
-            theme.style(Role::Title),
-        ))
+        ]))
         .title_bottom(Span::styled(
             format!("{position}{next}{close} close "),
             theme.style(Role::Dim),
@@ -1580,13 +1611,16 @@ fn draw_journal(
         .into_iter()
         .skip(start)
         .take(inner_height)
-        .map(|(kind, text)| {
+        .map(|(kind, mark, text)| {
             let role = match kind {
                 JKind::Entry => Role::Text,
                 JKind::Note => Role::Dim,
                 JKind::Trouble => Role::Warning,
             };
-            Line::from(Span::styled(text, theme.style(role)))
+            Line::from(vec![
+                Span::styled(mark, theme.style(Role::Dim)),
+                Span::styled(text, theme.style(role)),
+            ])
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), inner);

@@ -7,7 +7,8 @@
 
 use crate::text::{sanitize_line, sanitized_tail, single_quote};
 
-/// How many journal entries are asked for, and the most that are shown.
+/// How many journal entries are asked for, and the most lines that are shown. An entry may be
+/// several lines, so older entries can drop out.
 pub const JOURNAL_LINES: usize = 200;
 
 /// The longest line shown, in characters; a longer one is cut and ends in `…`.
@@ -98,16 +99,16 @@ pub fn journal_script(unit: &UnitName) -> String {
 /// What `journalctl` had to say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Journal {
-    /// The entries, oldest first.
+    /// The journal's lines, oldest first.
     Lines {
-        /// The newest entries, made safe for a terminal.
+        /// The newest lines, made safe for a terminal.
         lines: Vec<String>,
         /// Output was dropped or a line shortened.
         cut: bool,
         /// journalctl said this login does not see every message.
         partial: bool,
     },
-    /// Asked and answered: the unit has no entries.
+    /// Asked and answered: the unit has no lines.
     Empty,
     /// This login may not read the unit's messages.
     Denied,
@@ -119,6 +120,15 @@ pub enum Journal {
 pub fn permission_hint(stderr: &str) -> bool {
     stderr.contains("not seeing messages from other users")
         || stderr.contains("insufficient permissions")
+}
+
+/// Whether `stderr` is journalctl refusing outright, with no journal file opened.
+///
+/// Only this makes a **failed** query a permission matter. The hint and the warnings also come
+/// before a real failure, which must keep its own words.
+#[must_use]
+pub fn permission_refused(stderr: &str) -> bool {
+    stderr.contains("No journal files were opened due to insufficient permissions")
 }
 
 /// The line, safe and at most [`MAX_JOURNAL_LINE`] characters, and whether it was shortened.
@@ -283,6 +293,33 @@ mod tests {
                 false
             )
         );
+    }
+
+    #[test]
+    fn the_indent_is_capped() {
+        let out = format!("{}deep\n", " ".repeat(MAX_INDENT + 10));
+        assert_eq!(
+            lines(parse_journal(&out, "", false).unwrap()).0,
+            [format!("{}deep", " ".repeat(MAX_INDENT))]
+        );
+    }
+
+    /// systemd's two warnings come with entries and exit 0: partial, not denied.
+    #[test]
+    fn warnings_about_unopened_files_read_as_partial() {
+        for warning in [
+            "Warning: some journal files were not opened due to insufficient permissions.",
+            "Warning: journal has been rotated since unit was started and some journal files were \
+             not opened due to insufficient permissions, output may be incomplete.",
+        ] {
+            let (got, cut, partial) = lines(parse_journal("x\n", warning, false).unwrap());
+            assert_eq!((got, cut, partial), (vec!["x".to_owned()], false, true));
+            assert!(!permission_refused(warning), "{warning}");
+        }
+        assert!(permission_refused(
+            "No journal files were opened due to insufficient permissions."
+        ));
+        assert!(!permission_refused(HINT));
     }
 
     #[test]

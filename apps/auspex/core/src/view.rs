@@ -97,6 +97,8 @@ pub enum JournalState {
     NotProbed,
     /// The probe (or the target) failed: why.
     Unreachable(String),
+    /// ssh connected and the probe did not complete: the reason.
+    ProbeFailed(String),
     /// A Mac: no systemd, so no journal. Nothing is asked.
     Mac,
     /// The unit's name may not be sent to a shell: why. Nothing is asked.

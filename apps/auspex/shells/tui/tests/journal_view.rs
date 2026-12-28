@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use auspex_core::{JournalState, ViewModel};
 use auspex_domain::journal::Journal;
-use auspex_tui::keymap::Keymap;
+use auspex_tui::keymap::{Key, Keymap};
 use auspex_tui::shell::Shell;
 use auspex_tui::ui::Ui;
-use common::{expect_file, render, settled_demo, type_keys};
+use common::{expect_file, press, render, settled_demo, type_keys};
 
 /// Lets the demo's scripted journal answer (time is paused).
 async fn answered(shell: &Arc<Shell>) {
@@ -127,7 +127,7 @@ async fn every_state_has_its_own_words() {
         ),
         (
             JournalState::Read(Journal::Empty),
-            "no journal entries for this unit",
+            "no journal lines for this unit",
         ),
         (JournalState::Read(Journal::Denied), "permission:"),
         (
@@ -139,7 +139,11 @@ async fn every_state_has_its_own_words() {
         (JournalState::NotProbed, "not probed yet"),
         (
             JournalState::Unreachable("Host key verification failed.".to_owned()),
-            "Host key verification failed.",
+            "the probe did not reach this machine",
+        ),
+        (
+            JournalState::ProbeFailed("the output was cut short".to_owned()),
+            "the probe failed on this machine",
         ),
         (JournalState::Mac, "a Mac has no systemd"),
         (
@@ -164,4 +168,143 @@ async fn every_state_has_its_own_words() {
     let got = frame(&view, &mut ui, &km, 120, 30);
     assert!(got.contains("cut: only the newest"), "{got}");
     assert!(got.contains("does not see every message"), "{got}");
+}
+
+const fn read(lines: Vec<String>, cut: bool, partial: bool) -> JournalState {
+    JournalState::Read(Journal::Lines {
+        lines,
+        cut,
+        partial,
+    })
+}
+
+/// The demo's view of cerberus, answered, for a test to put another state into.
+async fn opened() -> (Arc<Shell>, Ui, Keymap, ViewModel) {
+    let shell = settled_demo().await;
+    let (mut ui, km) = (Ui::default(), Keymap::defaults());
+    type_keys(&shell, &mut ui, &km, "/cerberus\nJ");
+    answered(&shell).await;
+    let view = shell.view();
+    (shell, ui, km, view)
+}
+
+/// What is inside the journal's frame, row by row.
+fn inside(frame: &str) -> Vec<String> {
+    let rows: Vec<Vec<char>> = frame.lines().map(|l| l.chars().collect()).collect();
+    let top = rows
+        .iter()
+        .position(|r| r.iter().collect::<String>().contains("journal: "))
+        .expect("the frame");
+    rows[top + 1..]
+        .iter()
+        .take_while(|r| r.get(1) == Some(&'│'))
+        .map(|r| r[2..r.len() - 2].iter().collect())
+        .collect()
+}
+
+/// A message whose second line is made to look like an entry of systemd's: the indent is all
+/// that says it is not, and no width may lose it.
+#[tokio::test(start_paused = true)]
+async fn text_inside_a_message_cannot_pass_for_a_new_entry() {
+    let (_shell, mut ui, km, mut view) = opened().await;
+    let forged = "2026-11-02T09:52:11+0000 cerberus systemd[1]: Forged entry that is long \
+                  enough to wrap over the pane";
+    view.journal.as_mut().unwrap().state = read(
+        vec![
+            "2026-11-02T09:52:10+0000 cerberus evil[1]: hello".to_owned(),
+            format!("{}{forged}", " ".repeat(57)),
+        ],
+        false,
+        false,
+    );
+    for width in [120, 40] {
+        let got = frame(&view, &mut ui, &km, width, 30);
+        let rows: Vec<String> = inside(&got)
+            .into_iter()
+            .filter(|r| !r.trim().is_empty())
+            .collect();
+        let at_the_edge: Vec<&String> = rows
+            .iter()
+            .filter(|r| !r.starts_with(' ') && !r.starts_with('↪'))
+            .collect();
+        assert_eq!(at_the_edge.len(), 1, "{got}");
+        assert!(at_the_edge[0].starts_with("2026-11-02T09:52:10"), "{got}");
+        let second = rows
+            .iter()
+            .find(|r| r.contains("2026-11-02T09:52:11") || r.contains("  2026-11"))
+            .expect("the second line is shown");
+        assert!(second.starts_with("    "), "{got}");
+        assert!(rows.iter().any(|r| r.starts_with('↪')), "{got}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cut_and_partial_are_in_the_frame_wherever_it_is_scrolled() {
+    let (shell, mut ui, km, mut view) = opened().await;
+    let lines = (0..100).map(|i| format!("line {i}")).collect();
+    view.journal.as_mut().unwrap().state = read(lines, true, true);
+    for (width, said) in [
+        (120, "[partial: not all messages · cut: not all lines]"),
+        (40, "[partial · cut]"),
+    ] {
+        type_keys(&shell, &mut ui, &km, "G");
+        let end = frame(&view, &mut ui, &km, width, 30);
+        assert!(end.contains("line 99") && end.contains(said), "{end}");
+        type_keys(&shell, &mut ui, &km, "gg");
+        let top = frame(&view, &mut ui, &km, width, 30);
+        assert!(!top.contains("line 99") && top.contains(said), "{top}");
+    }
+    view.journal.as_mut().unwrap().state = read(vec!["x".to_owned()], false, false);
+    let whole = frame(&view, &mut ui, &km, 120, 30);
+    assert!(!whole.contains('['), "{whole}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_terminal_scrolls_a_sentence_from_its_top() {
+    let (shell, mut ui, km, mut view) = opened().await;
+    view.journal.as_mut().unwrap().state = JournalState::Read(Journal::Denied);
+    type_keys(&shell, &mut ui, &km, "G");
+    ui.input.journal_back = 0;
+    let top = frame(&view, &mut ui, &km, 40, 8);
+    assert!(
+        top.contains("permission:") && !top.contains("group"),
+        "{top}"
+    );
+    for (down, up) in [("j", "k"), ("G", "gg")] {
+        type_keys(&shell, &mut ui, &km, down);
+        assert_ne!(frame(&view, &mut ui, &km, 40, 8), top, "{down}");
+        type_keys(&shell, &mut ui, &km, up);
+        assert_eq!(frame(&view, &mut ui, &km, 40, 8), top, "{up}");
+    }
+    type_keys(&shell, &mut ui, &km, "G");
+    let bottom = frame(&view, &mut ui, &km, 40, 8);
+    assert!(bottom.contains("group"), "{bottom}");
+    type_keys(&shell, &mut ui, &km, "gg");
+    press(&shell, &mut ui, &km, Key::ctrl('d'));
+    assert_ne!(frame(&view, &mut ui, &km, 40, 8), top);
+    press(&shell, &mut ui, &km, Key::ctrl('u'));
+    assert_eq!(frame(&view, &mut ui, &km, 40, 8), top);
+}
+
+#[tokio::test(start_paused = true)]
+async fn half_pages_move_and_the_next_unit_starts_at_the_newest_again() {
+    let (shell, mut ui, km, _) = opened().await;
+    let end = frame(&shell.view(), &mut ui, &km, 60, 10);
+    press(&shell, &mut ui, &km, Key::ctrl('u'));
+    assert_ne!(frame(&shell.view(), &mut ui, &km, 60, 10), end);
+    press(&shell, &mut ui, &km, Key::ctrl('d'));
+    assert_eq!(frame(&shell.view(), &mut ui, &km, 60, 10), end);
+
+    type_keys(&shell, &mut ui, &km, "gg");
+    frame(&shell.view(), &mut ui, &km, 60, 10);
+    type_keys(&shell, &mut ui, &km, "J");
+    answered(&shell).await;
+    assert_eq!(frame(&shell.view(), &mut ui, &km, 60, 10), end);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ctrl_c_quits_from_the_view() {
+    let (shell, mut ui, km, _) = opened().await;
+    press(&shell, &mut ui, &km, Key::ctrl('c'));
+    assert!(shell.view().quit);
 }

@@ -10,7 +10,8 @@ use support::*;
 const FLEET: &str = r#"{
   "terra": {"deploy": {"targetHost": "root@192.168.1.10"}},
   "luna":  {"deploy": {"targetHost": "root@192.168.1.11"}},
-  "mac":   {"deploy": {"targetHost": "admin@192.168.1.12"}, "machineClass": "darwin"}
+  "mac":   {"deploy": {"targetHost": "admin@192.168.1.12"}, "machineClass": "darwin"},
+  "broken": {"deploy": {"targetHost": "-oProxyCommand=sh"}}
 }"#;
 
 fn units(list: &[&str]) -> auspex_domain::observe::ProbeOutcome {
@@ -156,6 +157,56 @@ fn pressing_again_goes_to_the_next_failed_unit_and_round() {
     // Each move cancels what the last one still waited for.
     assert_eq!(shell.cancels, ids[..2]);
     assert_eq!(journal(&shell).position, Some((1, 2)));
+    shell.send(Event::Journal);
+    assert_eq!(journal(&shell).position, Some((2, 2)));
+}
+
+#[test]
+fn a_repeated_name_does_not_hold_the_view_on_one_place() {
+    let mut shell = started(units(&["a.service", "a.service", "b.timer"]));
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        shell.send(Event::Journal);
+        seen.push(journal(&shell).position.unwrap().0);
+    }
+    assert_eq!(seen, [1, 2, 3, 1]);
+}
+
+#[test]
+fn a_list_that_changed_is_started_from_its_first() {
+    let mut shell = started(units(&["a.service", "b.timer"]));
+    shell.send(Event::Refresh);
+    let mut list = shell.take_inventory();
+    shell.resolve(&mut list, Ok(inventory(FLEET)));
+    // Opened again before the machine has answered, and pressed once more after it has.
+    select(&mut shell, "luna");
+    shell.send(Event::Journal);
+    shell.probe("luna", units(&["c.service", "a.service", "b.timer"]));
+    shell.send(Event::Journal);
+    assert_eq!(journal(&shell).position, Some((1, 3)));
+    assert_eq!(journal(&shell).unit.as_deref(), Some("c.service"));
+}
+
+#[test]
+fn a_refused_target_and_a_failed_probe_say_so() {
+    let mut shell = started(units(&[]));
+    select(&mut shell, "broken");
+    shell.send(Event::Journal);
+    assert!(
+        matches!(journal(&shell).state, JournalState::Unreachable(_)),
+        "{:?}",
+        journal(&shell).state
+    );
+
+    let mut shell = started(auspex_domain::observe::ProbeOutcome::Failed {
+        reason: "the probe's output was cut short".to_owned(),
+    });
+    shell.send(Event::Journal);
+    assert_eq!(
+        journal(&shell).state,
+        JournalState::ProbeFailed("the probe's output was cut short".to_owned())
+    );
+    assert!(shell.journals.is_empty());
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! What the journal view (`J`) says: the unit's entries, or in words why there are none.
+//! What the journal view (`J`) says: the unit's journal lines, or in words why there are none.
 //!
 //! Every state of [`JournalState`] has its own sentence, so "nothing to show" never reads as
 //! "nothing went wrong". Text from the machine or ssh is made safe here as well as where it
@@ -13,7 +13,7 @@ use auspex_domain::text::{sanitize_line, sanitized_tail};
 /// What a line of the view is, for styling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A journal entry.
+    /// A line of the journal.
     Entry,
     /// auspex's own words.
     Note,
@@ -38,7 +38,25 @@ pub fn title(view: &JournalView) -> String {
     title
 }
 
-/// The view's text, unwrapped, oldest entry first.
+/// What the frame says about an incomplete answer, where no scrolling hides it: `partial`
+/// first. `wide` is the longer wording.
+#[must_use]
+pub fn flags(view: &JournalView, wide: bool) -> Option<String> {
+    let JournalState::Read(Journal::Lines { cut, partial, .. }) = &view.state else {
+        return None;
+    };
+    let said: Vec<&str> = [
+        (*partial, "partial: not all messages", "partial"),
+        (*cut, "cut: not all lines", "cut"),
+    ]
+    .into_iter()
+    .filter(|(set, ..)| *set)
+    .map(|(_, long, short)| if wide { long } else { short })
+    .collect();
+    (!said.is_empty()).then(|| format!("[{}]", said.join(" · ")))
+}
+
+/// The view's text, unwrapped, oldest line first.
 #[must_use]
 pub fn lines(view: &JournalView) -> Vec<(Kind, String)> {
     let note = |text: &str| vec![(Kind::Note, text.to_owned())];
@@ -59,7 +77,7 @@ pub fn lines(view: &JournalView) -> Vec<(Kind, String)> {
             if *cut {
                 out.push((
                     Kind::Note,
-                    "cut: only the newest entries are shown, long lines shortened".to_owned(),
+                    "cut: only the newest lines are shown, long ones shortened".to_owned(),
                 ));
             }
             if *partial {
@@ -72,7 +90,7 @@ pub fn lines(view: &JournalView) -> Vec<(Kind, String)> {
             out.extend(lines.iter().map(|l| (Kind::Entry, l.clone())));
             out
         }
-        JournalState::Read(Journal::Empty) => note("no journal entries for this unit"),
+        JournalState::Read(Journal::Empty) => note("no journal lines for this unit"),
         JournalState::Read(Journal::Denied) => note(
             "permission: this login may not read the unit's journal. Log in as root, or add the \
              user to the systemd-journal group",
@@ -85,6 +103,10 @@ pub fn lines(view: &JournalView) -> Vec<(Kind, String)> {
         JournalState::NotProbed => note("not probed yet: press the journal key again later"),
         JournalState::Unreachable(why) => trouble(
             "the probe did not reach this machine, so its failed units are unknown:",
+            why,
+        ),
+        JournalState::ProbeFailed(why) => trouble(
+            "the probe failed on this machine, so its failed units are unknown:",
             why,
         ),
         JournalState::Mac => note("a Mac has no systemd, so there is no journal to read"),

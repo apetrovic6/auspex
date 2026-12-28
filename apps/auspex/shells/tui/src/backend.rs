@@ -702,6 +702,15 @@ impl Real {
             .map(|p| (self.kubectl.clone(), p.clone()))
     }
 
+    /// These adapters with `ssh` and its control directory as given: for this crate's tests of
+    /// how long a journal query may take.
+    #[cfg(test)]
+    pub(crate) fn with_ssh(mut self, ssh: OsString, control_dir: &std::path::Path) -> Self {
+        self.ssh = ssh;
+        self.control_dir = ControlDir::prepare(control_dir).map_err(|e| e.0);
+        self
+    }
+
     /// These adapters with `kubectl` and the kubeconfig as given: for the shell's own tests, which
     /// run `U` against a fake `kubectl`.
     #[must_use]

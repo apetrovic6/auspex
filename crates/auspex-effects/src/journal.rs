@@ -11,7 +11,9 @@
 use std::ffi::OsString;
 
 use auspex_domain::fleet::Target;
-use auspex_domain::journal::{Journal, UnitName, journal_script, parse_journal, permission_hint};
+use auspex_domain::journal::{
+    Journal, UnitName, journal_script, parse_journal, permission_refused,
+};
 use auspex_domain::observe::ProbeOutcome;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +23,7 @@ use crate::process::{End, Limits, OnExit, describe_status, run_tail, spawn_error
 use crate::ssh::{ProbeParams, SshStartError, connect, probe_argv};
 use crate::text::{lossy, reason};
 
-/// How much of stdout's end is kept: 256 KiB, over 1 KiB for each of the 200 entries.
+/// How much of stdout's end is kept: 256 KiB, over 1 KiB for each of the 200 lines.
 pub const STDOUT_CAP: usize = 256 * 1024;
 
 /// How much of stderr's tail is kept.
@@ -30,7 +32,7 @@ pub const STDERR_CAP: usize = 16 * 1024;
 /// The journal, or one line saying why it could not be read.
 pub type JournalAnswer = Result<Journal, String>;
 
-/// The newest entries of `unit` on `target`. Serves the core's `Effect::Journal`.
+/// The newest lines of `unit`'s journal on `target`. Serves the core's `Effect::Journal`.
 ///
 /// # Errors
 ///
@@ -104,7 +106,7 @@ pub async fn unit_journal(
         End::Overflow => Err(format!("{WHAT} printed too much")),
         End::Exited(status) if !status.success() => {
             // 255 is ssh's own failure, whatever its stderr says.
-            if status.code() != Some(255) && permission_hint(&stderr) {
+            if status.code() != Some(255) && permission_refused(&stderr) {
                 Ok(Journal::Denied)
             } else {
                 Err(with_stderr(format!(

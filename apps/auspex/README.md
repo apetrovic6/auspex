@@ -777,24 +777,30 @@ a `forge error` row and sends nothing to it.
 
 `J` (action `journal`, remappable) opens the journal of the selected machine's first failed unit;
 pressed again it goes to the next one, round to the first. `q` or `Esc` closes the view. It opens
-on the newest entry and the scroll keys move it (`k`/`j`, `Ctrl-u`/`Ctrl-d`, `gg`/`G`); every
-other key does nothing until it is closed. It is read-only and needs no act mode.
+on the newest line and the scroll keys move it (`k`/`j`, `Ctrl-u`/`Ctrl-d`, `gg`/`G`); every
+other key does nothing until it is closed. It is read-only and needs no act mode. A line too wide
+for the pane wraps under its own indent, and every row it continues on is marked `↪`, so text
+inside a message cannot pass for a new line of the journal.
 
 The query runs only while you ask for it, never at a refresh, over the probe's ssh (same control
 master, same approval phase), with `journalctl --no-pager --output=short-iso --lines=200
---unit='<name>'` on stdin to `/bin/sh -s`. It is bounded: 200 entries, the newest 256 KiB of
-output, 1000 characters a line (the view says when something was cut) and 60 seconds. Closing the
-view, moving to another unit or a refresh cancels it and kills its ssh.
+--unit='<name>'` on stdin to `/bin/sh -s`. It is bounded: 200 lines (an entry
+may be several, so fewer entries can show), the newest 256 KiB of output, 1000 characters a line
+and 60 seconds. The frame says `cut` when something was left out and `partial` when journalctl
+says this login does not see every message. Closing the view, moving to another unit or a refresh
+cancels the query and kills its ssh. So does the refresh of the one machine after an update of it,
+which closes its view.
 
 The unit's name is the machine's own word and goes back into a shell, so only a name in systemd's
 characters (`A-Z a-z 0-9 : _ . \ @ -`) with a unit type's suffix, at most 255 bytes, is sent;
 anything else, a leading `-` included (so the root `-.mount` and `-.slice` cannot be read), is
 refused and no ssh is started.
 
-The view says which of these it is: loading; the entries; no entries; no failed unit; the failed
-units could not be read; not probed yet; unreachable; a Mac (no systemd, nothing is asked); this
-login may not read the journal (journalctl's "not seeing messages from other users": log in as
-root or join `systemd-journal`); or what else failed.
+The view says which of these it is: loading; the lines; no lines; no failed unit; the failed
+units could not be read; not probed yet; unreachable; the probe failed; a Mac (no systemd,
+nothing is asked); this login may not read the journal (journalctl opened no file for lack of
+permission, or printed only its "not seeing messages from other users" hint: log in as root or
+join `systemd-journal`); or what else failed.
 
 ## Package preview
 
