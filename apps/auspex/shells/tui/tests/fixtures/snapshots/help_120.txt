@@ -1,22 +1,25 @@
-┌ machines (18) ────────────────┌ help ────────────────────────────────────────────────┐───────────────────────────────┐
-│›✓    alfrost              in s│j down        down (count: 5j)                        │                               │
-│ ✓    callisto             in s│k up          up (count: 5k)                          │                               │
-│ ✓⚠   cerberus             in s│ctrl-d        half a page down                        │                               │
-│ ↑    cypramundi           upda│ctrl-u        half a page up                          │tory deploy.targetHost)        │
-│ ?    deimos               not │gg home       first row (5gg: row 5)                  │er                             │
-│ ✓    europa               in s│G end         last row (5G: row 5)                    │                               │
-│ ✓⟳   ganymede             in s│/             search names                            │lfrost-25.11.20261101.6a2f1c0  │
-│ ✓    genetor              in s│n             next match                              │lfrost-25.11.20261101.6a2f1c0  │
-│ ✓    io                   in s│N             previous match                          │                               │
-│ ↑◆   luna                 upda│enter tab     machine detail (narrow)                 │                               │
-│ ✗⚠   mars                 unre│L             log tab: action output (Tab: notes)     │                               │
-│ ✓    mechanicus-forge-wo… in s│d             package diff (q closes)                 │                               │
-│ ✓    phobos               in s│R             CI runners tab (q closes)               │                               │
-│ ↑◆   sol                  upda│A             toggle act mode (asks first)            │sed, 128.3 GiB free            │
-│ ✓⚠   terra                in s│u             update the machine (act mode)           │                               │
-│ ✓    titan                in s│U             update all that are pending (act mode)  │eus)                           │
-│ ✗    triton               unre│b             build its pending system here           │ee (prometheus)                │
-│ !    vulcan               eval│s             ssh to the machine (act mode)           │                               │
+┌ machines (18) ─────────────────────────────────────┐┌ alfrost ───────────────────────────────────────────────────────┐
+│›✓    alfrost              in sync                  ││badges    ✓ in sync                                             │
+│ ✓    callisto             in s┌ help ────────────────────────────────────────────────┐                               │
+│ ✓⚠   cerberus             in s│j down        down (count: 5j)                        │                               │
+│ ↑    cypramundi           upda│k up          up (count: 5k)                          │tory deploy.targetHost)        │
+│ ?    deimos               not │ctrl-d        half a page down                        │er                             │
+│ ✓    europa               in s│ctrl-u        half a page up                          │                               │
+│ ✓⟳   ganymede             in s│gg home       first row (5gg: row 5)                  │lfrost-25.11.20261101.6a2f1c0  │
+│ ✓    genetor              in s│G end         last row (5G: row 5)                    │lfrost-25.11.20261101.6a2f1c0  │
+│ ✓    io                   in s│/             search names                            │                               │
+│ ↑◆   luna                 upda│n             next match                              │                               │
+│ ✗⚠   mars                 unre│N             previous match                          │                               │
+│ ✓    mechanicus-forge-wo… in s│enter tab     machine detail (narrow)                 │                               │
+│ ✓    phobos               in s│L             log tab: action output (Tab: notes)     │                               │
+│ ↑◆   sol                  upda│d             package diff (q closes)                 │sed, 128.3 GiB free            │
+│ ✓⚠   terra                in s│R             CI runners tab (q closes)               │                               │
+│ ✓    titan                in s│J             failed unit's journal (again: next)     │eus)                           │
+│ ✗    triton               unre│A             toggle act mode (asks first)            │ee (prometheus)                │
+│ !    vulcan               eval│u             update the machine (act mode)           │                               │
+│                               │U             update all that are pending (act mode)  │                               │
+│                               │b             build its pending system here           │                               │
+│                               │s             ssh to the machine (act mode)           │                               │
 │                               │f             freeze the machine (asks to unfreeze)   │                               │
 │                               │r             scan again                              │                               │
 │                               │:             command (:q, :refresh)                  │                               │
@@ -24,17 +27,14 @@
 │                               │q esc ctrl-c  quit                                    │                               │
 │                               │:q            quit                                    │                               │
 │                               │:refresh      scan again                              │                               │
-│                               │⠋ checking                                            │                               │
-│                               │⠋ evaluating                                          │                               │
-│                               │✓ in sync                                             │                               │
-│                               │↑ update pending                                      │                               │
-│                               │◆ cached                                              │                               │
-│                               │⚠ failed units / alerts                               │                               │
-│                               │⟳ reboot needed                                       │                               │
-│                               │? not installed                                       │                               │
-│                               │✗ unreachable                                         │                               │
-│                               │! eval error                                          │                               │
+│                               │⠋ checking                ⠋ evaluating                │                               │
+│                               │✓ in sync                 ↑ update pending            │                               │
+│                               │◆ cached                  ⚠ failed units / alerts     │                               │
+│                               │⟳ reboot needed           ? not installed             │                               │
+│                               │✗ unreachable             ! eval error                │                               │
 │                               │❄ frozen                                              │                               │
-└───────────────────────────────└──────────────────────────────────────────────────────┘───────────────────────────────┘
+│                               └──────────────────────────────────────────────────────┘                               │
+│                                                    ││                                                                │
+└────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

@@ -358,7 +358,7 @@ Acceptance:
 ### Step 3: Health
 
 - **Full probe** per class, plus Alertmanager alerts.
-- **Badges `⚠` and `⟳`.** `j` opens a failed unit's journal; `R` reboots after typed
+- **Badges `⚠` and `⟳`.** `J` opens a failed unit's journal; `R` reboots after typed
   confirmation.
 - **"N commits behind",** and how many of those commits touch files that machine imports.
 - **The Forgejo CI badge.**
@@ -378,7 +378,7 @@ Acceptance:
     (`token_file`), never inline.
 
 Acceptance:
-- [ ] A unit forced to fail shows `⚠`, and its journal opens with `j`.
+- [ ] A unit forced to fail shows `⚠`, and its journal opens with `J`.
 - [ ] genetor probes without errors (no systemd fields).
 - [ ] The runners view lists every runner on both forges with its online/busy state and
   current job. Stopping one runner's unit turns its row red within one refresh.

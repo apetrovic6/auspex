@@ -154,6 +154,20 @@ pub fn shell_quote(word: &str) -> String {
     if safe {
         return word.to_owned();
     }
+    single_quote(word)
+}
+
+/// `word` in single quotes, always: each single quote inside written `'\''`. For a value that
+/// is written into a script, where "it looks safe" is not a reason to leave it bare.
+///
+/// ```
+/// use auspex_domain::text::single_quote;
+///
+/// assert_eq!(single_quote("a.service"), "'a.service'");
+/// assert_eq!(single_quote("it's"), r"'it'\''s'");
+/// ```
+#[must_use]
+pub fn single_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 

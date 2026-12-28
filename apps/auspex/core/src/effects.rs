@@ -31,6 +31,7 @@ use auspex_domain::ci::{CiStatus, HeadFacts};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::EvalOutcome;
 use auspex_domain::fleet::{Machine, MachineClass, Target};
+use auspex_domain::journal::{Journal, UnitName};
 use auspex_domain::observe::{ProbeOutcome, PromSample, StorePath};
 use auspex_domain::preflight::TreeState;
 use auspex_domain::runners::ForgeAnswer;
@@ -354,6 +355,31 @@ pub struct PendingClosureRequest {
 
 impl Operation for PendingClosureRequest {
     type Output = ClosureAnswer;
+}
+
+/// The newest journal entries of a failed unit, read over ssh ([`auspex_domain::journal`]).
+/// Asked only when the operator opens the view (`J`), and cancelled with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The refresh it belongs to.
+    pub generation: Generation,
+    /// The machine, for logging.
+    pub machine: String,
+    /// The resolved, already-validated target the probe used.
+    pub target: Target,
+    /// The unit, already validated: the only form in which its name reaches a shell.
+    pub unit: UnitName,
+    /// The bound on the whole request, approval phase included.
+    pub timeout_seconds: u64,
+}
+
+/// The journal, or why it could not be read.
+pub type JournalAnswer = Result<Journal, String>;
+
+impl Operation for JournalRequest {
+    type Output = JournalAnswer;
 }
 
 /// Resolve hostname targets to addresses, for the shared-IP lint. Targets that are already
@@ -921,6 +947,8 @@ pub enum Effect {
     DeployedClosure(DeployedClosureRequest),
     /// [`PendingClosureRequest`].
     PendingClosure(PendingClosureRequest),
+    /// [`JournalRequest`]: a failed unit's journal.
+    Journal(JournalRequest),
     /// [`PreflightRequest`]: the checks before an update.
     Preflight(PreflightRequest),
     /// [`CancelRequest`].

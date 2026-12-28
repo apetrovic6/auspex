@@ -12,6 +12,7 @@
 //! - [`handoff`]: `s`, lending the terminal to ssh and taking it back.
 //! - [`panics`]: what a panic does by where it happens, and the answer a panicked task still gives.
 //! - [`packages`]: the package preview as text, for the detail panel and the `d` view.
+//! - [`journal`]: the `J` view as text.
 //! - [`headless`]: `--plain` and `--json`.
 //! - [`app`]: putting it together, signals included.
 //!
@@ -26,6 +27,7 @@ pub mod demo;
 pub mod handoff;
 pub mod headless;
 pub mod input;
+pub mod journal;
 pub mod keymap;
 pub mod log;
 pub mod output;

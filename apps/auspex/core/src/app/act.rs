@@ -1199,6 +1199,8 @@ pub(super) fn refresh_machine(model: &mut Model, name: &str) -> Vec<Command<Effe
         | Pending::EvalOne(n) => n == name,
         _ => false,
     });
+    // As for the diff below: the failed units it was chosen from are about to be read again.
+    commands.extend(super::journal::close_for(model, name));
     let fleet_eval_out = model.outstanding.values().any(|p| *p == Pending::Eval);
     let Some(row) = model.row_mut(name) else {
         return commands;

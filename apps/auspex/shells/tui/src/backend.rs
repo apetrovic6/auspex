@@ -12,9 +12,10 @@ use std::time::{Duration, SystemTime};
 use auspex_core::effects::{
     ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest, CacheRequest,
     ClosureAnswer, DeployedClosureRequest, EvalRequest, ForgeHeadAnswer, ForgeHeadRequest,
-    ForgeStatusAnswer, ForgeStatusRequest, InventoryAnswer, InventoryRequest, KubeAnswer, KubeOp,
-    KubeReply, KubeRequest, PendingClosureRequest, PreflightAnswer, PreflightRequest, ProbeRequest,
-    PrometheusAnswer, PrometheusRequest, ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
+    ForgeStatusAnswer, ForgeStatusRequest, InventoryAnswer, InventoryRequest, JournalAnswer,
+    JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest, PendingClosureRequest,
+    PreflightAnswer, PreflightRequest, ProbeRequest, PrometheusAnswer, PrometheusRequest,
+    ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
 };
 use auspex_domain::fleet::ConnectTimeout;
 use auspex_domain::observe::ProbeOutcome;
@@ -30,7 +31,7 @@ use auspex_effects::kube::{self, KubeParams};
 use auspex_effects::nix::{self, EvalItem, EvalMachine, EvalParams, FlakeRef};
 use auspex_effects::ssh::{self, ControlDir, ProbeParams};
 use auspex_effects::{
-    CancellationToken, Cancelled, act, alertmanager, dns, narinfo, preflight, prometheus,
+    CancellationToken, Cancelled, act, alertmanager, dns, journal, narinfo, preflight, prometheus,
     runners as forge_runners,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -280,6 +281,23 @@ impl Backend {
         match self {
             Self::Real(r) => r.pending_closure(op, cancel).await,
             Self::Demo(d) => d.pending_closure(op, cancel).await,
+        }
+    }
+
+    /// `Effect::Journal`: a failed unit's journal.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn journal(
+        &self,
+        op: &JournalRequest,
+        cancel: &CancellationToken,
+        on_approval: &(dyn Fn(bool) + Sync),
+    ) -> Result<JournalAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.journal(op, cancel, on_approval).await,
+            Self::Demo(d) => d.journal(op, cancel).await,
         }
     }
 
@@ -684,6 +702,15 @@ impl Real {
             .map(|p| (self.kubectl.clone(), p.clone()))
     }
 
+    /// These adapters with `ssh` and its control directory as given: for this crate's tests of
+    /// how long a journal query may take.
+    #[cfg(test)]
+    pub(crate) fn with_ssh(mut self, ssh: OsString, control_dir: &std::path::Path) -> Self {
+        self.ssh = ssh;
+        self.control_dir = ControlDir::prepare(control_dir).map_err(|e| e.0);
+        self
+    }
+
     /// These adapters with `kubectl` and the kubeconfig as given: for the shell's own tests, which
     /// run `U` against a fake `kubectl`.
     #[must_use]
@@ -980,6 +1007,27 @@ impl Real {
         params.on_approval = Some(on_approval);
         params.deadline = Duration::from_secs(op.timeout_seconds);
         closure::deployed(&op.target, &params, cancel).await
+    }
+
+    async fn journal(
+        &self,
+        op: &JournalRequest,
+        cancel: &CancellationToken,
+        on_approval: &(dyn Fn(bool) + Sync),
+    ) -> Result<JournalAnswer, Cancelled> {
+        let control_dir = match &self.control_dir {
+            Ok(d) => d,
+            Err(why) => return Ok(Err(format!("cannot read the journal: {why}"))),
+        };
+        // As for the deployed closure: the probe's ssh, so a warm master is reused.
+        let mut params = ProbeParams::new(control_dir);
+        params.ssh_program = &self.ssh;
+        params.connect_timeout = self.connect_timeout;
+        params.control_persist = self.control_persist;
+        params.approval_deadline = self.approval_deadline;
+        params.on_approval = Some(on_approval);
+        params.deadline = Duration::from_secs(op.timeout_seconds);
+        journal::unit_journal(&op.target, &op.unit, &params, cancel).await
     }
 
     async fn pending_closure(

@@ -15,6 +15,7 @@
 //! - Acting: [`Event::ToggleAct`], [`Event::UpdateSelected`] and [`Event::BuildSelected`] (with the
 //!   question each asks, and [`Event::ConfirmAnswer`]) end in one [`effects::ActionRequest`]; see
 //!   `app/act.rs` for what the core guarantees before it asks the shell to run anything.
+//! - The journal of a failed unit: [`Event::Journal`], see `app/journal.rs`.
 //! - Freezing: [`Event::ToggleFreeze`] (`f`) keeps a machine out of every update; see
 //!   `app/freeze.rs` for the two sources of a freeze and what "unknown" does.
 //!
@@ -30,8 +31,9 @@ pub mod view;
 
 pub use app::{
     ALERTMANAGER_TIMED_OUT, Auspex, CACHE_LOOKUP_FAILED, CI_CHECKING, CI_TIMED_OUT, EVAL_MISSING,
-    EVAL_TIMED_OUT, Event, INVENTORY_TIMED_OUT, Model, PENDING_SYSTEM_MISMATCH, PREVIEW_NO_SLOT,
-    PREVIEW_TIMED_OUT, PROBE_TIMED_OUT, PROMETHEUS_TIMED_OUT, RUNNERS_TIMED_OUT, SYSTEM_CHANGED,
+    EVAL_TIMED_OUT, Event, INVENTORY_TIMED_OUT, JOURNAL_TIMEOUT_SECONDS, Model,
+    PENDING_SYSTEM_MISMATCH, PREVIEW_NO_SLOT, PREVIEW_TIMED_OUT, PROBE_TIMED_OUT,
+    PROMETHEUS_TIMED_OUT, RUNNERS_TIMED_OUT, SYSTEM_CHANGED,
 };
 pub use auspex_domain::report::{FleetError, FleetErrorKind};
 pub use config::{
@@ -42,11 +44,11 @@ pub use crux_core::Core;
 pub use effects::{
     ActionEnd, ActionKind, ActionRequest, ActionResult, AwaitAnswer, AwaitRequest, Effect,
     ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, Generation,
-    KubeAnswer, KubeOp, KubeReply, KubeRequest, LogOp, LogRequest, PreflightAnswer,
-    PreflightRequest, RequestId, RunnersRequest, ShellEnd, ShellRequest,
+    JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest, LogOp, LogRequest,
+    PreflightAnswer, PreflightRequest, RequestId, RunnersRequest, ShellEnd, ShellRequest,
 };
 pub use view::{
-    ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView, Mode, Phase, RefreshView,
-    RollMachineView, RollState, RollStatus, RollView, SearchView, SourceStatus, TypedView,
-    ViewModel,
+    ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView, JournalState, JournalView,
+    Mode, Phase, RefreshView, RollMachineView, RollState, RollStatus, RollView, SearchView,
+    SourceStatus, TypedView, ViewModel,
 };

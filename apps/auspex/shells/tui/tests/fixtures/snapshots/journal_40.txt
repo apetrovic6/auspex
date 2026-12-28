@@ -1,0 +1,30 @@
+┌ machines (18) ───────────────────────┐
+│┌ journal: cerberus forgejo-runner…──┐│
+││↪ forgejo-runner[2210]: level=info  ││
+││↪ msg="Starting runner daemon"      ││
+││2026-11-02T03:14:07+0000 cerberus   ││
+││↪ forgejo-runner[2210]: level=info  ││
+││↪ msg="runner: cerberus, declare    ││
+││↪ successfully"                     ││
+││2026-11-02T09:51:40+0000 cerberus   ││
+││↪ forgejo-runner[2210]: level=error ││
+││↪ msg="failed to fetch task"        ││
+││↪ error="unavailable: 502 Bad       ││
+││↪ Gateway"                          ││
+││2026-11-02T09:52:10+0000 cerberus   ││
+││↪ forgejo-runner[2210]: Error:      ││
+││↪ cannot ping the Forgejo instance  ││
+││↪ server                            ││
+││2026-11-02T09:52:10+0000 cerberus   ││
+││↪ systemd[1]:                       ││
+││↪ forgejo-runner.service: Main      ││
+││↪ process exited, code=exited,      ││
+││↪ status=1/FAILURE                  ││
+││2026-11-02T09:52:10+0000 cerberus   ││
+││↪ systemd[1]:                       ││
+││↪ forgejo-runner.service: Failed    ││
+││↪ with result 'exit-code'.          ││
+│└ 5–28/28 q/esc close ───────────────┘│
+└──────────────────────────────────────┘
+fleet demo:omnissiah
+OBSERVE │ settled │ 0 pending │ prom: o…

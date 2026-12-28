@@ -909,3 +909,47 @@ fn an_update_is_refused_while_another_auspex_holds_the_lock() {
     s.send(Event::BuildSelected);
     assert_eq!(s.lock_requests.len(), 1, "no second request for a build");
 }
+
+/// The refresh of one machine after its update drops the journal view over it, as it drops the
+/// package diff; a view over another machine stays.
+#[test]
+fn the_refresh_after_an_update_closes_that_machines_journal() {
+    for (watched, closes) in [("luna", true), ("sol", false)] {
+        let mut s = settled(config());
+        act_on(&mut s);
+        let mut req = update(&mut s);
+        s.send(Event::Search(watched.to_owned()));
+        s.send(Event::Journal);
+        assert!(s.view().journal.is_some());
+        s.resolve(&mut req, end(ActionResult::Succeeded, Some(0)));
+        assert_eq!(s.view().journal.is_none(), closes, "{watched}");
+    }
+}
+
+/// The same with a query still out: it is cancelled.
+#[test]
+fn the_refresh_after_an_update_cancels_the_journal_query() {
+    let mut s = settled(config());
+    s.send(Event::Refresh);
+    let mut list = s.take_inventory();
+    s.resolve(&mut list, Ok(inventory(THREE)));
+    s.probe(
+        "luna",
+        support::observed_failed_unit(&old("luna"), "a.service"),
+    );
+    let mut eval = s.take_eval();
+    for m in ["luna", "sol", "terra"] {
+        s.eval_item(&mut eval, m, evaluated(m, &new(m)));
+    }
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    for m in ["sol", "terra"] {
+        s.probe(m, observed(&old(m), ""));
+    }
+    act_on(&mut s);
+    let mut req = update(&mut s);
+    s.send(Event::Journal);
+    let id = s.journals.last().expect("asked").operation.id;
+    s.resolve(&mut req, end(ActionResult::Succeeded, Some(0)));
+    assert!(s.cancels.contains(&id));
+    assert!(s.view().journal.is_none());
+}

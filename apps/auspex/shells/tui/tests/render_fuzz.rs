@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use auspex_core::ViewModel;
+use auspex_core::{JournalState, JournalView, ViewModel};
+use auspex_domain::journal::Journal;
 use auspex_tui::input::Prompt;
 use auspex_tui::keymap::Keymap;
 use auspex_tui::ui::{Ui, wrap};
@@ -152,9 +153,12 @@ enum State {
     Command,
     Log,
     Message,
+    Journal,
+    JournalScrolled,
+    JournalSentence,
 }
 
-const STATES: [State; 7] = [
+const STATES: [State; 10] = [
     State::List,
     State::Detail,
     State::Help,
@@ -162,14 +166,45 @@ const STATES: [State; 7] = [
     State::Command,
     State::Log,
     State::Message,
+    State::Journal,
+    State::JournalScrolled,
+    State::JournalSentence,
 ];
+
+/// The journal view over text that no sanitiser has seen.
+fn journal(state: State) -> Option<JournalView> {
+    let long = long_word();
+    let state = match state {
+        State::Journal | State::JournalScrolled => JournalState::Read(Journal::Lines {
+            lines: NASTY
+                .iter()
+                .flat_map(|n| {
+                    [
+                        format!("{n} {long}"),
+                        format!("{}{n} {n} {n}", " ".repeat(60)),
+                    ]
+                })
+                .collect(),
+            cut: true,
+            partial: true,
+        }),
+        State::JournalSentence => JournalState::Failed(format!("{} {long}", NASTY.join("\n"))),
+        _ => return None,
+    };
+    Some(JournalView {
+        machine: NASTY[0].to_owned(),
+        unit: Some(long_word()),
+        position: Some((1, 2)),
+        state,
+    })
+}
 
 fn ui_for(state: State) -> (Ui, bool) {
     let mut ui = Ui::default();
     let text = format!("{} {}", NASTY.join(""), long_word());
     let mut help = false;
     match state {
-        State::List => {}
+        State::List | State::Journal | State::JournalSentence => {}
         State::Detail => ui.input.detail_open = true,
         State::Help => help = true,
         State::Search => {
@@ -181,6 +216,7 @@ fn ui_for(state: State) -> (Ui, bool) {
         State::Command => ui.input.prompt = Some(Prompt::Command { input: text }),
         State::Log => ui.input.log_open = true,
         State::Message => ui.input.message = Some(text),
+        State::JournalScrolled => ui.input.journal_back = usize::MAX,
     }
     (ui, help)
 }
@@ -234,6 +270,7 @@ async fn every_view_at_every_size_draws_and_returns() {
                 let (mut ui, help) = ui_for(state);
                 let mut v = view.clone();
                 v.help_open = help;
+                v.journal = journal(state);
                 // A spinner frame other than 0, so the pending glyphs are drawn too.
                 ui.frame = u64::from(w) * 3;
                 let _ = render(&v, &mut ui, &km, &log, w, h);

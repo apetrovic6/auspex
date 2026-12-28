@@ -21,14 +21,15 @@ use std::time::Duration;
 
 use auspex_core::effects::{
     AlertsAnswer, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest,
-    InventoryAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
-    PrometheusRequest, ResolveRequest,
+    InventoryAnswer, JournalAnswer, JournalRequest, PendingClosureRequest, PreflightAnswer,
+    ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
 };
 use auspex_core::{AlertmanagerConfig, Config, DiffConfig, FreezeConfig, PrometheusConfig};
 use auspex_domain::alerts::{Alert, FiredAlert};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::{EvalFailure, EvalOutcome, EvalSuccess};
 use auspex_domain::fleet::parse_inventory;
+use auspex_domain::journal::{Journal, parse_journal};
 use auspex_domain::observe::{
     DiskUsage, Load, Memory, ProbeExit, ProbeOutcome, PromSample, StorePath, parse_probe,
 };
@@ -347,6 +348,17 @@ fn outcome(s: &Script) -> EvalOutcome {
     })
 }
 
+/// What the demo's failed unit logged.
+const CERBERUS_JOURNAL: &[&str] = &[
+    "2026-11-02T03:14:05+0000 cerberus systemd[1]: Started Forgejo Actions runner.",
+    "2026-11-02T03:14:06+0000 cerberus forgejo-runner[2210]: level=info msg=\"Starting runner daemon\"",
+    "2026-11-02T03:14:07+0000 cerberus forgejo-runner[2210]: level=info msg=\"runner: cerberus, declare successfully\"",
+    "2026-11-02T09:51:40+0000 cerberus forgejo-runner[2210]: level=error msg=\"failed to fetch task\" error=\"unavailable: 502 Bad Gateway\"",
+    "2026-11-02T09:52:10+0000 cerberus forgejo-runner[2210]: Error: cannot ping the Forgejo instance server",
+    "2026-11-02T09:52:10+0000 cerberus systemd[1]: forgejo-runner.service: Main process exited, code=exited, status=1/FAILURE",
+    "2026-11-02T09:52:10+0000 cerberus systemd[1]: forgejo-runner.service: Failed with result 'exit-code'.",
+];
+
 // ---------------------------------------------------------------------------------------
 // The package preview's closures
 // ---------------------------------------------------------------------------------------
@@ -655,6 +667,20 @@ impl Demo {
             )),
             machine => Ok(closure(machine, false)),
         })
+    }
+
+    /// Scripted entries for the machine with a failed unit (cerberus).
+    pub(crate) async fn journal(
+        &self,
+        op: &JournalRequest,
+        cancel: &CancellationToken,
+    ) -> Result<JournalAnswer, Cancelled> {
+        after(200, cancel).await?;
+        let lines = match op.machine.as_str() {
+            "cerberus" => CERBERUS_JOURNAL,
+            _ => return Ok(Ok(Journal::Empty)),
+        };
+        Ok(parse_journal(&lines.join("\n"), "", false))
     }
 
     pub(crate) async fn pending_closure(

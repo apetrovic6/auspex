@@ -34,8 +34,9 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use auspex_core::effects::{
-    EndResult, EvalAnswer, Generation, KubeOp, KubeReply, KubeRequest, LoadFreezesAnswer, LogOp,
-    LogRequest, RequestId, SaveFreezeAnswer, ShellEnd, ShellRequest,
+    EndResult, EvalAnswer, Generation, JournalAnswer, JournalRequest, KubeOp, KubeReply,
+    KubeRequest, LoadFreezesAnswer, LogOp, LogRequest, RequestId, SaveFreezeAnswer, ShellEnd,
+    ShellRequest,
 };
 use auspex_core::{ActionEnd, ActionKind, ActionResult, Auspex, Core, Effect, Event, ViewModel};
 use auspex_effects::clan::{ClanRun, RunEnd};
@@ -634,6 +635,15 @@ impl Shell {
                     .await
                 });
             }
+            // No slot to wait for: there is only ever one, and the operator is looking at it.
+            Effect::Journal(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                self.one_shot(op.id, request, async move {
+                    shell.journal_answer(&op, &token).await
+                });
+            }
             Effect::Preflight(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);
@@ -698,6 +708,27 @@ impl Shell {
             }
             answer
         });
+    }
+
+    /// `Effect::Journal`'s answer. Bounded by the request's timeout from here too, since
+    /// ssh's approval phase counts.
+    async fn journal_answer(
+        self: &Arc<Self>,
+        op: &JournalRequest,
+        token: &CancellationToken,
+    ) -> Result<JournalAnswer, Cancelled> {
+        let timeout = Duration::from_secs(op.timeout_seconds);
+        within(token, timeout, "journal query", |token| {
+            let shell = Arc::clone(self);
+            let op = op.clone();
+            async move {
+                shell
+                    .backend
+                    .journal(&op, &token, &|waiting| shell.approval(waiting))
+                    .await
+            }
+        })
+        .await
     }
 
     fn open(&self, id: RequestId) -> CancellationToken {
@@ -1674,6 +1705,93 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An executable `sh` script, written by another process so that no descriptor of ours is
+    /// open on it when it is run.
+    #[cfg(unix)]
+    fn script(dir: &std::path::Path, body: &str) -> std::ffi::OsString {
+        let path = dir.join("ssh");
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 700 "$2""#,
+                "sh",
+            ])
+            .arg(body)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path.into_os_string()
+    }
+
+    /// A shell over the real adapters with `body` as ssh, and a journal request allowed one
+    /// second.
+    #[cfg(unix)]
+    fn journal_over(
+        dir: &std::path::Path,
+        body: &str,
+    ) -> (Arc<Shell>, auspex_core::effects::JournalRequest) {
+        let real = crate::backend::Real::for_actions("nix".into(), None)
+            .with_ssh(script(dir, body), &dir.join("c"));
+        let shell = Shell::new(
+            Backend::Real(Box::new(real)),
+            Log::memory(),
+            Duration::from_secs(1),
+        );
+        let op = auspex_core::effects::JournalRequest {
+            id: RequestId(1),
+            generation: auspex_core::effects::Generation::default(),
+            machine: "luna".to_owned(),
+            target: auspex_domain::fleet::Target::parse("h").unwrap(),
+            unit: auspex_domain::journal::UnitName::parse("a.service").unwrap(),
+            timeout_seconds: 1,
+        };
+        (shell, op)
+    }
+
+    /// The request's timeout bounds the whole call, the wait for ssh's approval included, which
+    /// the adapter allows far longer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_journal_query_stuck_at_approval_ends_at_its_own_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, op) = journal_over(
+            dir.path(),
+            r#"for a; do case "$a" in -O) exit 255;; true) exec sleep 30;; esac; done"#,
+        );
+        let answer = tokio::time::timeout(
+            Duration::from_secs(20),
+            shell.journal_answer(&op, &CancellationToken::new()),
+        )
+        .await
+        .expect("bounded by the request");
+        assert_eq!(
+            answer,
+            Ok(Err("journal query timed out after 1s".to_owned()))
+        );
+    }
+
+    /// The adapter is given the request's timeout as the query's deadline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_backend_gives_the_journal_query_the_requests_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, op) = journal_over(
+            dir.path(),
+            r#"for a; do [ "$a" = -O ] && exit 0; done; exec sleep 30"#,
+        );
+        let cancel = CancellationToken::new();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(20),
+            shell.backend.journal(&op, &cancel, &|_| {}),
+        )
+        .await
+        .expect("bounded by the request")
+        .unwrap();
+        let why = answer.unwrap_err();
+        assert!(why.starts_with("journal query timed out after 1s"), "{why}");
+    }
 
     /// Work that runs until its token is cancelled, then reports having been cancelled.
     async fn until_cancelled(token: CancellationToken) -> Result<Result<u32, String>, Cancelled> {

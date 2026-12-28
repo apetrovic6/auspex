@@ -40,6 +40,11 @@ async fn the_help_overlay() {
     type_keys(&shell, &mut ui, &km, "?");
     assert!(shell.view().help_open);
     let frame = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 120, 40);
+    // The journal's row must not push a badge out of the legend.
+    assert!(
+        frame.contains("frozen") && frame.contains("eval error"),
+        "{frame}"
+    );
     expect_file("snapshots", "help_120.txt", &frame);
 }
 

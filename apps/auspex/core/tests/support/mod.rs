@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 use auspex_core::effects::{
     ActionRequest, AlertsRequest, AwaitRequest, CacheRequest, DeployedClosureRequest, EvalAnswer,
     EvalRequest, FleetLockRequest, ForgeHeadRequest, ForgeStatusRequest, InventoryRequest,
-    KubeRequest, LoadFreezesRequest, LogRequest, PendingClosureRequest, PreflightRequest,
-    ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest,
-    ShellRequest, TreeRequest,
+    JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, PendingClosureRequest,
+    PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest,
+    SaveFreezeRequest, ShellRequest, TreeRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -164,6 +164,7 @@ pub struct Shell {
     pub runner_requests: Vec<Request<RunnersRequest>>,
     pub caches: Vec<Request<CacheRequest>>,
     pub resolves: Vec<Request<ResolveRequest>>,
+    pub journals: Vec<Request<JournalRequest>>,
     pub deployed: Vec<Request<DeployedClosureRequest>>,
     pub pending_closures: Vec<Request<PendingClosureRequest>>,
     /// Update and build requests, which the test answers as the shell would.
@@ -225,6 +226,7 @@ impl Shell {
             runner_requests: Vec::new(),
             caches: Vec::new(),
             resolves: Vec::new(),
+            journals: Vec::new(),
             deployed: Vec::new(),
             pending_closures: Vec::new(),
             actions: Vec::new(),
@@ -307,6 +309,10 @@ impl Shell {
                 Effect::ResolveAddresses(r) => {
                     self.issued.push(r.operation.id);
                     self.resolves.push(r);
+                }
+                Effect::Journal(r) => {
+                    self.issued.push(r.operation.id);
+                    self.journals.push(r);
                 }
                 Effect::DeployedClosure(r) => {
                     self.issued.push(r.operation.id);

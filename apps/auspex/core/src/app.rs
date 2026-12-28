@@ -52,6 +52,7 @@
 
 mod act;
 mod freeze;
+mod journal;
 mod roll;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,15 +70,16 @@ use auspex_domain::runners::{ForgeAnswer, ForgeSlot, MachineFacts as RunnerMachi
 use auspex_domain::status::{Badge, MachineFacts, NarCache, Outstanding, machine_status};
 use crux_core::render::render;
 use crux_core::{App, Command};
+pub use journal::JOURNAL_TIMEOUT_SECONDS;
 
 use crate::config::{Config, SavedFreezes};
 use crate::effects::{
     ActionEnd, AlertsAnswer, AlertsRequest, AwaitAnswer, CacheRequest, CancelRequest,
     ClosureAnswer, DeployedClosureRequest, Effect, EvalAnswer, EvalMachine, EvalRequest,
     ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, Generation,
-    InventoryAnswer, InventoryRequest, KubeAnswer, LoadFreezesAnswer, PendingClosureRequest,
-    PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest, RequestId, ResolveRequest,
-    RunnersRequest, SaveFreezeAnswer, ShellEnd,
+    InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer, LoadFreezesAnswer,
+    PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest,
+    RequestId, ResolveRequest, RunnersRequest, SaveFreezeAnswer, ShellEnd,
 };
 use crate::view::{FreezeView, Phase, RefreshView, SearchView, SourceStatus, ViewModel, ViewState};
 
@@ -268,7 +270,23 @@ pub enum Event {
         answer: ClosureAnswer,
     },
 
+    /// [`JournalRequest`](crate::effects::JournalRequest) answered. Built by the core.
+    JournalAnswered {
+        /// The request's generation.
+        generation: Generation,
+        /// The request.
+        id: RequestId,
+        /// What it answered.
+        answer: JournalAnswer,
+    },
+
     // --- view state (the shell maps keys to these) -------------------------------------
+    /// Show the journal of a failed unit of the selected machine (`J`); again while it is
+    /// open, the machine's next failed unit. Read-only, so it needs no act mode. See
+    /// `app/journal.rs`.
+    Journal,
+    /// Close the journal view, cancelling what it waits for.
+    JournalClose,
     /// Down `n` rows, clamped (`j`, `5j`). The shell sends 1 when no count was typed.
     MoveDown(usize),
     /// Up `n` rows, clamped (`k`, `5k`).
@@ -603,6 +621,8 @@ pub struct Model {
     /// answered. An update is refused while that is the current refresh (see `app/act.rs`); the
     /// next refresh is another generation, so it starts afresh (nothing resets it).
     resolution_timed_out: Option<Generation>,
+    /// The journal view, while it is open (`app/journal.rs`).
+    journal: Option<journal::Open>,
     /// Which machines are frozen: the config's and the saved ones (`app/freeze.rs`). Set by
     /// [`Event::Start`]; kept across refreshes.
     freeze: freeze::Freezes,
@@ -741,9 +761,11 @@ impl Model {
         self.outstanding.remove(&id)
     }
 
-    /// Cancels every outstanding request, in id order.
+    /// Cancels every outstanding request, in id order, and closes the journal view.
     fn cancel_all(&mut self) -> Vec<Command<Effect, Event>> {
-        self.cancel_where(|_| true)
+        let mut commands = self.cancel_where(|_| true);
+        commands.extend(journal::close_commands(self));
+        commands
     }
 
     /// Cancels, in id order, every outstanding request `which` accepts, and forgets it.
@@ -912,12 +934,25 @@ impl App for Auspex {
             | Event::PreflightAnswered { .. }
             | Event::ShellEnded { .. }
             | Event::ActionEnded { .. }) => act::event(model, event),
+            Event::Journal => journal::press(model),
+            Event::JournalClose => {
+                let mut commands = journal::close_commands(model);
+                commands.push(render());
+                Command::all(commands)
+            }
+            Event::JournalAnswered {
+                generation,
+                id,
+                answer,
+            } => journal::answered(model, generation, id, answer),
             Event::ToggleFreeze => freeze::toggle(model),
             Event::FreezeSaved { id, answer } => freeze::saved(model, id, answer),
             Event::FreezesLoaded { id, answer } => freeze::loaded(model, id, answer),
             view_event => {
                 view_update(model, view_event);
-                render()
+                let mut commands = journal::follow_selection(model);
+                commands.push(render());
+                Command::all(commands)
             }
         }
     }
@@ -1024,6 +1059,7 @@ impl App for Auspex {
                 matches: model.view.matches(&names),
             }),
             help_open: model.view.help_open,
+            journal: journal::view(model),
             quit: model.view.quit,
             mode,
             action,
@@ -1938,6 +1974,9 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::CacheAnswered { .. }
         | Event::DeployedClosureAnswered { .. }
         | Event::PendingClosureAnswered { .. }
+        | Event::JournalAnswered { .. }
+        | Event::Journal
+        | Event::JournalClose
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll
