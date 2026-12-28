@@ -831,7 +831,13 @@ impl App for Auspex {
                 id,
                 answer,
             } => match model.accept(generation, id, |p| *p == Pending::Inventory) {
-                Some(_) => inventory_answered(model, answer),
+                Some(_) => {
+                    let listed = inventory_answered(model, answer);
+                    // The selected machine may have left the fleet, and the selection moved.
+                    let mut commands = journal::follow_selection(model);
+                    commands.push(listed);
+                    Command::all(commands)
+                }
                 None => Command::done(),
             },
             Event::ProbeAnswered {

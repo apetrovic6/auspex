@@ -188,6 +188,19 @@ fn a_list_that_changed_is_started_from_its_first() {
 }
 
 #[test]
+fn a_machine_gone_from_the_new_list_closes_its_view() {
+    let mut shell = started(units(&["a.service"]));
+    shell.send(Event::Refresh);
+    let mut list = shell.take_inventory();
+    // Opened again while the list is still out.
+    shell.send(Event::Journal);
+    assert!(shell.view().journal.is_some());
+    let without = FLEET.replace("luna", "sol");
+    shell.resolve(&mut list, Ok(inventory(&without)));
+    assert_eq!(shell.view().journal, None);
+}
+
+#[test]
 fn a_refused_target_and_a_failed_probe_say_so() {
     let mut shell = started(units(&[]));
     select(&mut shell, "broken");
@@ -261,9 +274,14 @@ fn a_refresh_and_a_quit_cancel_and_close() {
 fn the_journal_holds_nothing_unsettled_and_outlives_the_deadline() {
     let mut shell = started(units(&["a.service"]));
     let generation = shell.view().refresh.generation;
-    shell.send(Event::DeadlinePassed { generation });
     shell.send(Event::Journal);
-    let request = take(&mut shell);
+    let mut request = take(&mut shell);
+    shell.send(Event::DeadlinePassed { generation });
     assert!(shell.view().refresh.settled);
     assert!(!shell.cancels.contains(&request.operation.id));
+    shell.resolve(&mut request, Ok(entries("after the deadline")));
+    assert_eq!(
+        journal(&shell).state,
+        JournalState::Read(entries("after the deadline"))
+    );
 }

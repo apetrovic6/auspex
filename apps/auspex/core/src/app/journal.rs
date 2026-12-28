@@ -37,7 +37,7 @@ pub(super) struct Open {
 }
 
 /// What to show for `row`'s `unit`, or what to ask.
-fn look(row: &Row, unit: Option<&str>) -> Result<(UnitName, MachineClass), JournalState> {
+fn look(row: &Row, unit: Option<&str>) -> Result<UnitName, JournalState> {
     if row.machine.class == MachineClass::Darwin {
         return Err(JournalState::Mac);
     }
@@ -60,10 +60,7 @@ fn look(row: &Row, unit: Option<&str>) -> Result<(UnitName, MachineClass), Journ
     let Some(unit) = unit else {
         return Err(JournalState::NoFailedUnit);
     };
-    match UnitName::parse(unit) {
-        Ok(name) => Ok((name, row.machine.class)),
-        Err(why) => Err(JournalState::Refused(why)),
-    }
+    UnitName::parse(unit).map_err(JournalState::Refused)
 }
 
 fn failed_units(row: &Row) -> &[String] {
@@ -102,7 +99,7 @@ pub(super) fn press(model: &mut Model) -> Command<Effect, Event> {
 
     let mut commands = close_commands(model);
     let (state, pending) = match (looked, target) {
-        (Ok((name, _)), Some(target)) => {
+        (Ok(name), Some(target)) => {
             let generation = model.generation;
             let id = RequestId(model.next_id);
             model.next_id += 1;
@@ -163,6 +160,9 @@ pub(super) fn close_for(model: &mut Model, machine: &str) -> Vec<Command<Effect,
 
 /// Closes the view when the selection is no longer the machine it shows.
 pub(super) fn follow_selection(model: &mut Model) -> Vec<Command<Effect, Event>> {
+    if model.journal.is_none() {
+        return Vec::new();
+    }
     let now = selected(model).map(|i| model.rows[i].machine.name.as_str());
     match &model.journal {
         Some(open) if now != Some(open.view.machine.as_str()) => close_commands(model),

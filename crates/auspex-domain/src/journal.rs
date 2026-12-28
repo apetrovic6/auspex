@@ -162,12 +162,13 @@ fn shown(line: &str) -> (String, bool) {
 pub fn parse_journal(stdout: &str, stderr: &str, head_cut: bool) -> Result<Journal, String> {
     let partial = permission_hint(stderr);
     let mut cut = head_cut;
-    let only_line = stdout.lines().nth(1).is_none();
+    let says = |l: &str| !l.trim().is_empty() && l.trim() != "-- No entries --";
+    // Blank lines after it do not count: they are not shown, and would leave "no lines".
+    let only_line = !stdout.lines().skip(1).any(says);
     let mut lines: Vec<String> = stdout
         .lines()
         .enumerate()
-        .filter(|(i, _)| !head_cut || *i > 0 || only_line)
-        .filter(|(_, l)| l.trim() != "-- No entries --")
+        .filter(|(i, l)| says(l) && (!head_cut || *i > 0 || only_line))
         .filter_map(|(i, l)| {
             let (mut line, shortened) = shown(l);
             cut |= shortened;
@@ -353,8 +354,10 @@ mod tests {
         assert_eq!(got, ["whole"]);
         assert!(cut);
         // The only line stays, marked: better than "no lines".
-        let (got, cut, _) = lines(parse_journal("il\n", "", true).unwrap());
-        assert_eq!((got, cut), (vec!["…il".to_owned()], true));
+        for alone in ["il\n", "il\n\n  \n"] {
+            let (got, cut, _) = lines(parse_journal(alone, "", true).unwrap());
+            assert_eq!((got, cut), (vec!["…il".to_owned()], true));
+        }
     }
 
     #[test]

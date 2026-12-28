@@ -11,19 +11,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auspex_core::{JournalState, ViewModel};
-use auspex_domain::journal::Journal;
+use auspex_domain::journal::{JOURNAL_LINES, Journal};
 use auspex_tui::keymap::{Key, Keymap};
 use auspex_tui::shell::Shell;
 use auspex_tui::ui::Ui;
-use common::{expect_file, press, render, settled_demo, type_keys};
+use common::{expect_file, now, press, render, settled_demo, type_keys};
 
 /// Lets the demo's scripted journal answer (time is paused).
 async fn answered(shell: &Arc<Shell>) {
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_ne!(
-        shell.view().journal.map(|j| j.state),
-        Some(JournalState::Loading)
-    );
+    let state = shell.view().journal.map(|j| j.state);
+    assert!(matches!(state, Some(JournalState::Read(_))), "{state:?}");
 }
 
 fn frame(view: &ViewModel, ui: &mut Ui, km: &Keymap, width: u16, height: u16) -> String {
@@ -163,6 +161,22 @@ async fn every_state_has_its_own_words() {
         let got = frame(&view, &mut ui, &km, 120, 30);
         assert!(got.contains(needle), "{needle}\n{got}");
     }
+    // The reason itself is there too, not only its heading.
+    for (state, why) in [
+        (JournalState::Failed("exited 1".to_owned()), "exited 1"),
+        (
+            JournalState::Unreachable("Host key verification failed.".to_owned()),
+            "Host key verification failed.",
+        ),
+        (
+            JournalState::Refused("it starts with `-`".to_owned()),
+            "it starts with `-`",
+        ),
+    ] {
+        view.journal.as_mut().unwrap().state = state;
+        let got = frame(&view, &mut ui, &km, 120, 30);
+        assert!(got.contains(why), "{why}\n{got}");
+    }
     // A state whose words are wider than the pane wraps instead of being cut.
     view.journal.as_mut().unwrap().state = JournalState::Read(Journal::Denied);
     let narrow = frame(&view, &mut ui, &km, 40, 30);
@@ -279,7 +293,7 @@ async fn cut_and_partial_are_in_the_frame_wherever_it_is_scrolled() {
 #[tokio::test(start_paused = true)]
 async fn a_full_answer_says_there_may_be_older_lines() {
     let (shell, mut ui, km, mut view) = opened().await;
-    for (count, said) in [(199, false), (200, true)] {
+    for (count, said) in [(JOURNAL_LINES - 1, false), (JOURNAL_LINES, true)] {
         let lines = (0..count).map(|i| format!("line {i}")).collect();
         view.journal.as_mut().unwrap().state = read(lines, false, false);
         type_keys(&shell, &mut ui, &km, "gg");
@@ -290,29 +304,34 @@ async fn a_full_answer_says_there_may_be_older_lines() {
 
 #[tokio::test(start_paused = true)]
 async fn a_short_terminal_scrolls_a_sentence_from_its_top() {
-    let (shell, mut ui, km, mut view) = opened().await;
+    let (_shell, mut ui, km, mut view) = opened().await;
     view.journal.as_mut().unwrap().state = JournalState::Read(Journal::Denied);
-    type_keys(&shell, &mut ui, &km, "G");
-    ui.input.journal_back = 0;
+    // Keys against this view, which the shell itself does not have.
+    let keys = |ui: &mut Ui, keys: &[Key]| {
+        for key in keys {
+            let events = ui.key(*key, &view, Duration::from_secs(3600), &km, now());
+            assert!(events.is_empty(), "{events:?}");
+        }
+    };
     let top = frame(&view, &mut ui, &km, 40, 8);
     assert!(
         top.contains("permission:") && !top.contains("group"),
         "{top}"
     );
-    for (down, up) in [("j", "k"), ("G", "gg")] {
-        type_keys(&shell, &mut ui, &km, down);
-        assert_ne!(frame(&view, &mut ui, &km, 40, 8), top, "{down}");
-        type_keys(&shell, &mut ui, &km, up);
-        assert_eq!(frame(&view, &mut ui, &km, 40, 8), top, "{up}");
+    let (g, end) = (Key::char('g'), Key::char('G'));
+    for (down, up) in [
+        (vec![Key::char('j')], vec![Key::char('k')]),
+        (vec![end], vec![g, g]),
+        (vec![Key::ctrl('d')], vec![Key::ctrl('u')]),
+    ] {
+        keys(&mut ui, &down);
+        assert_ne!(frame(&view, &mut ui, &km, 40, 8), top, "{down:?}");
+        keys(&mut ui, &up);
+        assert_eq!(frame(&view, &mut ui, &km, 40, 8), top, "{up:?}");
     }
-    type_keys(&shell, &mut ui, &km, "G");
+    keys(&mut ui, &[end]);
     let bottom = frame(&view, &mut ui, &km, 40, 8);
     assert!(bottom.contains("group"), "{bottom}");
-    type_keys(&shell, &mut ui, &km, "gg");
-    press(&shell, &mut ui, &km, Key::ctrl('d'));
-    assert_ne!(frame(&view, &mut ui, &km, 40, 8), top);
-    press(&shell, &mut ui, &km, Key::ctrl('u'));
-    assert_eq!(frame(&view, &mut ui, &km, 40, 8), top);
 }
 
 #[tokio::test(start_paused = true)]
@@ -329,6 +348,18 @@ async fn half_pages_move_and_the_next_unit_starts_at_the_newest_again() {
     type_keys(&shell, &mut ui, &km, "J");
     answered(&shell).await;
     assert_eq!(frame(&shell.view(), &mut ui, &km, 60, 10), end);
+}
+
+/// Keys can come faster than frames: what a key does follows the view, not the last one drawn.
+#[tokio::test(start_paused = true)]
+async fn a_key_before_the_next_frame_scrolls_the_right_way() {
+    let shell = settled_demo().await;
+    let (mut ui, km) = (Ui::default(), Keymap::defaults());
+    type_keys(&shell, &mut ui, &km, "/cerberus\nJ");
+    frame(&shell.view(), &mut ui, &km, 60, 10);
+    answered(&shell).await;
+    type_keys(&shell, &mut ui, &km, "k");
+    assert_eq!(ui.input.journal_back, 1);
 }
 
 #[tokio::test(start_paused = true)]

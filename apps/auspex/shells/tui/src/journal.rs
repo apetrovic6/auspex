@@ -59,6 +59,13 @@ pub fn flags(view: &JournalView, wide: bool) -> Option<String> {
     (!said.is_empty()).then(|| format!("[{}]", said.join(" · ")))
 }
 
+/// Whether the view says something in words, read from its top, instead of showing journal lines,
+/// read from the newest.
+#[must_use]
+pub fn is_sentence(view: &JournalView) -> bool {
+    !matches!(&view.state, JournalState::Read(Journal::Lines { lines, .. }) if !lines.is_empty())
+}
+
 /// The view's text, unwrapped, oldest line first.
 #[must_use]
 pub fn lines(view: &JournalView) -> Vec<(Kind, String)> {

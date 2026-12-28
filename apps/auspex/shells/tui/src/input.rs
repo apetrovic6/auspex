@@ -90,9 +90,6 @@ pub struct Input {
     /// end. Whether the view is open is the core's ([`Screen::journal_open`]). The drawing
     /// clamps it, as it does the other scrolls.
     pub journal_back: usize,
-    /// The drawing's word that the view holds a sentence, read from its top: `journal_back`
-    /// then counts down from there, so the scroll keys act mirrored.
-    pub journal_from_top: bool,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -106,6 +103,10 @@ pub struct Screen {
     pub help_open: bool,
     /// The core's journal view is open.
     pub journal_open: bool,
+    /// It holds a sentence, read from its top: [`Input::journal_back`] then counts down from
+    /// there, so the scroll keys act mirrored. From the view the key acts on, not from the last
+    /// frame drawn, which may be of another state.
+    pub journal_from_top: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -129,6 +130,10 @@ impl Screen {
         Self {
             help_open: view.help_open,
             journal_open: view.journal.is_some(),
+            journal_from_top: view
+                .journal
+                .as_ref()
+                .is_some_and(crate::journal::is_sentence),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -267,7 +272,7 @@ impl Input {
         let n = count.unwrap_or(1);
         let half = screen.page.max(1);
         if screen.journal_open {
-            return self.journal_action(action, n, half);
+            return self.journal_action(action, n, half, screen.journal_from_top);
         }
         if self.diff_open {
             return self.diff_action(action, n, half);
@@ -355,16 +360,22 @@ impl Input {
 
     /// What an action does while the journal view is open: scroll it, go to the next failed
     /// unit, or close it. Nothing else, as for the diff.
-    fn journal_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
+    fn journal_action(
+        &mut self,
+        action: Action,
+        n: usize,
+        half: usize,
+        from_top: bool,
+    ) -> Vec<Event> {
         let step = n.saturating_mul(half / 2).max(1);
         // A sentence is counted from its top, not from the end, so up and down swap.
         let action = match action {
-            Action::Up if self.journal_from_top => Action::Down,
-            Action::Down if self.journal_from_top => Action::Up,
-            Action::HalfPageUp if self.journal_from_top => Action::HalfPageDown,
-            Action::HalfPageDown if self.journal_from_top => Action::HalfPageUp,
-            Action::Top if self.journal_from_top => Action::Bottom,
-            Action::Bottom if self.journal_from_top => Action::Top,
+            Action::Up if from_top => Action::Down,
+            Action::Down if from_top => Action::Up,
+            Action::HalfPageUp if from_top => Action::HalfPageDown,
+            Action::HalfPageDown if from_top => Action::HalfPageUp,
+            Action::Top if from_top => Action::Bottom,
+            Action::Bottom if from_top => Action::Top,
             other => other,
         };
         match action {

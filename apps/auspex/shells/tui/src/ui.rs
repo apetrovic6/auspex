@@ -1559,14 +1559,12 @@ fn draw_journal(
     let last_start = rows.len().saturating_sub(inner_height.max(1));
     ui.input.journal_back = ui.input.journal_back.min(last_start);
     // A journal is read from its newest line; a sentence, from its first row.
-    let sentence = !rows.iter().any(|(k, ..)| *k == JKind::Entry);
-    ui.input.journal_from_top = sentence;
-    let start = if sentence {
+    let start = if journal::is_sentence(journal) {
         ui.input.journal_back
     } else {
         last_start - ui.input.journal_back
     };
-    let position = if rows.len() > inner_height {
+    let position = if inner_height > 0 && rows.len() > inner_height {
         format!(
             " {}–{}/{} ",
             start + 1,

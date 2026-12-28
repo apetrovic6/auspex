@@ -14,7 +14,10 @@ use auspex_domain::journal::{Journal, UnitName, journal_script};
 use auspex_effects::journal::{JournalAnswer, STDOUT_CAP, unit_journal};
 use auspex_effects::ssh::{ControlDir, ProbeParams, probe_argv};
 use auspex_effects::{CancellationToken, Cancelled};
-use common::{cleanup, still_alive_after_wait, tempdir, tools, wait_for_pids};
+use common::{
+    OUTLIVES_PATIENT, PATIENT, assert_within, cleanup, grown, slack, still_alive_after_wait,
+    tempdir, tools, wait_for_pids,
+};
 
 /// A fake ssh over an already-authenticated master. `body` is what the query run does; it
 /// first records its argv and stdin.
@@ -49,8 +52,6 @@ async fn ask(program: &Path, dir: &Path, deadline: Duration) -> JournalAnswer {
     .await
     .unwrap()
 }
-
-const PATIENT: Duration = Duration::from_secs(20);
 
 async fn answer_of(body: &str) -> Option<JournalAnswer> {
     let t = tools(&["cat"])?;
@@ -177,20 +178,35 @@ async fn a_query_past_its_deadline_is_killed_and_reaped() {
     let Some(t) = tools(&["cat", "sleep"]) else {
         return;
     };
-    let dir = tempdir();
-    let program = warm_ssh(&t, dir.path(), "echo $$ > '@dir@/pid'\nexec @sleep@ 30");
-    let started = Instant::now();
-    let answer = ask(&program, dir.path(), Duration::from_millis(700)).await;
+    // The deadline must expire only after the fake wrote its pid: it grows until a run got there.
+    let (dir, answer, took, deadline) = grown(Duration::from_millis(700), async |deadline| {
+        let dir = tempdir();
+        let program = warm_ssh(
+            &t,
+            dir.path(),
+            &format!("echo $$ > '@dir@/pid'\nexec @sleep@ {OUTLIVES_PATIENT}"),
+        );
+        let started = Instant::now();
+        let answer = ask(&program, dir.path(), deadline).await;
+        let took = started.elapsed();
+        let ready = fs::read_to_string(dir.path().join("pid")).is_ok_and(|s| s.ends_with('\n'));
+        ready.then_some((dir, answer, took, deadline))
+    })
+    .await;
     let pids = wait_for_pids(&dir.path().join("pid"), 1);
     let left = still_alive_after_wait(&pids);
     cleanup(&pids);
+    let why = answer.unwrap_err();
     assert!(
-        answer
-            .unwrap_err()
-            .starts_with("journal query timed out after 700ms")
+        why.starts_with(&format!("journal query timed out after {deadline:?}")),
+        "{why}"
     );
     assert!(left.is_empty(), "{left:?}");
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_within(
+        took,
+        deadline + slack(),
+        "a journal query ends at its own deadline",
+    );
 }
 
 #[tokio::test]
@@ -207,6 +223,7 @@ async fn cancelling_kills_and_reaps_the_whole_group() {
     let cd = ControlDir::prepare(&dir.path().join("c")).unwrap();
     let mut params = ProbeParams::new(&cd);
     params.ssh_program = program.as_os_str();
+    params.deadline = PATIENT;
     let cancel = CancellationToken::new();
     let canceller = {
         let cancel = cancel.clone();
