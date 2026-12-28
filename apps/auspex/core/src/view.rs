@@ -29,7 +29,12 @@ pub struct ViewModel {
     /// Where the current refresh is.
     pub refresh: RefreshView,
     /// Whether the Prometheus fallback is in effect, for the status bar.
-    pub prometheus: PrometheusStatus,
+    pub prometheus: SourceStatus,
+    /// Whether the alerts are known, for the status bar and the detail panel.
+    pub alertmanager: SourceStatus,
+    /// Firing alerts that name an instance no one machine has, so no row shows them; `0` while
+    /// the alerts are unknown.
+    pub alerts_unmatched: usize,
     /// Whether a binary cache is configured (`cache.url`), so a shell can say which of the two
     /// reasons a preview is `not_cached`: the cache does not have the pending closure, or there
     /// is no cache to ask.
@@ -143,25 +148,43 @@ pub enum Phase {
     Settled,
 }
 
-/// The state of the Prometheus source in this refresh.
+/// The state of an optional fleet-wide source (Prometheus, Alertmanager) in this refresh.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum PrometheusStatus {
-    /// Not configured: health comes from ssh.
+pub enum SourceStatus {
+    /// Not configured: health comes from ssh, and alerts are not shown.
     #[default]
     NotConfigured,
     /// Configured, but not asked this refresh: the machine list failed, timed out or is
     /// empty, so there was no instance to ask about.
     NotAsked,
     /// Configured and asked (or about to be, once the list arrives), no answer yet: health
-    /// comes from ssh meanwhile.
+    /// comes from ssh meanwhile, and alerts are unknown.
     Pending,
-    /// Answered. Machines with a fresh sample use it; the rest fall back to ssh.
+    /// Answered. For Prometheus, machines with a fresh sample use it; the rest fall back to ssh.
     Available,
-    /// Failed, or timed out. Not an error: every machine falls back to ssh.
+    /// Failed, or timed out. Not an error: every machine falls back to ssh, and alerts are
+    /// unknown.
     Unavailable {
         /// What the adapter reported, or that the deadline passed.
         reason: String,
     },
+}
+
+impl SourceStatus {
+    pub(crate) const fn at_refresh(configured: bool) -> Self {
+        if configured {
+            Self::Pending
+        } else {
+            Self::NotConfigured
+        }
+    }
+
+    /// There is nothing to ask a configured source about.
+    pub(crate) fn not_asked(&mut self) {
+        if *self == Self::Pending {
+            *self = Self::NotAsked;
+        }
+    }
 }
 
 /// The search over machine names.

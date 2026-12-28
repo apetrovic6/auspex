@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use auspex_core::effects::{EvalAnswer, EvalMachine};
 use auspex_core::{
     Config, EVAL_MISSING, Event, FleetError, FleetErrorKind, INVENTORY_TIMED_OUT, PROBE_TIMED_OUT,
-    Phase, PrometheusConfig, PrometheusStatus, RequestId,
+    Phase, PrometheusConfig, RequestId, SourceStatus,
 };
 use auspex_domain::fleet::MachineClass;
 use auspex_domain::observe::HealthSource;
@@ -561,7 +561,7 @@ fn prometheus_unavailable_means_every_value_from_ssh() {
     let view = shell.view();
     assert_eq!(
         view.prometheus,
-        PrometheusStatus::Unavailable {
+        SourceStatus::Unavailable {
             reason: "connection refused".to_owned()
         }
     );
@@ -612,7 +612,7 @@ fn a_stale_sample_makes_that_machine_alone_fall_back() {
     assert_eq!(source("sol").source, HealthSource::Prometheus);
     assert_eq!(source("luna").source, HealthSource::Ssh);
     assert_eq!(source("luna").value, 100);
-    assert_eq!(shell.view().prometheus, PrometheusStatus::Available);
+    assert_eq!(shell.view().prometheus, SourceStatus::Available);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1035,18 +1035,18 @@ fn an_unrequested_empty_answer_does_not_hide_a_shared_ip() {
 fn prometheus_is_not_reported_unconfigured_when_it_is_configured() {
     let mut failed = Shell::new();
     failed.send(Event::Start(full_config()));
-    assert_eq!(failed.view().prometheus, PrometheusStatus::Pending);
+    assert_eq!(failed.view().prometheus, SourceStatus::Pending);
     let mut list = failed.take_inventory();
     failed.resolve(&mut list, Err("boom".to_owned()));
-    assert_eq!(failed.view().prometheus, PrometheusStatus::NotAsked);
+    assert_eq!(failed.view().prometheus, SourceStatus::NotAsked);
 
     let mut empty = Shell::new();
     empty.start_with(full_config(), "{}");
-    assert_eq!(empty.view().prometheus, PrometheusStatus::NotAsked);
+    assert_eq!(empty.view().prometheus, SourceStatus::NotAsked);
 
     let mut bare = Shell::new();
     bare.start_with(bare_config(), "{}");
-    assert_eq!(bare.view().prometheus, PrometheusStatus::NotConfigured);
+    assert_eq!(bare.view().prometheus, SourceStatus::NotConfigured);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1186,7 +1186,7 @@ fn the_deadline_marks_prometheus_unavailable() {
     assert!(shell.cancels.contains(&prom));
     assert_eq!(
         shell.view().prometheus,
-        PrometheusStatus::Unavailable {
+        SourceStatus::Unavailable {
             reason: auspex_core::PROMETHEUS_TIMED_OUT.to_owned()
         }
     );
@@ -1259,7 +1259,7 @@ fn a_refresh_resets_the_prometheus_status() {
     let mut prom = shell.take_prometheus();
     shell.resolve(&mut prom, Err("down".to_owned()));
     shell.send(Event::Refresh);
-    assert_eq!(shell.view().prometheus, PrometheusStatus::Pending);
+    assert_eq!(shell.view().prometheus, SourceStatus::Pending);
 }
 
 /// M42: `/` from a row that already matches stays on it, as vim's incremental search does.
@@ -1312,7 +1312,7 @@ fn a_wrong_kind_answer_for_a_live_id_changes_nothing() {
     shell.resolve(&mut p, Err("down".to_owned()));
     assert_eq!(
         shell.view().prometheus,
-        PrometheusStatus::Unavailable {
+        SourceStatus::Unavailable {
             reason: "down".to_owned()
         }
     );
@@ -1573,10 +1573,10 @@ fn the_deadline_settles_an_outstanding_cache_lookup() {
 fn a_list_timeout_leaves_prometheus_not_asked() {
     let mut shell = Shell::new();
     shell.send(Event::Start(full_config()));
-    assert_eq!(shell.view().prometheus, PrometheusStatus::Pending);
+    assert_eq!(shell.view().prometheus, SourceStatus::Pending);
     deadline(&mut shell);
     assert!(shell.view().refresh.settled);
-    assert_eq!(shell.view().prometheus, PrometheusStatus::NotAsked);
+    assert_eq!(shell.view().prometheus, SourceStatus::NotAsked);
 }
 
 /// Re-review N09: without Prometheus configured, a failed list leaves it `NotConfigured`.
@@ -1586,7 +1586,7 @@ fn a_failed_list_leaves_unconfigured_prometheus_unconfigured() {
     shell.send(Event::Start(bare_config()));
     let mut list = shell.take_inventory();
     shell.resolve(&mut list, Err("boom".to_owned()));
-    assert_eq!(shell.view().prometheus, PrometheusStatus::NotConfigured);
+    assert_eq!(shell.view().prometheus, SourceStatus::NotConfigured);
 }
 
 /// A lookup answered `Pending` (an adapter bug) is read as failed, so the row settles.

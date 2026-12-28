@@ -622,7 +622,7 @@ fn update_pending(row: &super::Row) -> bool {
     let error = row.target.as_ref().err().map(|e| e.error.to_string());
     let facts = MachineFacts {
         target_error: error.as_deref(),
-        ..row.facts(false)
+        ..row.facts(auspex_domain::status::Outstanding::default())
     };
     machine_status(&facts)
         .badges

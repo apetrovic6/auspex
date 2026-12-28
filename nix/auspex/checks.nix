@@ -84,6 +84,7 @@ let
       url = "http://prometheus.example:9090";
       stale_after = 60;
     };
+    alertmanager.url = "http://alertmanager.example:9093";
     cache.url = "https://ncps.example";
     machines.terra = {
       target = "root@192.168.1.10";

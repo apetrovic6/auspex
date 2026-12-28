@@ -27,4 +27,4 @@
 │└q/esc close ────────────────────────────────────────────────────────────────────────────────────────────────────────┘│
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
-OBSERVE │ settled │ 0 pending │ prom: ok                                                                          ? help
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

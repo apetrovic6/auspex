@@ -9,16 +9,16 @@
 │ ✓    genetor           in sync            ││build     localhost                                  │
 │ ✓    io                in sync            ││class     nixos  tags: k8s, k8s-server               │
 │›↑◆   luna              update pending     ││lints     none                                       │
-│ ✗    mars              unreachable        ││current   0357acgi                                   │
+│ ✗⚠   mars              unreachable        ││current   0357acgi                                   │
 │ ✓    mechanicus-forge… in sync            ││          nixos-system-luna-25.11.20261019.b81e2d4   │
 │ ✓    phobos            in sync            ││pending   g1j4m7qa                                   │
 │ ↑◆   sol               update pending     ││          nixos-system-luna-25.11.20261101.6a2f1c0   │
-│ ✓    terra             in sync            ││revision  6a2f1c0e9d                                 │
+│ ✓⚠   terra             in sync            ││revision  6a2f1c0e9d                                 │
 │ ✓    titan             in sync            ││systemd   running                                    │
 │ ✗    triton            unreachable        ││failed    none                                       │
-│ !    vulcan            eval error         ││uptime    14d 0h (prometheus)                        │
+│ !    vulcan            eval error         ││alerts    none                                       │
+│                                           ││uptime    14d 0h (prometheus)                        │
 │                                           ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free │
-│                                           ││          (prometheus)                               │
 └───────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
-OBSERVE │ settled │ 0 pending │ prom: ok                                                      ? help
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                         ? help

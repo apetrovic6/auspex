@@ -8,11 +8,11 @@
 ✓     genetor                                 in sync         admin@192.168.1.109      inventory     -
 ✓     io                                      in sync         root@io.lab.example      inventory     -
 ↑◆    luna                                    update pending  root@192.168.1.11        inventory     pending nixos-system-luna-25.11.20261101.6a2f1c0; linux 6.12.38 → 6.12.41, +3 −2 ~12
-✗     mars                                    unreachable     root@192.168.1.20        inventory     ssh: connect to host 192.168.1.20 port 22: Connection timed out
+✗⚠    mars                                    unreachable     root@192.168.1.20        inventory     ssh: connect to host 192.168.1.20 port 22: Connection timed out; 1 alert firing
 ✓     mechanicus-forge-world-archive-node-01  in sync         root@192.168.1.50        inventory     -
 ✓     phobos                                  in sync         root@192.168.1.42        inventory     -
 ↑◆    sol                                     update pending  root@192.168.1.12        inventory     pending nixos-system-sol-25.11.20261101.6a2f1c0; packages: preview failed: deployed closure query timed out after 120s
-✓     terra                                   in sync         root@192.168.1.10        inventory     -
+✓⚠    terra                                   in sync         root@192.168.1.10        inventory     1 alert firing
 ✓     titan                                   in sync         root@192.168.1.34        inventory     -
 ✗     triton                                  unreachable     root@192.168.1.35        inventory     Host key verification failed.
 !     vulcan                                  eval error      vulcan                   machine_name  error: attribute 'hardware-configuration' missing

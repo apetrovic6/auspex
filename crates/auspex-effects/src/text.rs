@@ -22,9 +22,34 @@ pub fn last_line(text: &str) -> Option<String> {
     sanitized_tail(text, 1).pop()
 }
 
+/// The longest reason built from what a server answered, in characters.
+pub const MAX_REASON: usize = 200;
+
+/// A reason holding a server's text, made one safe line of at most [`MAX_REASON`] characters, a
+/// cut one ending in `…`. An error that quotes a value from a body is as long as the body.
+pub fn capped(reason: &str) -> String {
+    let mut line = last_line(reason).unwrap_or_default();
+    if let Some((end, _)) = line.char_indices().nth(MAX_REASON - 1)
+        && line[end..].chars().nth(1).is_some()
+    {
+        line.truncate(end);
+        line.push('…');
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_is_capped() {
+        let exact = "é".repeat(MAX_REASON);
+        assert_eq!(capped(&exact), exact);
+        let cut = capped(&"é".repeat(MAX_REASON + 1));
+        assert_eq!(cut.chars().count(), MAX_REASON);
+        assert!(cut.ends_with('…'));
+    }
 
     #[test]
     fn tail_is_sanitised() {

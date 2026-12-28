@@ -47,6 +47,10 @@ fn the_home_manager_contract_fixture_loads_whole() {
         })
     );
     assert_eq!(s.cache_url.as_deref(), Some("https://ncps.example"));
+    assert_eq!(
+        s.alertmanager_url.as_deref(),
+        Some("http://alertmanager.example:9093")
+    );
     // The CI badge's forge: every key, so one never read fails here.
     assert_eq!(
         s.forge,
@@ -172,6 +176,10 @@ fn the_home_manager_contract_fixture_loads_whole() {
     let prom = core.prometheus.unwrap();
     assert_eq!(prom.instances["terra"], "terra:9100");
     assert_eq!(prom.max_age_seconds, 60);
+    // Alerts are matched by the same labels the config names for Prometheus.
+    let am = core.alertmanager.unwrap();
+    assert_eq!(am.instance_for("terra"), "terra:9100");
+    assert_eq!(am.instance_for("luna"), "luna:9100");
     // `machines.terra.frozen` reaches the core as a declared freeze, and nothing else does.
     assert_eq!(
         core.freeze.declared,
@@ -403,6 +411,30 @@ fn prometheus_settings_without_a_url_are_a_warning() {
     let (s, w) = config::parse("[prometheus]\nstale_after = 30\n").unwrap();
     assert_eq!(s.prometheus, None);
     assert!(w.iter().any(|w| w.contains("prometheus.url")), "{w:?}");
+}
+
+#[test]
+fn alertmanager_needs_only_a_url_and_stands_alone() {
+    let (s, w) = config::parse("[alertmanager]\nurl = \"http://a\"\n").unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(s.prometheus, None);
+    let core = core_config(&s, "/fleet".to_owned());
+    assert!(core.alertmanager.is_some() && core.prometheus.is_none());
+
+    // Labels named for the machines count without `[prometheus]`.
+    let (s, _) = config::parse(
+        "[alertmanager]\nurl = \"http://a\"\n[machines.luna]\nprometheus_instance = \"moon:1\"\n",
+    )
+    .unwrap();
+    let am = core_config(&s, "/fleet".to_owned()).alertmanager.unwrap();
+    assert_eq!(am.instance_for("luna"), "moon:1");
+
+    let (s, w) = config::parse("[alertmanager]\nuri = \"http://a\"\n").unwrap();
+    assert_eq!(s.alertmanager_url, None);
+    assert!(w.iter().any(|w| w.contains("alertmanager.uri")), "{w:?}");
+    assert_eq!(core_config(&s, "/fleet".to_owned()).alertmanager, None);
+    let e = config::parse("[alertmanager]\nurl = 1\n").unwrap_err();
+    assert!(e.contains("`alertmanager.url`"), "{e}");
 }
 
 /// Review finding 4: config, keymap and argument errors quote the operator's text, and were

@@ -18,6 +18,7 @@
 │revision  6a2f1c0e9d                  │
 │systemd   running                     │
 │failed    none                        │
+│alerts    none                        │
 │uptime    14d 0h (prometheus)         │
 │disk      93.5 GiB of 233.7 GiB used, │
 │          128.3 GiB free (prometheus) │
@@ -34,7 +35,6 @@
 │                                      │
 │                                      │
 │                                      │
-│                                      │
 └──────────────────────────────────────┘
 log: eval results stored in the cache: …
-OBSERVE │ settled │ 0 pending │ prom: ok
+OBSERVE │ settled │ 0 pending │ prom: o…

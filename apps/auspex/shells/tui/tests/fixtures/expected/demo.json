@@ -26,6 +26,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -80,6 +81,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -138,6 +140,7 @@
       "failed_units": [
         "forgejo-runner.service"
       ],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -224,6 +227,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -278,6 +282,7 @@
       "deployed_revision": null,
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -333,6 +338,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -402,6 +408,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -458,6 +465,7 @@
       "deployed_revision": null,
       "system_state": null,
       "failed_units": null,
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -513,6 +521,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -909,6 +918,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -956,16 +966,24 @@
       "build_host": "localhost",
       "status": "unreachable",
       "badges": [
+        "failed_units",
         "unreachable"
       ],
       "settled": true,
-      "reason": "ssh: connect to host 192.168.1.20 port 22: Connection timed out",
+      "reason": "ssh: connect to host 192.168.1.20 port 22: Connection timed out; 1 alert firing",
       "current_system": null,
       "pending_system": "/nix/store/bp4hxan3hw9m2gv8m1fs7l0ds6kzcr5j-nixos-system-mars-25.11.20261101.6a2f1c0",
       "package_diff": null,
       "deployed_revision": null,
       "system_state": null,
       "failed_units": null,
+      "alerts": [
+        {
+          "name": "InstanceDown",
+          "severity": "critical",
+          "summary": "no scrape for 5 minutes"
+        }
+      ],
       "health": {
         "uptime_seconds": null,
         "root_disk": null,
@@ -997,6 +1015,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -1052,6 +1071,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -1139,6 +1159,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -1184,16 +1205,24 @@
       "build_host": "localhost",
       "status": "in_sync",
       "badges": [
-        "in_sync"
+        "in_sync",
+        "failed_units"
       ],
       "settled": true,
-      "reason": null,
+      "reason": "1 alert firing",
       "current_system": "/nix/store/xwwvsrrqpnnmlkkjihhgfddcbaa98776-nixos-system-terra-25.11.20261101.6a2f1c0",
       "pending_system": "/nix/store/xwwvsrrqpnnmlkkjihhgfddcbaa98776-nixos-system-terra-25.11.20261101.6a2f1c0",
       "package_diff": null,
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [
+        {
+          "name": "SmartDeviceUnhealthy",
+          "severity": "warning",
+          "summary": "SMART reports reallocated sectors"
+        }
+      ],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -1248,6 +1277,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,
@@ -1302,6 +1332,7 @@
       "deployed_revision": null,
       "system_state": null,
       "failed_units": null,
+      "alerts": [],
       "health": {
         "uptime_seconds": null,
         "root_disk": null,
@@ -1331,6 +1362,7 @@
       "deployed_revision": "6a2f1c0e9d",
       "system_state": "running",
       "failed_units": [],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1209650,

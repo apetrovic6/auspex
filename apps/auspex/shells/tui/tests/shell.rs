@@ -117,7 +117,11 @@ async fn a_machine_the_evaluator_finishes_without_is_an_error_on_its_row() {
     );
     let view = shell.view();
     assert_eq!(row(&view, "terra").status, Badge::EvalError);
-    assert_eq!(row(&view, "terra").reason.as_deref(), Some(EVAL_MISSING));
+    // terra has a scripted alert, which an eval error does not hide.
+    assert_eq!(
+        row(&view, "terra").reason,
+        Some(format!("{EVAL_MISSING}; 1 alert firing"))
+    );
     assert!(!view.refresh.timed_out);
 }
 

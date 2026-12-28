@@ -537,6 +537,16 @@ impl Shell {
                     shell.backend.prometheus(&op, &token).await
                 });
             }
+            Effect::Alerts(request) => {
+                let id = request.operation.id;
+                let token = self.open(id);
+                let shell = Arc::clone(self);
+                self.one_shot(
+                    id,
+                    request,
+                    async move { shell.backend.alerts(&token).await },
+                );
+            }
             Effect::ForgeHead(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);

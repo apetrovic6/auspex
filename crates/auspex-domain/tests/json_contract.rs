@@ -8,6 +8,7 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 
+use auspex_domain::alerts::Alert;
 use auspex_domain::eval::{EvalFailure, EvalOutcome, parse_eval_line};
 use auspex_domain::fleet::{
     Machine, MachineClass, SharedIp, TargetSource, parse_inventory, resolve_target, shared_ips,
@@ -143,6 +144,10 @@ fn rest(
         age_seconds: 15,
     };
 
+    let firing = [
+        Alert::new("DiskFillingUp", Some("warning"), Some("/ is nearly full")).unwrap(),
+        Alert::new("Watchdog", None, None).unwrap(),
+    ];
     let reports = machines
         .iter()
         .map(|m| {
@@ -162,6 +167,12 @@ fn rest(
                     NarCache::NotApplicable
                 },
                 frozen: m.name == "cerberus",
+                // All three states of `alerts`: firing, none, and unknown (`null`) for the rest.
+                alerts: match m.name.as_str() {
+                    "cerberus" => Some(&firing),
+                    "terra" => Some(&[]),
+                    _ => None,
+                },
                 ..MachineFacts::default()
             };
             machine_report(
@@ -206,6 +217,17 @@ fn compare_snapshot(report: &FleetReport, file: &str) {
         want, pretty,
         "the --json shape changed; see this file's header"
     );
+}
+
+/// `alerts` is an addition to version 1: a report written without it reads as unknown.
+#[test]
+fn a_report_without_alerts_reads_as_unknown() {
+    let mut old = snapshot();
+    for m in old["machines"].as_array_mut().unwrap() {
+        m.as_object_mut().unwrap().remove("alerts");
+    }
+    let parsed: auspex_domain::report::FleetReport = serde_json::from_value(old).unwrap();
+    assert!(parsed.machines.iter().all(|m| m.alerts.is_none()));
 }
 
 #[test]

@@ -23,6 +23,7 @@
       "deployed_revision": null,
       "system_state": null,
       "failed_units": null,
+      "alerts": null,
       "health": {
         "uptime_seconds": null,
         "root_disk": null,
@@ -45,16 +46,29 @@
       "status": "in_sync",
       "badges": [
         "in_sync",
+        "failed_units",
         "frozen"
       ],
       "settled": true,
-      "reason": null,
+      "reason": "2 alerts firing",
       "current_system": "/nix/store/3123456789abcdfghijklmnpqrsvwxyz-nixos-system-cerberus",
       "pending_system": "/nix/store/3123456789abcdfghijklmnpqrsvwxyz-nixos-system-cerberus",
       "package_diff": null,
       "deployed_revision": null,
       "system_state": "running",
       "failed_units": [],
+      "alerts": [
+        {
+          "name": "DiskFillingUp",
+          "severity": "warning",
+          "summary": "/ is nearly full"
+        },
+        {
+          "name": "Watchdog",
+          "severity": null,
+          "summary": null
+        }
+      ],
       "health": {
         "uptime_seconds": null,
         "root_disk": null,
@@ -94,6 +108,7 @@
       "deployed_revision": null,
       "system_state": null,
       "failed_units": null,
+      "alerts": null,
       "health": {
         "uptime_seconds": {
           "value": 5000,
@@ -143,6 +158,7 @@
       "deployed_revision": null,
       "system_state": null,
       "failed_units": null,
+      "alerts": null,
       "health": {
         "uptime_seconds": null,
         "root_disk": null,
@@ -174,6 +190,7 @@
       "deployed_revision": null,
       "system_state": null,
       "failed_units": null,
+      "alerts": null,
       "health": {
         "uptime_seconds": null,
         "root_disk": null,
@@ -365,6 +382,7 @@
       "failed_units": [
         "k3s.service"
       ],
+      "alerts": [],
       "health": {
         "uptime_seconds": {
           "value": 1010,

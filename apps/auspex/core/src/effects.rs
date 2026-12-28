@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 
+use auspex_domain::alerts::FiredAlert;
 use auspex_domain::ci::{CiStatus, HeadFacts};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::EvalOutcome;
@@ -185,6 +186,23 @@ pub type PrometheusAnswer = Result<BTreeMap<String, PromSample>, String>;
 
 impl Operation for PrometheusRequest {
     type Output = PrometheusAnswer;
+}
+
+/// Ask Alertmanager for every alert firing now. Only asked when Alertmanager is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertsRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The refresh it belongs to.
+    pub generation: Generation,
+}
+
+/// The alerts firing (not silenced, inhibited or unprocessed), or why Alertmanager could not be
+/// asked. Which machine each is about is the core's to decide.
+pub type AlertsAnswer = Result<Vec<FiredAlert>, String>;
+
+impl Operation for AlertsRequest {
+    type Output = AlertsAnswer;
 }
 
 /// Read `HEAD` of the fleet checkout for the CI badge: its commit, where it stands against its
@@ -887,6 +905,8 @@ pub enum Effect {
     Evaluate(EvalRequest),
     /// [`PrometheusRequest`].
     Prometheus(PrometheusRequest),
+    /// [`AlertsRequest`].
+    Alerts(AlertsRequest),
     /// [`ForgeHeadRequest`]: `HEAD` of the fleet checkout, for the CI badge.
     ForgeHead(ForgeHeadRequest),
     /// [`ForgeStatusRequest`]: the forge's combined status of that commit.

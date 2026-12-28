@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use auspex_core::effects::{
-    ActionKind, ActionRequest, AwaitAnswer, AwaitRequest, CacheRequest, ClosureAnswer,
-    DeployedClosureRequest, EvalRequest, ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer,
-    ForgeStatusRequest, InventoryAnswer, InventoryRequest, KubeAnswer, KubeOp, KubeReply,
-    KubeRequest, PendingClosureRequest, PreflightAnswer, PreflightRequest, ProbeRequest,
+    ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest, CacheRequest,
+    ClosureAnswer, DeployedClosureRequest, EvalRequest, ForgeHeadAnswer, ForgeHeadRequest,
+    ForgeStatusAnswer, ForgeStatusRequest, InventoryAnswer, InventoryRequest, KubeAnswer, KubeOp,
+    KubeReply, KubeRequest, PendingClosureRequest, PreflightAnswer, PreflightRequest, ProbeRequest,
     PrometheusAnswer, PrometheusRequest, ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
 };
 use auspex_domain::fleet::ConnectTimeout;
@@ -30,7 +30,7 @@ use auspex_effects::kube::{self, KubeParams};
 use auspex_effects::nix::{self, EvalItem, EvalMachine, EvalParams, FlakeRef};
 use auspex_effects::ssh::{self, ControlDir, ProbeParams};
 use auspex_effects::{
-    CancellationToken, Cancelled, act, dns, narinfo, preflight, prometheus,
+    CancellationToken, Cancelled, act, alertmanager, dns, narinfo, preflight, prometheus,
     runners as forge_runners,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -153,6 +153,18 @@ impl Backend {
         match self {
             Self::Real(r) => r.prometheus(op, cancel).await,
             Self::Demo(d) => d.prometheus(op, cancel).await,
+        }
+    }
+
+    /// `Effect::Alerts`.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn alerts(&self, cancel: &CancellationToken) -> Result<AlertsAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.alerts(cancel).await,
+            Self::Demo(d) => d.alerts(cancel).await,
         }
     }
 
@@ -487,6 +499,7 @@ pub struct Real {
     /// The labels the config names; any other label the core asks for is a machine name
     /// and is looked up as `<name>:9100`.
     explicit_instances: BTreeSet<String>,
+    alertmanager_url: Option<String>,
     cache_url: Option<String>,
     /// The CI badge's forge, when `[forge]` is configured.
     forge: Option<ForgeAdapter>,
@@ -552,6 +565,7 @@ impl Real {
             dns_timeout: Duration::from_secs(t.ssh_connect.max(1)),
             prometheus_url: settings.prometheus.as_ref().map(|p| p.url.clone()),
             explicit_instances,
+            alertmanager_url: settings.alertmanager_url.clone(),
             cache_url: settings.cache_url.clone(),
             // The token file is read here, once, at start.
             forge: settings.forge.as_ref().map(|f| ForgeAdapter {
@@ -639,6 +653,7 @@ impl Real {
             dns_timeout: Duration::from_secs(5),
             prometheus_url: None,
             explicit_instances: BTreeSet::new(),
+            alertmanager_url: None,
             cache_url: None,
             forge: None,
             runner_forges: Vec::new(),
@@ -697,10 +712,12 @@ impl Real {
             notes.push(format!("ssh cannot be used, so every probe fails: {why}"));
         }
         if let Err(why) = &self.http
-            && (self.prometheus_url.is_some() || self.cache_url.is_some())
+            && (self.prometheus_url.is_some()
+                || self.alertmanager_url.is_some()
+                || self.cache_url.is_some())
         {
             notes.push(format!(
-                "no HTTP client, so Prometheus and the cache badge are off: {why}"
+                "no HTTP client, so Prometheus, Alertmanager and the cache badge are off: {why}"
             ));
         }
         if let Some(f) = &self.forge {
@@ -838,6 +855,17 @@ impl Real {
         )
         .await?;
         Ok(answer.map(|samples| rekey(samples, &asked)))
+    }
+
+    async fn alerts(&self, cancel: &CancellationToken) -> Result<AlertsAnswer, Cancelled> {
+        let Some(url) = &self.alertmanager_url else {
+            return Ok(Err("alertmanager is not configured".to_owned()));
+        };
+        let client = match &self.http {
+            Ok(c) => c,
+            Err(why) => return Ok(Err(why.clone())),
+        };
+        alertmanager::query(client, url, self.http_timeout, cancel).await
     }
 
     /// `Effect::ForgeHead` with the real `git`, each command bounded by the HTTP timeout.
@@ -1410,6 +1438,33 @@ mod tests {
             said.lock().unwrap().as_slice(),
             ["running clan: waiting for clan failed: x"]
         );
+    }
+
+    #[test]
+    fn a_missing_http_client_is_noted_for_alertmanager_alone() {
+        let mut real = Real::for_actions(OsString::from("nix"), None);
+        let noted = |r: &Real| r.notes().iter().any(|n| n.contains("Alertmanager"));
+        assert!(!noted(&real));
+        real.alertmanager_url = Some("http://127.0.0.1:1".to_owned());
+        assert!(noted(&real), "{:?}", real.notes());
+    }
+
+    #[tokio::test]
+    async fn a_hung_alertmanager_request_is_cancelled() {
+        // Never accepted: the connection opens and no answer comes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut real = Real::for_actions(OsString::from("nix"), None);
+        real.http = HttpClient::new();
+        real.http_timeout = Duration::from_secs(60);
+        real.alertmanager_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.cancel();
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(10), real.alerts(&cancel)).await;
+        assert_eq!(answer.expect("cancelled at once"), Err(Cancelled));
     }
 
     /// `u` runs the fleet's pinned `clan`, found from its lock. An environment variable that

@@ -17,6 +17,9 @@ pub struct Config {
     /// Prometheus, or `None` when it is not configured (then it is never asked, and every
     /// health value comes from ssh).
     pub prometheus: Option<PrometheusConfig>,
+    /// Alertmanager, or `None` when it is not configured (then it is never asked, and every
+    /// machine's alerts are unknown). Independent of [`Self::prometheus`].
+    pub alertmanager: Option<AlertmanagerConfig>,
     /// The CI badge, or `None` when `[forge]` is not configured (then nothing is read or asked:
     /// the badge is `off`).
     pub forge: Option<ForgeConfig>,
@@ -70,6 +73,24 @@ impl PrometheusConfig {
     #[must_use]
     pub fn instance_for<'a>(&'a self, machine: &'a str) -> &'a str {
         self.instances.get(machine).map_or(machine, String::as_str)
+    }
+}
+
+/// Alertmanager settings the core decides with. The URL is the adapter's, not the core's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AlertmanagerConfig {
+    /// Machine name to its `instance` label, for the machines whose config names one.
+    pub instances: BTreeMap<String, String>,
+}
+
+impl AlertmanagerConfig {
+    /// The `instance` label for `machine`: the configured one, or `<machine>:9100`.
+    #[must_use]
+    pub fn instance_for(&self, machine: &str) -> String {
+        self.instances
+            .get(machine)
+            .cloned()
+            .unwrap_or_else(|| format!("{machine}:9100"))
     }
 }
 

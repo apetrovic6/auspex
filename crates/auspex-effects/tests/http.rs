@@ -9,11 +9,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use auspex_domain::alerts::FiredAlert;
 use auspex_domain::observe::{DiskUsage, Load, Memory, PromSample, StorePath};
 use auspex_domain::status::NarCache;
 use auspex_effects::http::HttpClient;
 use auspex_effects::prometheus::{QUERY, query};
-use auspex_effects::{CancellationToken, Cancelled, narinfo};
+use auspex_effects::{CancellationToken, Cancelled, alertmanager, narinfo};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
@@ -596,4 +597,162 @@ async fn worst_answer_inner() {
     );
     // The body is held twice (the server's copy and the client's), 2 MiB each.
     assert!(grew < 16 * 1024, "{shape}: {grew} kB");
+}
+
+// --- Alertmanager --------------------------------------------------------------------------
+
+fn alert_json(instance: &str, name: &str, state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "labels": {"alertname": name, "instance": instance, "severity": "critical", "job": "node"},
+        "annotations": {"summary": "it \u{1b}[31mbroke", "description": "long"},
+        "status": {"state": state, "silencedBy": [], "inhibitedBy": []},
+        "fingerprint": "abc",
+    })
+}
+
+fn alerts_answer() -> String {
+    serde_json::json!([
+        alert_json("terra:9100", "Down", "active"),
+        alert_json("terra:9100", "Silenced", "suppressed"),
+        alert_json("terra:9100", "Waiting", "unprocessed"),
+        // No machine to give it to, and nothing to call it: skipped, not an error.
+        {"labels": {"alertname": "NoInstance"}, "status": {"state": "active"}},
+        {"labels": {"instance": "terra:9100"}, "status": {"state": "active"}},
+        {"labels": {"alertname": "Bare", "instance": "luna"}, "status": {"state": "active"}},
+    ])
+    .to_string()
+}
+
+/// `n` alerts with nothing but a state.
+fn many(n: usize) -> String {
+    format!(
+        "[{}]",
+        vec![r#"{"status":{"state":"active"}}"#; n].join(",")
+    )
+}
+
+fn am_route(_method: &str, target: &str) -> Reply {
+    let case = target.split('/').nth(1).unwrap_or("");
+    match case {
+        "am" => Reply::Status(200, alerts_answer()),
+        "fail" => Reply::Status(500, "boom".to_owned()),
+        "junk" => Reply::Status(200, "{\"status\":\"success\"}".to_owned()),
+        "quoted" => Reply::Status(200, "\"\\u001b[2Jsecret\"".to_owned()),
+        "big" => Reply::Status(200, " ".repeat(alertmanager::BODY_CAP + 1)),
+        "full" => Reply::Status(200, many(alertmanager::MAX_ALERTS)),
+        "many" => Reply::Status(200, many(alertmanager::MAX_ALERTS + 1)),
+        "slow" => Reply::Slow,
+        _ => Reply::Status(404, String::new()),
+    }
+}
+
+async fn ask_alerts(
+    client: &HttpClient,
+    url: &str,
+    timeout: Duration,
+) -> Result<Vec<FiredAlert>, String> {
+    alertmanager::query(client, url, timeout, &CancellationToken::new())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn alertmanager_keeps_the_active_alerts_that_name_a_machine() {
+    let Some(s) = serve(am_route).await else {
+        return;
+    };
+    let client = HttpClient::new().unwrap();
+    let url = format!("http://{}/am/", s.addr);
+    let got = ask_alerts(&client, &url, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        got.iter()
+            .map(|f| (f.instance.as_str(), f.alert.name()))
+            .collect::<Vec<_>>(),
+        [("terra:9100", "Down"), ("luna", "Bare")]
+    );
+    assert_eq!(got[0].alert.severity(), Some("critical"));
+    assert_eq!(got[0].alert.summary(), Some("it broke"));
+    assert_eq!(got[1].alert.severity(), None);
+
+    assert_eq!(
+        s.seen.lock().unwrap().clone(),
+        ["GET /am/api/v2/alerts?active=true&silenced=false&inhibited=false&unprocessed=false"]
+    );
+}
+
+#[tokio::test]
+async fn alertmanager_failures_are_one_line_reasons_without_the_url() {
+    let Some(s) = serve(am_route).await else {
+        return;
+    };
+    let client = HttpClient::new().unwrap();
+    let base = format!("http://{}", s.addr);
+    let t = Duration::from_secs(5);
+    let fail = async |case: &str| {
+        let e = ask_alerts(&client, &format!("{base}/{case}"), t)
+            .await
+            .unwrap_err();
+        assert!(!e.contains('\n') && !e.contains("127.0.0.1"), "{e}");
+        assert!(!e.contains('\u{1b}'), "{e:?}");
+        e
+    };
+
+    assert_eq!(
+        fail("fail").await,
+        "alertmanager answered HTTP 500 Internal Server Error"
+    );
+    for case in ["junk", "quoted"] {
+        let e = fail(case).await;
+        assert!(e.starts_with("alertmanager: malformed answer"), "{e}");
+    }
+    assert_eq!(
+        fail("big").await,
+        format!(
+            "alertmanager: the answer is larger than {} bytes",
+            alertmanager::BODY_CAP
+        )
+    );
+    let e = fail("many").await;
+    assert!(e.contains("more than 5000 alerts"), "{e}");
+    assert_eq!(
+        ask_alerts(&client, &format!("{base}/full"), t).await,
+        Ok(Vec::new()),
+        "exactly the cap is read"
+    );
+
+    let start = std::time::Instant::now();
+    let e = ask_alerts(&client, &format!("{base}/slow"), Duration::from_millis(300))
+        .await
+        .unwrap_err();
+    assert_eq!(e, "alertmanager: no answer within 300 ms");
+    assert!(start.elapsed() < Duration::from_secs(3));
+
+    let e = ask_alerts(&client, "http://user:hunter2@127.0.0.1/", t)
+        .await
+        .unwrap_err();
+    assert!(e.contains("credentials") && !e.contains("hunter2"), "{e}");
+}
+
+#[tokio::test]
+async fn alertmanager_cancel() {
+    let Some(s) = serve(am_route).await else {
+        return;
+    };
+    let client = HttpClient::new().unwrap();
+    let cancel = CancellationToken::new();
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.cancel();
+    });
+    let r = alertmanager::query(
+        &client,
+        &format!("http://{}/slow", s.addr),
+        Duration::from_secs(30),
+        &cancel,
+    )
+    .await;
+    assert_eq!(r, Err(Cancelled));
 }

@@ -27,4 +27,4 @@
 │└Tab notes · q/esc close ────────────────────────────────────────────────────────────────────────────────────────────┘│
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 log: demo: a scripted fleet; no machine, cache or network is contacted
-ACT │ update luna: succeeded │ scanning │ 1 pending │ prom: ok                                                    ? help
+ACT │ update luna: succeeded │ scanning │ 1 pending │ prom: ok │ alerts: ok                                       ? help

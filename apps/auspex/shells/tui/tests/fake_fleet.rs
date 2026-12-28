@@ -438,9 +438,9 @@ fn the_eval_timeout_cuts_a_hung_evaluator_before_the_deadline() {
     assert!(!stdout.contains("did not settle"), "{stdout}");
 }
 
-/// A one-shot HTTP/1.1 responder on 127.0.0.1 for both HTTP adapters: Prometheus's query
-/// gets `prometheus`; `HEAD /<cached>.narinfo` gets 200, any other narinfo 404.
-fn serve(prometheus: String, cached: &str) -> u16 {
+/// A one-shot HTTP/1.1 responder on 127.0.0.1 for the HTTP adapters: Prometheus's query
+/// gets `prometheus` and Alertmanager's `alerts`, each 404 when `None`; `HEAD /<cached>.narinfo` gets 200, any other narinfo 404.
+fn serve(prometheus: Option<String>, alerts: Option<String>, cached: &str) -> u16 {
     use std::io::{Read as _, Write as _};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -455,13 +455,15 @@ fn serve(prometheus: String, cached: &str) -> u16 {
             }
             let head = String::from_utf8_lossy(&head);
             let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
-            let (status, body) = if path.starts_with("/api/v1/query") {
-                ("200 OK", prometheus.clone())
-            } else if path == cached {
-                ("200 OK", String::new())
+            let found = if path.starts_with("/api/v1/query") {
+                prometheus.clone()
+            } else if path.starts_with("/api/v2/alerts") {
+                alerts.clone()
             } else {
-                ("404 Not Found", String::new())
+                (path == cached).then(String::new)
             };
+            let (status, body) =
+                found.map_or(("404 Not Found", String::new()), |body| ("200 OK", body));
             let head_only = head.starts_with("HEAD");
             let _ = write!(
                 s,
@@ -488,7 +490,7 @@ fn prometheus_answers_and_the_cached_badge_reach_the_report() {
     let prometheus = format!(
         r#"{{"status":"success","data":{{"resultType":"vector","result":[{{"metric":{{"instance":"terra:9100","auspex_metric":"scraped"}},"value":[0,"{now}"]}},{{"metric":{{"instance":"terra:9100","auspex_metric":"uptime"}},"value":[0,"4242"]}}]}}}}"#
     );
-    let port = serve(prometheus, hash);
+    let port = serve(Some(prometheus), None, hash);
     let nix = nix_ok(&t, dir.path());
     let eval = eval_recording(&t, dir.path(), &pending);
     let ssh = ssh_recording(&t, dir.path(), &store("nixos-system-terra"));
@@ -563,6 +565,152 @@ fn prometheus_unavailable_is_said_on_stderr() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains("prometheus unavailable"), "{stderr}");
+}
+
+#[test]
+fn alerts_reach_the_report_with_their_badge() {
+    let Some(t) = tools(&[]) else { return };
+    let dir = tempdir();
+    // luna is unreachable: its alert is all there is to show.
+    let port = serve(
+        None,
+        Some(r#"[{"labels":{"alertname":"InstanceDown","instance":"luna:9100","severity":"critical"},
+            "annotations":{"summary":"no scrape"},"status":{"state":"active"}}]"#
+            .to_owned()),
+        "none",
+    );
+    let (nix, eval, ssh) = (
+        nix_ok(&t, dir.path()),
+        eval_ok(&t, dir.path()),
+        ssh_ok(&t, dir.path()),
+    );
+    let cfg = config(
+        dir.path(),
+        &format!("[alertmanager]\nurl = \"http://127.0.0.1:{port}\"\n"),
+    );
+    let mut cmd = auspex(dir.path());
+    cmd.args(["--json", "--config"])
+        .arg(&cfg)
+        .arg("--flake")
+        .arg(flake_dir(dir.path()));
+    with_fakes(&mut cmd, &nix, &eval, &ssh);
+    let out = run_within(&mut cmd, LIMIT);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("alertmanager unavailable"), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let machine = |name: &str| {
+        report["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let luna = machine("luna");
+    assert_eq!(
+        luna["alerts"],
+        serde_json::json!([
+            {"name": "InstanceDown", "severity": "critical", "summary": "no scrape"}
+        ])
+    );
+    assert!(
+        luna["badges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "failed_units"),
+        "{luna:#}"
+    );
+    assert!(
+        luna["reason"].as_str().unwrap().ends_with("1 alert firing"),
+        "{luna:#}"
+    );
+    assert_eq!(machine("terra")["alerts"], serde_json::json!([]));
+}
+
+#[test]
+fn alertmanager_unavailable_is_said_on_stderr_and_is_not_a_failure() {
+    let Some(t) = tools(&[]) else { return };
+    let dir = tempdir();
+    // A port nothing listens on: bound, then released.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (nix, eval, ssh) = (
+        nix_ok(&t, dir.path()),
+        eval_ok(&t, dir.path()),
+        ssh_ok(&t, dir.path()),
+    );
+    let cfg = config(
+        dir.path(),
+        &format!("[alertmanager]\nurl = \"http://127.0.0.1:{port}\"\n"),
+    );
+    let mut cmd = auspex(dir.path());
+    cmd.args(["--json", "--config"])
+        .arg(&cfg)
+        .arg("--flake")
+        .arg(flake_dir(dir.path()));
+    with_fakes(&mut cmd, &nix, &eval, &ssh);
+    let out = run_within(&mut cmd, LIMIT);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("alertmanager unavailable, so alerts are unknown"),
+        "{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["alerts"].is_null()),
+        "{report:#}"
+    );
+}
+
+/// A server that never answers is cut off by `timeouts.probe`, well before the global deadline.
+#[test]
+fn a_hung_alertmanager_is_cut_off_by_the_probe_timeout() {
+    let Some(t) = tools(&[]) else { return };
+    let dir = tempdir();
+    // Never accepted: the connection opens and no answer comes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (nix, eval, ssh) = (
+        nix_ok(&t, dir.path()),
+        eval_ok(&t, dir.path()),
+        ssh_ok(&t, dir.path()),
+    );
+    let cfg = config(
+        dir.path(),
+        &format!(
+            "[timeouts]\nprobe = 5\nsettle = 30\n[alertmanager]\nurl = \"http://127.0.0.1:{port}\"\n"
+        ),
+    );
+    let mut cmd = auspex(dir.path());
+    cmd.args(["--json", "--config"])
+        .arg(&cfg)
+        .arg("--flake")
+        .arg(flake_dir(dir.path()));
+    with_fakes(&mut cmd, &nix, &eval, &ssh);
+    let out = run_within(&mut cmd, LIMIT);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("no answer within 5000 ms"), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["alerts"].is_null()),
+        "{report:#}"
+    );
 }
 
 /// Review C5: an empty fleet printed nothing at all.

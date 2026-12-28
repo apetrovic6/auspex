@@ -6,7 +6,8 @@
 //! (`luna`, which answers last), a dead host (`mars`, ssh times out) and a failed unit
 //! (`cerberus`), plus enough ordinary machines to scroll, a long name to truncate, an eval
 //! error, a host-key failure, a reboot pending, a darwin host, and two hostname targets that
-//! resolve to one address.
+//! resolve to one address. Alertmanager has an alert for `terra`, otherwise healthy, and one
+//! for the dead `mars`.
 //!
 //! Answers wait a scripted delay first, so the TUI shows spinners settling one by one. The
 //! delays are tokio timers: with time paused (the snapshot tests) they elapse at once and
@@ -14,14 +15,17 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use auspex_core::effects::{
-    CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest, InventoryAnswer,
-    PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest,
-    ResolveRequest,
+    AlertsAnswer, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest,
+    InventoryAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
+    PrometheusRequest, ResolveRequest,
 };
-use auspex_core::{Config, DiffConfig, FreezeConfig, PrometheusConfig};
+use auspex_core::{AlertmanagerConfig, Config, DiffConfig, FreezeConfig, PrometheusConfig};
+use auspex_domain::alerts::{Alert, FiredAlert};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::{EvalFailure, EvalOutcome, EvalSuccess};
 use auspex_domain::fleet::parse_inventory;
@@ -63,6 +67,7 @@ pub fn config() -> Config {
             instances: BTreeMap::new(),
             max_age_seconds: 60,
         }),
+        alertmanager: Some(AlertmanagerConfig::default()),
         forge: None,
         runners: None,
         binary_cache: true,
@@ -450,14 +455,16 @@ pub enum Fault {
     FreezeGate,
 }
 
-/// The script. `Demo::default()` is what `--demo` runs; the two fields exist for the shell's
-/// own tests, to make the evaluator misbehave in the two ways the shell must not hide.
+/// The script. `Demo::default()` is what `--demo` runs; the fields exist for the shell's
+/// own tests, to make the evaluator or Alertmanager misbehave in ways the shell must not hide.
 #[derive(Debug, Default)]
 pub struct Demo {
     /// Machines the evaluator finishes without a result for.
     pub omit_from_eval: Vec<String>,
     /// The evaluator's stream ends with no `Finished` at all.
     pub end_without_finished: bool,
+    /// Alertmanager never answers; set when the request is cancelled.
+    pub hang_alerts: Option<Arc<AtomicBool>>,
     /// Run `u` and `b` for real, with these adapters (fake `clan` and `nix` programs), over the
     /// scripted fleet. `None`: actions are scripted too and touch nothing.
     pub real_actions: Option<Box<crate::backend::Real>>,
@@ -566,6 +573,43 @@ impl Demo {
                     age_seconds: 12,
                 };
                 (i.clone(), sample)
+            })
+            .collect()))
+    }
+
+    /// An alert on an otherwise healthy machine (`terra`), and one on the dead host, where it
+    /// is all there is.
+    pub(crate) async fn alerts(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<AlertsAnswer, Cancelled> {
+        if let Some(cancelled) = &self.hang_alerts {
+            cancel.cancelled().await;
+            cancelled.store(true, Ordering::SeqCst);
+            return Err(Cancelled);
+        }
+        after(260, cancel).await?;
+        let fired = [
+            (
+                "terra:9633",
+                "SmartDeviceUnhealthy",
+                "warning",
+                "SMART reports reallocated sectors",
+            ),
+            (
+                "mars:9100",
+                "InstanceDown",
+                "critical",
+                "no scrape for 5 minutes",
+            ),
+        ];
+        Ok(Ok(fired
+            .into_iter()
+            .filter_map(|(instance, name, severity, summary)| {
+                Some(FiredAlert {
+                    instance: instance.to_owned(),
+                    alert: Alert::new(name, Some(severity), Some(summary))?,
+                })
             })
             .collect()))
     }
