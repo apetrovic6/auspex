@@ -58,6 +58,8 @@ pub enum Action {
     /// The CI runners tab: every runner the forges list, with its machine's unit, memory and
     /// the queue (read-only).
     Runners,
+    /// The journal of the selected machine's failed unit; again, the next one (read-only).
+    Journal,
     /// Toggle act mode (asks first; off again at once).
     Act,
     /// Update the selected machine (act mode only).
@@ -77,7 +79,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the help overlay lists them.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Down,
         Self::Up,
         Self::HalfPageDown,
@@ -91,6 +93,7 @@ impl Action {
         Self::Log,
         Self::Diff,
         Self::Runners,
+        Self::Journal,
         Self::Act,
         Self::Update,
         Self::UpdateAll,
@@ -123,6 +126,7 @@ impl Action {
             Self::Log => "log",
             Self::Diff => "diff",
             Self::Runners => "runners",
+            Self::Journal => "journal",
             Self::Act => "act",
             Self::Update => "update",
             Self::UpdateAll => "update_all",
@@ -153,6 +157,7 @@ impl Action {
             Self::Log => "log tab: action output (Tab: notes)",
             Self::Diff => "package diff (q closes)",
             Self::Runners => "CI runners tab (q closes)",
+            Self::Journal => "failed unit's journal (again: next)",
             Self::Act => "toggle act mode (asks first)",
             Self::Update => "update the machine (act mode)",
             Self::UpdateAll => "update all that are pending (act mode)",
@@ -183,6 +188,7 @@ impl Action {
             Self::Log => &["L"],
             Self::Diff => &["d"],
             Self::Runners => &["R"],
+            Self::Journal => &["J"],
             Self::Act => &["A"],
             Self::Update => &["u"],
             Self::UpdateAll => &["U"],

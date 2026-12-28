@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use auspex_domain::journal::Journal;
 use auspex_domain::report::FleetReport;
 
 use crate::effects::{ActionEnd, ActionKind, Generation};
@@ -45,6 +46,8 @@ pub struct ViewModel {
     pub search: Option<SearchView>,
     /// Whether the help overlay is open.
     pub help_open: bool,
+    /// The journal view (`J`), while it is open.
+    pub journal: Option<JournalView>,
     /// The user asked to quit and nothing is left running. The shell exits once it has drawn
     /// this: every outstanding request has been cancelled, and an action that was running has
     /// been killed, reaped and answered.
@@ -62,6 +65,42 @@ pub struct ViewModel {
     pub notice: Option<String>,
     /// Which machines are frozen, and from where.
     pub freeze: FreezeView,
+}
+
+/// The journal view: a failed unit of the selected machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalView {
+    /// The machine.
+    pub machine: String,
+    /// The unit, or `None` when there is none to name.
+    pub unit: Option<String>,
+    /// Which of the machine's failed units this is, from 1, and how many there are.
+    pub position: Option<(usize, usize)>,
+    /// What there is to show.
+    pub state: JournalState,
+}
+
+/// What the journal view shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalState {
+    /// Asked, no answer yet.
+    Loading,
+    /// journalctl answered: entries, none, or not readable by this login.
+    Read(Journal),
+    /// The query failed; one line or a few saying why.
+    Failed(String),
+    /// The machine has no failed unit.
+    NoFailedUnit,
+    /// The probe could not read the failed-unit list, so nobody knows whether there is one.
+    UnitsUnknown,
+    /// No probe has answered yet.
+    NotProbed,
+    /// The probe (or the target) failed: why.
+    Unreachable(String),
+    /// A Mac: no systemd, so no journal. Nothing is asked.
+    Mac,
+    /// The unit's name may not be sent to a shell: why. Nothing is asked.
+    Refused(String),
 }
 
 /// Which machines are frozen: what the report's `frozen` flags and `f` are drawn from.

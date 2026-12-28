@@ -1,0 +1,96 @@
+//! What the journal view (`J`) says: the unit's entries, or in words why there are none.
+//!
+//! Every state of [`JournalState`] has its own sentence, so "nothing to show" never reads as
+//! "nothing went wrong". Text from the machine or ssh is made safe here as well as where it
+//! was obtained.
+
+use std::fmt::Write as _;
+
+use auspex_core::{JournalState, JournalView};
+use auspex_domain::journal::Journal;
+use auspex_domain::text::{sanitize_line, sanitized_tail};
+
+/// What a line of the view is, for styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A journal entry.
+    Entry,
+    /// auspex's own words.
+    Note,
+    /// A failure.
+    Trouble,
+}
+
+/// How many lines of a failure are shown.
+const REASON_LINES: usize = 5;
+
+/// The frame's title, without the spaces around it.
+#[must_use]
+pub fn title(view: &JournalView) -> String {
+    let mut title = format!("journal: {}", view.machine);
+    if let Some(unit) = &view.unit {
+        title.push(' ');
+        title.push_str(unit);
+    }
+    if let Some((at, of)) = view.position {
+        let _ = write!(title, " ({at}/{of})");
+    }
+    title
+}
+
+/// The view's text, unwrapped, oldest entry first.
+#[must_use]
+pub fn lines(view: &JournalView) -> Vec<(Kind, String)> {
+    let note = |text: &str| vec![(Kind::Note, text.to_owned())];
+    let trouble = |head: &str, why: &str| {
+        std::iter::once(head.to_owned())
+            .chain(sanitized_tail(why, REASON_LINES))
+            .map(|l| (Kind::Trouble, l))
+            .collect()
+    };
+    match &view.state {
+        JournalState::Loading => note("loading…"),
+        JournalState::Read(Journal::Lines {
+            lines,
+            cut,
+            partial,
+        }) => {
+            let mut out = Vec::with_capacity(lines.len() + 2);
+            if *cut {
+                out.push((
+                    Kind::Note,
+                    "cut: only the newest entries are shown, long lines shortened".to_owned(),
+                ));
+            }
+            if *partial {
+                out.push((
+                    Kind::Note,
+                    "this login does not see every message (groups adm, systemd-journal, wheel)"
+                        .to_owned(),
+                ));
+            }
+            out.extend(lines.iter().map(|l| (Kind::Entry, l.clone())));
+            out
+        }
+        JournalState::Read(Journal::Empty) => note("no journal entries for this unit"),
+        JournalState::Read(Journal::Denied) => note(
+            "permission: this login may not read the unit's journal. Log in as root, or add the \
+             user to the systemd-journal group",
+        ),
+        JournalState::Failed(why) => trouble("could not read the journal:", why),
+        JournalState::NoFailedUnit => note("no failed unit on this machine"),
+        JournalState::UnitsUnknown => {
+            note("the probe could not read the failed-unit list, so there is no unit to ask about")
+        }
+        JournalState::NotProbed => note("not probed yet: press the journal key again later"),
+        JournalState::Unreachable(why) => trouble(
+            "the probe did not reach this machine, so its failed units are unknown:",
+            why,
+        ),
+        JournalState::Mac => note("a Mac has no systemd, so there is no journal to read"),
+        JournalState::Refused(why) => trouble(
+            "not asked: the unit's name may not be sent to a shell:",
+            &sanitize_line(why),
+        ),
+    }
+}

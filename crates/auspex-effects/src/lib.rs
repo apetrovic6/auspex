@@ -24,6 +24,7 @@
 //! - [`narinfo`]: the "already cached" badge.
 //! - [`closure`]: the two closure queries behind the package preview: a machine's
 //!   `/run/current-system` over ssh, and the pending toplevel from the local store or the cache.
+//! - [`journal`]: a failed unit's journal, read over ssh.
 //! - [`preflight`]: what the checks before an update look up: `git status` of the fleet repository
 //!   and the pending closure's size.
 //! - [`deploylog`]: the local SQLite log of every action (deploy, build, reboot, …), a documented
@@ -125,6 +126,7 @@ pub mod fleetlock;
 pub mod forge;
 pub mod freeze;
 pub mod http;
+pub mod journal;
 pub mod kube;
 pub mod narinfo;
 pub mod nix;

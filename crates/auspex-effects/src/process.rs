@@ -431,6 +431,10 @@ pub struct Tail {
     scratch: Vec<u8>,
     cap: usize,
     pub done: bool,
+    /// Earlier bytes were dropped to stay within the cap.
+    pub truncated: bool,
+    /// The stream really ended, as opposed to a read error.
+    pub eof: bool,
 }
 
 impl Tail {
@@ -440,18 +444,25 @@ impl Tail {
             scratch: vec![0; 8192],
             cap,
             done: false,
+            truncated: false,
+            eof: false,
         }
     }
 
     /// One read. Cancel-safe.
     pub async fn step<R: AsyncRead + Unpin>(&mut self, r: &mut R) {
         match r.read(&mut self.scratch).await {
-            Ok(0) | Err(_) => self.done = true,
+            Ok(0) => {
+                self.done = true;
+                self.eof = true;
+            }
+            Err(_) => self.done = true,
             Ok(n) => {
                 self.buf.extend_from_slice(&self.scratch[..n]);
                 if self.buf.len() > self.cap {
                     let excess = self.buf.len() - self.cap;
                     self.buf.drain(..excess);
+                    self.truncated = true;
                 }
             }
         }
@@ -623,11 +634,79 @@ pub async fn run(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> io::Result<Ran> {
+    let out = Stdout::Head(Head::new(limits.stdout));
+    run_keeping(cmd, stdin, on_exit, limits, out, deadline, cancel).await
+}
+
+/// [`run`], keeping the **last** `limits.stdout` bytes of stdout instead of the first: for
+/// output whose newest part is the useful one. Passing the cap does not stop the process (never
+/// [`End::Overflow`]); [`Ran::stdout_truncated`] says the start was dropped.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_tail(
+    cmd: Command,
+    stdin: Option<Vec<u8>>,
+    on_exit: OnExit,
+    limits: Limits,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<Ran> {
+    let out = Stdout::Tail(Tail::new(limits.stdout));
+    run_keeping(cmd, stdin, on_exit, limits, out, deadline, cancel).await
+}
+
+/// Which end of stdout is kept.
+enum Stdout {
+    Head(Head),
+    Tail(Tail),
+}
+
+impl Stdout {
+    const fn done(&self) -> bool {
+        match self {
+            Self::Head(h) => h.done,
+            Self::Tail(t) => t.done,
+        }
+    }
+
+    /// Past a cap that ends the run.
+    const fn overflowed(&self) -> bool {
+        matches!(self, Self::Head(h) if h.truncated)
+    }
+
+    async fn step(&mut self, pipe: &mut Option<ChildStdout>) {
+        match (self, pipe) {
+            (Self::Head(h), Some(p)) => h.step(p).await,
+            (Self::Tail(t), Some(p)) => t.step(p).await,
+            (Self::Head(h), None) => h.done = true,
+            (Self::Tail(t), None) => t.done = true,
+        }
+    }
+
+    /// The bytes kept, whether any were dropped, and whether the stream ended.
+    fn finish(self) -> (Vec<u8>, bool, bool) {
+        match self {
+            Self::Head(h) => (h.buf, h.truncated, h.eof),
+            Self::Tail(t) => (t.buf, t.truncated, t.eof),
+        }
+    }
+}
+
+async fn run_keeping(
+    cmd: Command,
+    stdin: Option<Vec<u8>>,
+    on_exit: OnExit,
+    limits: Limits,
+    mut out: Stdout,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<Ran> {
     let mut sp = spawn(cmd, stdin.is_some(), on_exit, limits.memory)?;
     let mut out_pipe: Option<ChildStdout> = sp.child.stdout.take();
     let mut err_pipe: Option<ChildStderr> = sp.child.stderr.take();
     let stdin_pipe = sp.child.stdin.take();
-    let mut out = Head::new(limits.stdout);
     let mut err = Tail::new(limits.stderr);
 
     // Written concurrently with reading, so a child that prints before it reads its input
@@ -657,8 +736,8 @@ pub async fn run(
             () = cancel.cancelled() => break End::Cancelled,
             () = sleep_until(deadline) => break End::TimedOut,
             () = &mut writer, if !written => written = true,
-            () = step_out(&mut out, &mut out_pipe), if !out.done => {
-                if out.truncated {
+            () = out.step(&mut out_pipe), if !out.done() => {
+                if out.overflowed() {
                     break End::Overflow;
                 }
             }
@@ -678,13 +757,13 @@ pub async fn run(
         } else {
             grace
         };
-        while !(out.done && err.done) {
+        while !(out.done() && err.done) {
             tokio::select! {
                 biased;
                 () = sleep_until(limit) => break,
                 // Past the grace, only an unfinished stdout is waited for.
-                () = sleep_until(grace), if out.done => break,
-                () = step_out(&mut out, &mut out_pipe), if !out.done => {}
+                () = sleep_until(grace), if out.done() => break,
+                () = out.step(&mut out_pipe), if !out.done() => {}
                 () = err.step_opt(&mut err_pipe), if !err.done => {}
             }
         }
@@ -693,24 +772,18 @@ pub async fn run(
     // Past the cap is past the cap, whether or not the exit was seen first (review of
     // `ca2cc3f`, B2).
     let end = match end {
-        End::Exited(_) if out.truncated => End::Overflow,
+        End::Exited(_) if out.overflowed() => End::Overflow,
         other => other,
     };
+    let (stdout, stdout_truncated, stdout_eof) = out.finish();
     Ok(Ran {
         end,
         status,
-        stdout_truncated: out.truncated,
-        stdout_eof: out.eof,
-        stdout: out.buf,
+        stdout_truncated,
+        stdout_eof,
+        stdout,
         stderr: err.buf,
     })
-}
-
-async fn step_out(out: &mut Head, pipe: &mut Option<ChildStdout>) {
-    match pipe {
-        Some(p) => out.step(p).await,
-        None => out.done = true,
-    }
 }
 
 /// A human description of a spawn failure, naming the program.

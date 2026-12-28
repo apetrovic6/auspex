@@ -634,6 +634,26 @@ impl Shell {
                     .await
                 });
             }
+            // No slot to wait for: there is only ever one, and the operator is looking at it.
+            Effect::Journal(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                self.one_shot(op.id, request, async move {
+                    let timeout = Duration::from_secs(op.timeout_seconds);
+                    within(&token, timeout, "journal query", |token| {
+                        let shell = Arc::clone(&shell);
+                        let op = op.clone();
+                        async move {
+                            shell
+                                .backend
+                                .journal(&op, &token, &|waiting| shell.approval(waiting))
+                                .await
+                        }
+                    })
+                    .await
+                });
+            }
             Effect::Preflight(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);

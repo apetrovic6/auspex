@@ -62,6 +62,7 @@ colour, and `A` turns it off again at once. In observe mode `u` and `s` only say
 | `s` | Act mode only. Suspends the TUI and opens `ssh` to the selected machine (see below); when ssh ends the TUI is back, and the status bar says `ssh to luna exited (code N)`. |
 | `f` | Freezes the machine: `u` refuses it from then on (`luna is frozen; f to unfreeze`) and a later `U` will skip it. Shows `❄` in the list and `frozen` in the detail panel. **Needs no act mode**, because it only prevents changes. On a frozen machine `f` asks `unfreeze luna? updates to it will be possible again. y/N` (answered like every question: only once it could be read). A freeze is kept across restarts, per fleet, in `$XDG_STATE_HOME/auspex/state.toml` (see *Freezing* below), and every freeze and unfreeze is a row in the action log. |
 | `L` | The Log tab: the streamed output of the current and last action, standard error in its own colour, the last 10 000 lines of each, following the tail until you scroll up (`k`, `Ctrl-u`, `gg`; `G` follows again). `Tab` switches to the adapters' notes. |
+| `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
 | `R` | The Runners tab (see *CI runners* below): every runner the configured forges list, with its machine's unit, memory against its cap and badges, and what each forge's queue holds. Read-only; `q` or `Esc` closes it. |
 
 **`s` is your own ssh, not auspex's.** It runs `ssh -o ControlMaster=no -o ControlPath=<runtime dir>/auspex/%C [-p port] -- user@host` for the machine's target (the same user, host and port the probes use), with the terminal. auspex's own `-o` options come first, so your `ControlPath` and `ControlMaster` never apply, with a live master or without one. Your agent, your `SSH_ASKPASS` and your prompts (host keys, passwords, passphrases) work, because none of auspex's probe guards (`BatchMode`, no tty, askpass removed) apply to it. **Which connection it uses depends on whether auspex holds a live control master for that host.** If it does, the session is a channel on *that* connection: no second agent approval, but the connection is auspex's, so its settings decide the transport, not your `~/.ssh/config`: a keepalive of 5 s (a network drop of about 15 s ends the session: 5 s times `ServerAliveCountMax`, which is 3 unless the machine's options set it, 1 to 5, so 5 to 25 s; a direct ssh under your own keepalive settings might have survived it), and its `Compression`, `TCPKeepAlive` and `IPQoS`. What is per session still follows your config (`ForwardAgent`, `RemoteCommand`, `SendEnv`, the tty). If there is no live master, ssh connects directly under your `~/.ssh/config` entirely, and leaves no master behind (a socket left by a dead master makes ssh print `Control socket connect(...): Connection refused` first). While ssh runs auspex draws nothing and reads no key (its probes and an update's output carry on, and the Log tab has them when you are back), and Ctrl-C, Ctrl-\ and Ctrl-Z go to ssh: Ctrl-Z does not suspend it (auspex has no job control to bring it back, so a stopped ssh is continued at once). Signals: ssh is in auspex's process group, so the terminal's own signals reach auspex as well as ssh and auspex ignores them: that includes a `kill -INT` or `kill -QUIT` aimed at auspex from another terminal while ssh runs (SIGTERM and SIGHUP are obeyed, below). After ssh ends auspex waits 100 ms for a late copy of such a signal and discards it, which is a timing heuristic: on a very loaded machine one that is noticed later still quits auspex. The SIGTSTP handler, installed the first time you press `s`, stays for the rest of the run, so a `kill -TSTP` aimed at auspex itself no longer stops it. ssh may leave your terminal in raw mode (it cannot restore it when it is killed): auspex saves the terminal's modes before ssh and puts them back as soon as it ends, on every path. A panic in auspex while ssh runs writes only its message, as plain text with no escape sequences, to the terminal ssh is using; it does not touch the terminal's modes or screen. **To get back, leave ssh the way you would anywhere: `exit`, Ctrl-D, or `~.` on a new line.** Whatever its exit code, or if it was killed, the TUI redraws and says how it ended; keys typed to a dead ssh are discarded. If auspex is sent `SIGTERM` or `SIGHUP` while ssh runs, it ends ssh (`SIGTERM`, then `SIGKILL` after 3 s), leaves your terminal as it is (normal screen, cursor shown) and exits with 128 plus the signal. `s` is refused with a reason in observe mode ("act mode is off (A)"), for a machine whose target did not parse, and in `--demo` (nothing real to ssh to); `--plain` and `--json` never have it.
@@ -771,6 +772,29 @@ sanitiser removes control and format characters, so a token with one inserted is
 once sanitised), checked whole, and only then cut to 100 characters (a token that straddles the cut
 would be shown but for its last character), and a text that held it is not shown at all. A refused token makes that entry
 a `forge error` row and sends nothing to it.
+
+## A failed unit's journal: `J`
+
+`J` (action `journal`, remappable) opens the journal of the selected machine's first failed unit;
+pressed again it goes to the next one, round to the first. `q` or `Esc` closes the view. It opens
+on the newest entry and the scroll keys move it (`k`/`j`, `Ctrl-u`/`Ctrl-d`, `gg`/`G`); every
+other key does nothing until it is closed. It is read-only and needs no act mode.
+
+The query runs only while you ask for it, never at a refresh, over the probe's ssh (same control
+master, same approval phase), with `journalctl --no-pager --output=short-iso --lines=200
+--unit='<name>'` on stdin to `/bin/sh -s`. It is bounded: 200 entries, the newest 256 KiB of
+output, 1000 characters a line (the view says when something was cut) and 60 seconds. Closing the
+view, moving to another unit or a refresh cancels it and kills its ssh.
+
+The unit's name is the machine's own word and goes back into a shell, so only a name in systemd's
+characters (`A-Z a-z 0-9 : _ . \ @ -`) with a unit type's suffix, at most 255 bytes, is sent;
+anything else, a leading `-` included (so the root `-.mount` and `-.slice` cannot be read), is
+refused and no ssh is started.
+
+The view says which of these it is: loading; the entries; no entries; no failed unit; the failed
+units could not be read; not probed yet; unreachable; a Mac (no systemd, nothing is asked); this
+login may not read the journal (journalctl's "not seeing messages from other users": log in as
+root or join `systemd-journal`); or what else failed.
 
 ## Package preview
 

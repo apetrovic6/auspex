@@ -86,6 +86,10 @@ pub struct Input {
     pub runners_open: bool,
     /// Its first visible line, set and clamped as [`Self::diff_scroll`] is.
     pub runners_scroll: usize,
+    /// How many rows the journal view (`J`) is scrolled up from its newest line; 0 follows the
+    /// end. Whether the view is open is the core's ([`Screen::journal_open`]). The drawing
+    /// clamps it, as it does the other scrolls.
+    pub journal_back: usize,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -97,6 +101,8 @@ pub struct Input {
 pub struct Screen {
     /// The core's help overlay is open.
     pub help_open: bool,
+    /// The core's journal view is open.
+    pub journal_open: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -119,6 +125,7 @@ impl Screen {
     pub fn from_view(view: &ViewModel, page: usize, since_refresh: Duration) -> Self {
         Self {
             help_open: view.help_open,
+            journal_open: view.journal.is_some(),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -181,6 +188,9 @@ impl Input {
             if screen.help_open {
                 return vec![Event::CloseHelp];
             }
+            if screen.journal_open {
+                return vec![Event::JournalClose];
+            }
             if self.diff_open {
                 self.diff_open = false;
                 return Vec::new();
@@ -230,7 +240,7 @@ impl Input {
         // Over the diff overlay a plain quit key (`q`, Esc by default) closes it; a quit key
         // that is a control chord (`ctrl-c` by default) still quits, as it does from help. It
         // is the keymap's own Quit binding either way, so a rebound or unbound chord follows.
-        if (self.diff_open || self.log_open || self.runners_open)
+        if (self.diff_open || self.log_open || self.runners_open || screen.journal_open)
             && action == Action::Quit
             && key.ctrl
         {
@@ -253,6 +263,9 @@ impl Input {
     ) -> Vec<Event> {
         let n = count.unwrap_or(1);
         let half = screen.page.max(1);
+        if screen.journal_open {
+            return self.journal_action(action, n, half);
+        }
         if self.diff_open {
             return self.diff_action(action, n, half);
         }
@@ -329,8 +342,48 @@ impl Input {
                 self.runners_scroll = 0;
                 Vec::new()
             }
+            Action::Journal => {
+                self.journal_back = 0;
+                vec![Event::Journal]
+            }
             Action::Quit => vec![Event::Quit],
         }
+    }
+
+    /// What an action does while the journal view is open: scroll it, go to the next failed
+    /// unit, or close it. Nothing else, as for the diff.
+    fn journal_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
+        let step = n.saturating_mul(half / 2).max(1);
+        match action {
+            Action::Quit => return vec![Event::JournalClose],
+            Action::Journal => {
+                self.journal_back = 0;
+                return vec![Event::Journal];
+            }
+            Action::Up => self.journal_back = self.journal_back.saturating_add(n),
+            Action::Down => self.journal_back = self.journal_back.saturating_sub(n),
+            Action::HalfPageUp => self.journal_back = self.journal_back.saturating_add(step),
+            Action::HalfPageDown => self.journal_back = self.journal_back.saturating_sub(step),
+            Action::Top => self.journal_back = usize::MAX,
+            Action::Bottom => self.journal_back = 0,
+            Action::Search
+            | Action::SearchNext
+            | Action::SearchPrevious
+            | Action::Refresh
+            | Action::Help
+            | Action::Command
+            | Action::Detail
+            | Action::Log
+            | Action::Diff
+            | Action::Runners
+            | Action::Act
+            | Action::Update
+            | Action::UpdateAll
+            | Action::Build
+            | Action::Shell
+            | Action::Freeze => {}
+        }
+        Vec::new()
     }
 
     /// What an action does while the runners tab is open: scroll it, or close it. As for the diff,
@@ -362,6 +415,7 @@ impl Input {
             | Action::Detail
             | Action::Log
             | Action::Diff
+            | Action::Journal
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -402,6 +456,7 @@ impl Input {
             | Action::Detail
             | Action::Log
             | Action::Runners
+            | Action::Journal
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -462,6 +517,7 @@ impl Input {
             | Action::Command
             | Action::Diff
             | Action::Runners
+            | Action::Journal
             | Action::Act
             | Action::Update
             | Action::UpdateAll

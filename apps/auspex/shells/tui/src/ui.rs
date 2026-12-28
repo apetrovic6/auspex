@@ -13,8 +13,8 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use auspex_core::{
-    ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView, Mode,
-    Phase, SourceStatus, ViewModel,
+    ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView,
+    JournalView, Mode, Phase, SourceStatus, ViewModel,
 };
 use auspex_domain::alerts::Alert;
 use auspex_domain::fleet::{Lint, TargetSource};
@@ -267,6 +267,9 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     if ui.input.runners_open {
         draw_runners(frame, main, view, ui, ctx);
     }
+    if let Some(journal) = &view.journal {
+        draw_journal(frame, main, journal, ui, ctx);
+    }
     if view.help_open {
         draw_help(frame, main, ctx);
     }
@@ -411,7 +414,7 @@ const fn health_source(s: HealthSource) -> &'static str {
     }
 }
 
-/// The optional sources that are configured: a source that is not has no line of its own.
+/// The optional sources that are configured: a source that is not configured has no line of its own.
 #[derive(Debug, Clone, Copy)]
 pub struct PanelSources {
     /// `[cache]`.
@@ -1044,17 +1047,25 @@ fn draw_help(frame: &mut Frame, area: Rect, ctx: &Context<'_>) {
         })
         .collect();
     // The blank line between the keys and the legend is the first thing to go when the keys
-    // have grown past what the pane holds: a help that loses its bottom border looks broken.
+    // have grown past what the pane holds, and then the legend takes two badges a row: a help
+    // that loses its last badge or its bottom border looks broken.
     if lines.len() + LEGEND.len() + 4 <= usize::from(area.height) {
         lines.push(Line::default());
     }
-    for b in LEGEND {
-        let glyph = b.glyph().unwrap_or(SPINNER[0]);
-        lines.push(Line::from(vec![
-            Span::styled(glyph, theme.badge(b)),
-            Span::raw(" "),
-            Span::styled(b.label(), theme.style(Role::Text)),
-        ]));
+    let per_row = if lines.len() + LEGEND.len() + 2 <= usize::from(area.height) {
+        1
+    } else {
+        2
+    };
+    for row in LEGEND.chunks(per_row) {
+        let mut spans = Vec::new();
+        for b in row {
+            let glyph = b.glyph().unwrap_or(SPINNER[0]);
+            spans.push(Span::styled(glyph, theme.badge(*b)));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(fit(b.label(), 24), theme.style(Role::Text)));
+        }
+        lines.push(Line::from(spans));
     }
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
     let rect = centred(area, 56, height);
@@ -1481,6 +1492,101 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ctx: 
                 theme.style(Role::Text),
             )),
             Kind::Note => Line::from(Span::styled(cut(text, width), theme.style(Role::Dim))),
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
+}
+
+/// The journal view (`J`): a failed unit's entries, wrapped, showing the newest first.
+///
+/// `ui.input.journal_back` counts rows up from the end and is clamped here and written back.
+fn draw_journal(
+    frame: &mut Frame,
+    area: Rect,
+    journal: &JournalView,
+    ui: &mut Ui,
+    ctx: &Context<'_>,
+) {
+    use crate::journal::{self, Kind as JKind};
+    let theme = ctx.theme;
+    let rect = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    frame.render_widget(Clear, rect);
+    let width = usize::from(rect.width.saturating_sub(2)).max(1);
+    let rows: Vec<(JKind, String)> = journal::lines(journal)
+        .into_iter()
+        .flat_map(|(kind, text)| {
+            // `wrap` splits at blanks, which would eat a continuation line's indent.
+            let wrapped = if text.width() <= width {
+                vec![text]
+            } else {
+                wrap(&text, width)
+            };
+            wrapped.into_iter().map(move |r| (kind, r))
+        })
+        .collect();
+    let inner_height = usize::from(rect.height.saturating_sub(2));
+    let last_start = rows.len().saturating_sub(inner_height.max(1));
+    ui.input.journal_back = ui.input.journal_back.min(last_start);
+    // Entries are read from the newest; a sentence, from its first row.
+    let entries = rows.iter().any(|(k, _)| *k == JKind::Entry);
+    let start = if entries {
+        last_start - ui.input.journal_back
+    } else {
+        0
+    };
+    let position = if rows.len() > inner_height {
+        format!(
+            " {}–{}/{} ",
+            start + 1,
+            (start + inner_height).min(rows.len()),
+            rows.len()
+        )
+    } else {
+        String::new()
+    };
+    let keys = |action| ctx.keymap.keys_for(action);
+    let close = keys(Action::Quit)
+        .into_iter()
+        .find(|k| k == "q")
+        .map_or_else(|| "esc".to_owned(), |_| "q/esc".to_owned());
+    let next = keys(Action::Journal)
+        .into_iter()
+        .next()
+        .filter(|_| journal.position.is_some_and(|(_, of)| of > 1))
+        .map_or_else(String::new, |k| format!("{k} next  "));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            cut(
+                &format!(" {} ", journal::title(journal)),
+                usize::from(rect.width.saturating_sub(4)),
+            ),
+            theme.style(Role::Title),
+        ))
+        .title_bottom(Span::styled(
+            format!("{position}{next}{close} close "),
+            theme.style(Role::Dim),
+        ))
+        .border_style(theme.style(Role::Dim))
+        .style(theme.base());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let shown: Vec<Line> = rows
+        .into_iter()
+        .skip(start)
+        .take(inner_height)
+        .map(|(kind, text)| {
+            let role = match kind {
+                JKind::Entry => Role::Text,
+                JKind::Note => Role::Dim,
+                JKind::Trouble => Role::Warning,
+            };
+            Line::from(Span::styled(text, theme.style(role)))
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), inner);
