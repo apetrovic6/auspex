@@ -150,10 +150,11 @@ fn shown(line: &str) -> (String, bool) {
     }
 }
 
-/// Reads the output of a `journalctl` that exited 0. `head_cut` says the start of `stdout` was
-/// dropped at the byte cap, so its first line is only an end of one. That line is left out: with
-/// its indent gone, text inside a message could pass for an entry. It is kept, marked, only
-/// when there is no other.
+/// Reads the output of a `journalctl` that exited 0.
+///
+/// `head_cut` says the start of `stdout` was dropped at the byte cap, so its first line is only
+/// an end of one. That line is left out: with its indent gone, text inside a message could pass
+/// for an entry. It is kept, marked, only when there is no other.
 ///
 /// # Errors
 ///

@@ -24,8 +24,9 @@ pub enum Kind {
 /// How many lines of a failure are shown.
 const REASON_LINES: usize = 5;
 
-/// The frame's title, without the spaces around it. `short` leaves the word "journal" out, for
-/// a narrow frame that has flags to show too.
+/// The frame's title, without the spaces around it.
+///
+/// `short` leaves the word "journal" out, for a narrow frame that has flags to show too.
 #[must_use]
 pub fn title(view: &JournalView, short: bool) -> String {
     let mut title = if short { "" } else { "journal: " }.to_owned();
