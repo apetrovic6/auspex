@@ -1,6 +1,7 @@
 //! How many commits a deployed revision is behind `HEAD` of the fleet checkout.
 //!
-//! Three `git` commands in the fleet directory, all read-only, all through [`crate::cache`]'s
+//! Three `git` commands (a fourth, to ask whether `HEAD` has a commit, only when one of them
+//! could not answer) in the fleet directory, all read-only, all through [`crate::cache`]'s
 //! hardened runner with no way to a remote, under one time budget: is the checkout shallow, is
 //! the commit here, and how many commits are on each side of it. The only argument that is not a
 //! constant is a [`DeployedCommit`]'s id, which is nothing but hex digits.
@@ -38,6 +39,11 @@ pub async fn commits_behind(
     commit: &DeployedCommit,
     cancel: &CancellationToken,
 ) -> Result<BehindAnswer, Cancelled> {
+    // Such a reference may name another directory (`?dir=`) or another commit than the
+    // checkout's `HEAD` (`?ref=`), so nothing about the checkout answers for it.
+    if flake.has_query() {
+        return Ok(Err(BehindUnknown::Query));
+    }
     let Some(dir) = flake.local_dir() else {
         return Ok(Err(BehindUnknown::NotARepository(
             "it is not a local directory".to_owned(),
@@ -61,6 +67,21 @@ fn why(failure: GitFailure) -> String {
         .chars()
         .take(WHY_CHARS)
         .collect()
+}
+
+/// `otherwise`, unless what is really wrong is that `HEAD` names no commit (a branch nothing
+/// was committed to yet).
+async fn or_no_head(
+    params: &GitParams<'_>,
+    dir: &Path,
+    otherwise: BehindUnknown,
+    cancel: &CancellationToken,
+) -> Result<BehindUnknown, Cancelled> {
+    let args = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+    Ok(match git_offline(params, dir, &args, CAP, cancel).await? {
+        Err(GitFailure::Exited { code: Some(1), .. }) => BehindUnknown::NoHead,
+        _ => otherwise,
+    })
 }
 
 async fn look(
@@ -99,7 +120,8 @@ async fn look(
         Ok(out) if out.strip_suffix(b"\n") == Some(commit.id().as_bytes()) => {}
         // `--quiet` makes "there is no such commit" a silent exit 1.
         Ok(_) | Err(GitFailure::Exited { code: Some(1), .. }) => {
-            return Ok(Err(BehindUnknown::NotInCheckout));
+            let why = BehindUnknown::NotInCheckout;
+            return Ok(Err(or_no_head(params, dir, why, cancel).await?));
         }
         Err(e) => return Ok(Err(BehindUnknown::Git(why(e)))),
     }
@@ -108,7 +130,10 @@ async fn look(
     let args = ["rev-list", "--count", "--left-right", &range, "--"];
     let out = match git_offline(params, dir, &args, CAP, cancel).await? {
         Ok(out) => out,
-        Err(e) => return Ok(Err(BehindUnknown::Git(why(e)))),
+        Err(e) => {
+            let why = BehindUnknown::Git(why(e));
+            return Ok(Err(or_no_head(params, dir, why, cancel).await?));
+        }
     };
     Ok(match parse_left_right(&out) {
         Ok((not_in_head, behind)) => Ok(CommitsBehind {

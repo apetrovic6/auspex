@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use auspex_core::effects::{
@@ -482,6 +482,8 @@ pub struct Demo {
     pub end_without_finished: bool,
     /// Alertmanager never answers; set when the request is cancelled.
     pub hang_alerts: Option<Arc<AtomicBool>>,
+    /// Counts of commits behind never answer, as with a hung `git`; counts those started.
+    pub hang_behind: Option<Arc<AtomicUsize>>,
     /// Run `u` and `b` for real, with these adapters (fake `clan` and `nix` programs), over the
     /// scripted fleet. `None`: actions are scripted too and touch nothing.
     pub real_actions: Option<Box<crate::backend::Real>>,
@@ -650,6 +652,11 @@ impl Demo {
         op: &BehindRequest,
         cancel: &CancellationToken,
     ) -> Result<BehindAnswer, Cancelled> {
+        if let Some(started) = &self.hang_behind {
+            started.fetch_add(1, Ordering::SeqCst);
+            cancel.cancelled().await;
+            return Err(Cancelled);
+        }
         after(100, cancel).await?;
         let counts = |behind, not_in_head| {
             Ok(CommitsBehind {

@@ -84,6 +84,11 @@ pub fn rekey<T>(
 }
 
 /// The adapters or the demo.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one `Backend` is made per run; boxing the demo's script would change every test that \
+              builds one, to save a move that does not matter"
+)]
 pub enum Backend {
     /// `auspex-effects`.
     Real(Box<Real>),

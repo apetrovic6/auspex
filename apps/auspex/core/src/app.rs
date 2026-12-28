@@ -1969,7 +1969,11 @@ fn deadline(model: &mut Model, generation: Generation) -> Command<Effect, Event>
         .map(|(id, p)| (*id, p.clone()))
         .collect();
     let mut commands = model.cancel_where(|p| !p.is_closure());
-    model.timed_out = !outstanding.is_empty();
+    // A count of commits behind is information beside the scan: one still out is unknown for
+    // its machine, and does not make the refresh a timed-out one.
+    model.timed_out = outstanding
+        .values()
+        .any(|p| !matches!(p, Pending::Behind(_)));
     for pending in outstanding.into_values() {
         match pending {
             Pending::Inventory => {

@@ -3,9 +3,15 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use auspex_core::BEHIND_TIMED_OUT;
+use auspex_tui::demo::Demo;
 use auspex_tui::keymap::Keymap;
+use auspex_tui::shell::MAX_BEHIND_LOOKUPS;
 use auspex_tui::ui::{PanelSources, Ui, detail_lines};
-use common::{expect_file, render, settled_demo, type_keys};
+use common::{expect_file, render, settled_demo, started_demo_with, type_keys};
 
 #[tokio::test(start_paused = true)]
 async fn the_row_under_the_revision_gives_each_answer() {
@@ -65,4 +71,37 @@ async fn the_answers_are_readable_at_both_widths() {
         let frame = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 120, 30);
         expect_file("snapshots", &format!("behind_{file}_120.txt"), &frame);
     }
+}
+
+/// A hung `git`: the counts hold their own few slots and none of the probes', and those still
+/// out at the deadline are unknown without making the scan a timed-out one.
+#[tokio::test(start_paused = true)]
+async fn hung_counts_have_their_own_slots_and_do_not_time_the_scan_out() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let shell = started_demo_with(Demo {
+        hang_behind: Some(Arc::clone(&started)),
+        ..Demo::default()
+    });
+    // Every probe and lookup is done; only the counts are left.
+    while shell.view().report.machines.is_empty()
+        || shell.view().refresh.pending_machines > 0
+        || shell.running_per_machine() > 0
+    {
+        shell.changed().await;
+    }
+    assert!(!shell.view().refresh.settled);
+    assert_eq!(shell.running_behinds(), MAX_BEHIND_LOOKUPS);
+    assert_eq!(started.load(Ordering::SeqCst), MAX_BEHIND_LOOKUPS);
+    while !shell.view().refresh.settled {
+        shell.changed().await;
+    }
+    let view = shell.view();
+    assert!(!view.refresh.timed_out);
+    let unknown = view
+        .report
+        .machines
+        .iter()
+        .filter(|m| m.commits_behind_unknown.as_deref() == Some(BEHIND_TIMED_OUT))
+        .count();
+    assert!(unknown > MAX_BEHIND_LOOKUPS, "{unknown}");
 }

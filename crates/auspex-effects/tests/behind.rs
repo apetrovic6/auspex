@@ -198,10 +198,10 @@ async fn what_cannot_be_counted_says_why() {
         "{answer:?}"
     );
 
-    // No commit yet, so nothing is here to count from.
+    // No commit yet, so there is no HEAD to count to.
     let empty = g.init("empty");
     let answer = g.ask(&empty, SOME_ID).await;
-    assert_eq!(answer, Err(BehindUnknown::NotInCheckout));
+    assert_eq!(answer, Err(BehindUnknown::NoHead));
     // git missing altogether.
     let mut params = GitParams::new();
     let missing = g.path("no-such-git");
@@ -267,7 +267,8 @@ async fn the_commands_are_constant_but_for_the_id_and_kept_off_the_network() {
         "git",
         &format!(
             "printf '%s\\n' \"$*\" >> '@dir@/argv'\n\
-             printf '%s|%s\\n' \"$GIT_NO_LAZY_FETCH\" \"${{GIT_ALLOW_PROTOCOL-unset}}\" >> '@dir@/env'\n\
+             printf '%s|%s|%s|%s\\n' \"$GIT_NO_LAZY_FETCH\" \"${{GIT_ALLOW_PROTOCOL-unset}}\" \
+             \"$GIT_NO_REPLACE_OBJECTS\" \"$GIT_GRAFT_FILE\" >> '@dir@/env'\n\
              case \" $* \" in\n\
              *--is-shallow-repository*) echo false;;\n\
              *--verify*) echo {SOME_ID};;\n\
@@ -287,7 +288,7 @@ async fn the_commands_are_constant_but_for_the_id_and_kept_off_the_network() {
              -c core.fsmonitor=false rev-list --count --left-right {SOME_ID}...HEAD --\n"
         )
     );
-    assert_eq!(lines("env"), "1|\n".repeat(3));
+    assert_eq!(lines("env"), "1||1|/dev/null\n".repeat(3));
 
     // Output that is not two counts is not read as one.
     let program = t.script(
@@ -398,4 +399,126 @@ async fn a_hung_git_times_out_and_a_cancelled_one_is_killed_and_reaped() {
     assert_eq!(answer, Err(Cancelled));
     let spawned = canceller.await.unwrap();
     assert_eq!(still_alive_after_wait(&spawned), Vec::<i32>::new());
+}
+
+/// Replace refs and `info/grafts` give a commit other parents. A count over those says
+/// "diverged" about a history that is linear.
+#[tokio::test]
+async fn rewritten_history_is_counted_as_it_was_committed() {
+    let Some(g) = git() else { return };
+    for (name, rewrite) in [("replaced", true), ("grafted", false)] {
+        let repo = g.init(name);
+        let first = g.commit(&repo, "0");
+        for n in 1..6 {
+            g.commit(&repo, &n.to_string());
+        }
+        let near = g.run(&repo, &["rev-parse", "HEAD~1"]);
+        // `near` loses its parent.
+        if rewrite {
+            g.run(&repo, &["replace", "--graft", &near]);
+        } else {
+            fs::create_dir_all(repo.join(".git/info")).unwrap();
+            fs::write(repo.join(".git/info/grafts"), format!("{near}\n")).unwrap();
+        }
+        let range = format!("{first}...HEAD");
+        let plain = g.run(&repo, &["rev-list", "--count", "--left-right", &range]);
+        assert_eq!(plain, "1\t2", "{name}: the setup rewrites nothing");
+        assert_eq!(g.ask(&repo, &first).await, Ok(counts(5, 0)), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_head_with_no_commit_is_its_own_answer() {
+    let Some(g) = git() else { return };
+    let repo = g.init("fleet");
+    let first = g.commit(&repo, "one");
+    // The commit is here, and HEAD is a branch nothing was committed to.
+    g.run(&repo, &["checkout", "-q", "--orphan", "empty"]);
+    assert_eq!(g.ask(&repo, &first).await, Err(BehindUnknown::NoHead));
+    assert_eq!(g.ask(&repo, SOME_ID).await, Err(BehindUnknown::NoHead));
+}
+
+#[tokio::test]
+async fn a_reference_with_a_query_is_not_counted_and_says_so() {
+    let Some(g) = git() else { return };
+    let repo = g.init("fleet");
+    let first = g.commit(&repo, "one");
+    for query in ["dir=nested", "ref=main"] {
+        let reference = format!("git+file://{}?{query}", repo.display());
+        let answer = commits_behind(
+            &common::patient_git(),
+            &FlakeRef::new(&reference).unwrap(),
+            &DeployedCommit::parse(&first).unwrap(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, Err(BehindUnknown::Query), "{query}");
+    }
+}
+
+/// A fake git that answers the shallow check with `shallow` and the verify with `verify`.
+async fn ask_fake(t: &Tools, shallow: &str, verify: &str) -> BehindAnswer {
+    let dir = tempdir();
+    let program = t.script(
+        dir.path(),
+        "git",
+        &format!(
+            "case \" $* \" in\n\
+             *--is-shallow-repository*) {shallow};;\n\
+             *--verify*) {verify};;\n\
+             *rev-list*) printf '0\\t0\\n';;\n\
+             esac"
+        ),
+    );
+    let mut params = common::patient_git();
+    params.program = program.as_os_str();
+    ask(&params, dir.path(), SOME_ID).await
+}
+
+#[tokio::test]
+async fn odd_output_and_other_failures_are_git_failures() {
+    let Some(t) = tools(&[]) else { return };
+    let found = format!("echo {SOME_ID}");
+
+    let answer = ask_fake(&t, "echo perhaps", &found).await;
+    assert!(
+        matches!(&answer, Err(BehindUnknown::Git(why)) if why.contains("shallow")),
+        "{answer:?}"
+    );
+    // Only exit 1 says "no such commit".
+    let answer = ask_fake(&t, "echo false", "echo 'fatal: broken' >&2; exit 128").await;
+    assert!(
+        matches!(&answer, Err(BehindUnknown::Git(why)) if why.contains("fatal: broken")),
+        "{answer:?}"
+    );
+    // git's words are cleaned and cut.
+    let loud = format!(
+        "printf '\\033[2Jfatal: {}\\n' >&2; exit 2",
+        "x".repeat(2000)
+    );
+    let answer = ask_fake(&t, &loud, &found).await;
+    let Err(BehindUnknown::Git(why)) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(why.chars().count(), 300, "{why}");
+    assert!(!why.contains('\u{1b}'), "{why:?}");
+}
+
+/// Linux keeps git under its address-space limit; `ulimit -v` is in KiB.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn on_linux_the_commands_run_under_the_memory_limit() {
+    let Some(t) = tools(&[]) else { return };
+    if common::find_on_path("prlimit").is_none() {
+        assert!(!common::in_nix_build(), "prlimit is not on PATH");
+        return;
+    }
+    let found = format!("echo {SOME_ID}");
+    let limit = "ulimit -v >&2; exit 2";
+    let answer = ask_fake(&t, limit, &found).await;
+    assert!(
+        matches!(&answer, Err(BehindUnknown::Git(why)) if why.ends_with(": 524288")),
+        "{answer:?}"
+    );
 }

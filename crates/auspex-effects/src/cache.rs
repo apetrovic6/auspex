@@ -427,12 +427,26 @@ pub(crate) async fn git_typed(
     git_run(params, dir, args, cap, memory, &[], cancel).await
 }
 
-/// What keeps git off the network. In a partial clone, asking for an object that is not there
-/// makes git fetch it from the promisor remote: `GIT_NO_LAZY_FETCH` stops that, and the empty
-/// `GIT_ALLOW_PROTOCOL` (no transport is allowed) does for a git too old to know the first.
-const GIT_OFFLINE_ENV: &[(&str, &str)] = &[("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "")];
+/// What keeps git off the network and to the history as it was committed.
+///
+/// In a partial clone, asking for an object that is not there makes git fetch it from the
+/// promisor remote: `GIT_NO_LAZY_FETCH` stops that, and the empty `GIT_ALLOW_PROTOCOL` (no
+/// transport is allowed) does for a git too old to know the first. Replace refs and
+/// `info/grafts` give commits other parents, and a count over those is confidently wrong; each
+/// needs its own variable.
+const GIT_OFFLINE_ENV: &[(&str, &str)] = &[
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", ""),
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ("GIT_GRAFT_FILE", "/dev/null"),
+];
 
-/// [`git_typed`] that can never reach a remote ([`GIT_OFFLINE_ENV`]).
+/// [`git_typed`] that can never reach a remote and sees no rewritten history
+/// ([`GIT_OFFLINE_ENV`]).
+///
+/// The address-space limit is the hint's ([`hint_memory`]): set on Linux, absent where nothing
+/// can set it, so that the count of commits behind works there. These commands print one short
+/// line and are bounded in time.
 pub(crate) async fn git_offline(
     params: &GitParams<'_>,
     dir: &Path,
@@ -440,7 +454,7 @@ pub(crate) async fn git_offline(
     cap: usize,
     cancel: &CancellationToken,
 ) -> Result<Result<Vec<u8>, GitFailure>, Cancelled> {
-    let memory = Some(GIT_MEMORY_LIMIT);
+    let memory = hint_memory(cfg!(target_os = "linux"));
     git_run(params, dir, args, cap, memory, GIT_OFFLINE_ENV, cancel).await
 }
 

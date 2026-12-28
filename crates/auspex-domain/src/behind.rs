@@ -83,6 +83,12 @@ pub enum BehindUnknown {
     /// A shallow clone has only part of the history, so a count would be too small.
     #[error("the fleet checkout is a shallow clone, where a count would be too small")]
     Shallow,
+    /// The configured reference has a query, so the checkout's `HEAD` may not be what it names.
+    #[error("a flake reference with a query (`?dir=`, `?ref=`, …) is not counted")]
+    Query,
+    /// `HEAD` of the checkout names no commit.
+    #[error("HEAD of the fleet checkout has no commit")]
+    NoHead,
     /// The checkout does not have the commit.
     #[error("the deployed commit is not in this checkout (a pull may help)")]
     NotInCheckout,

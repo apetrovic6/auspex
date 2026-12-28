@@ -34,11 +34,12 @@ use ratatui::backend::TestBackend;
 
 /// The demo, started. Call from a test with paused time.
 pub fn started_demo() -> Arc<Shell> {
-    let shell = Shell::new(
-        Backend::Demo(Demo::default()),
-        Log::memory(),
-        Duration::from_secs(120),
-    );
+    started_demo_with(Demo::default())
+}
+
+/// [`started_demo`] with a script of its own.
+pub fn started_demo_with(demo: Demo) -> Arc<Shell> {
+    let shell = Shell::new(Backend::Demo(demo), Log::memory(), Duration::from_secs(120));
     shell.send(Event::Start(demo::config()));
     shell
 }

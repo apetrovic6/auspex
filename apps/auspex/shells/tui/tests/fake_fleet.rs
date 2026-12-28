@@ -1310,3 +1310,78 @@ fn crowd(settle: u64, diff: u64, query_seconds: u64) {
         );
     }
 }
+
+/// The real backend's count of commits behind, from a fake ssh's revision to real `git` in the
+/// fleet directory. `slow` is what the wrapper does before the look's first command.
+fn behind_run(t: &Tools, dir: &Path, probe: u64, slow: &str) -> serde_json::Value {
+    let fleet = flake_dir(dir);
+    let git = t.script(
+        dir,
+        "git",
+        &format!(
+            "case \" $* \" in *--is-shallow-repository*) {slow};; esac\n\
+             HOME='@dir@' GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 exec @git@ \"$@\""
+        ),
+    );
+    let commit = |message: &str| {
+        let run = |args: &[&str]| {
+            let out = Command::new(&git)
+                .current_dir(&fleet)
+                .args(["-c", "user.name=auspex", "-c", "user.email=auspex@invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run(&["init", "-q"]);
+        run(&["commit", "-q", "--allow-empty", "-m", message]);
+        run(&["rev-parse", "HEAD"])
+    };
+    let deployed = commit("deployed");
+    commit("newer");
+    let ssh = t.script(
+        dir,
+        "ssh",
+        &format!(
+            "cat > /dev/null\nprintf 'auspex_probe=1\\nprobe=nixos\\ncurrent_system={}\\n\
+             configuration_revision={deployed}\\nauspex_end=1\\n'",
+            store("nixos-system-terra")
+        ),
+    );
+    let cfg = config(dir, &format!("[timeouts]\nprobe = {probe}\nsettle = 600\n"));
+    let mut cmd = auspex(dir);
+    cmd.args(["--json", "--config"])
+        .arg(&cfg)
+        .arg("--flake")
+        .arg(&fleet)
+        .env("AUSPEX_GIT", &git);
+    with_fakes(&mut cmd, &nix_ok(t, dir), &eval_ok(t, dir), &ssh);
+    let out = run_within(&mut cmd, LIMIT * 4);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    report["machines"][0].clone()
+}
+
+/// `timeouts.probe` bounds the look, not the 2 s a git command has otherwise: a git that takes
+/// 4 s is waited for under 60 s, and given up on under 6 s when it hangs.
+#[test]
+fn the_json_report_counts_commits_behind_within_the_probe_timeout() {
+    let Some(t) = tools(&["git", "sleep", "cat"]) else {
+        return;
+    };
+    let dir = tempdir();
+    let machine = behind_run(&t, dir.path(), 60, "@sleep@ 4");
+    assert_eq!(
+        machine["commits_behind"],
+        serde_json::json!({"behind": 1, "not_in_head": 0, "dirty": false}),
+        "{machine}"
+    );
+
+    let dir = tempdir();
+    let machine = behind_run(&t, dir.path(), 6, "exec @sleep@ 120");
+    assert!(machine["commits_behind"].is_null(), "{machine}");
+    let why = machine["commits_behind_unknown"].as_str().unwrap();
+    assert!(why.contains("timed out after 6s"), "{why}");
+}

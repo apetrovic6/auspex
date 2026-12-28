@@ -817,13 +817,22 @@ reason. Unknown is never shown as 0. The reasons:
 - the commit is not in this checkout: a pull may help;
 - the checkout is a shallow clone, where a count would be too small;
 - the fleet is not a local git repository;
+- the flake reference has a query (`?dir=`, `?ref=`, …): what it names may not be the
+  checkout's `HEAD`, so nothing is counted;
+- `HEAD` of the checkout has no commit;
 - git failed or did not answer within `timeouts.probe`.
 
 `HEAD` is the checkout's, as it is evaluated: **uncommitted edits there are not commits**, so a
 machine can be "up to date" and still have an update pending. auspex never fetches, so commits
-you have not pulled are not counted. In a nested flake (`?dir=`) every commit of the repository
+you have not pulled are not counted. Replace refs and grafts are ignored: the history counted is
+the one that was committed. For a plain path to a nested flake, every commit of the repository
 counts. A machine deployed from a dirty tree is counted from the commit it was built on, and the
 panel says it was deployed with uncommitted changes. The count never changes a machine's status.
+
+At most 4 counts run at once, apart from the slots of probes and cache lookups. A count still out
+at `timeouts.settle` is unknown for that machine and does not make the scan timed out. On Linux
+git runs under a 512 MiB address-space limit, as elsewhere in auspex; macOS has no way to set
+one, so these commands (one short line each, bounded in time) run without it there.
 
 ## Package preview
 

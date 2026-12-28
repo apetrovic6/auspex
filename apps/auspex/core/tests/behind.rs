@@ -160,12 +160,22 @@ fn the_deadline_cancels_it_and_the_fleet_settles() {
     for id in ids {
         assert!(shell.cancels.contains(&id));
     }
+    // Only counts were out: they are unknown, and the scan is not a timed-out one.
     let view = shell.view();
-    assert!(view.refresh.settled && view.refresh.timed_out);
+    assert!(view.refresh.settled && !view.refresh.timed_out);
     let row = shell.row("luna");
     assert_eq!(said(&row), (None, Some(BEHIND_TIMED_OUT)));
     assert!(row.settled);
     let mut late = shell.behinds.remove(0);
     shell.resolve(&mut late, Ok(counts(9)));
     assert_eq!(said(&shell.row("luna")), (None, Some(BEHIND_TIMED_OUT)));
+}
+
+#[test]
+fn a_probe_still_out_beside_a_count_is_a_timed_out_scan() {
+    let (mut shell, sys) = started();
+    shell.probe("luna", observed(&sys, &revision(ID)));
+    let generation = shell.view().refresh.generation;
+    shell.send(Event::DeadlinePassed { generation });
+    assert!(shell.view().refresh.timed_out);
 }
