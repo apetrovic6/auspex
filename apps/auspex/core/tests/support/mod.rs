@@ -466,7 +466,7 @@ impl Shell {
 
     pub fn take_alerts(&mut self) -> Request<AlertsRequest> {
         assert_eq!(self.alerts.len(), 1, "one Alertmanager request outstanding");
-        self.alerts.pop().unwrap()
+        self.alerts.remove(0)
     }
 
     pub fn take_forge_head(&mut self) -> Request<ForgeHeadRequest> {

@@ -591,7 +591,8 @@ changes.
 `machines.<name>.prometheus_instance`, else `<name>:9100`. An exact match wins. Failing that, the
 host part is compared (`luna:9633`, a second exporter, is luna's), but only when one machine has
 that host: an alert for a host two machines share is shown on neither. An alert with no `instance`
-label or no `alertname` is not shown.
+label or no `alertname` is neither shown nor counted: it is about no machine, like a cluster-wide
+alert or the always-firing `Watchdog`, which would keep the count below from ever being zero.
 
 An alert whose `instance` matches no machine, or a host two share, is on no row. The status bar
 counts them, `alerts: 3 unmatched` in place of `alerts: ok`, without naming them: a server also

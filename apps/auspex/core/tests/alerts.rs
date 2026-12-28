@@ -191,6 +191,7 @@ fn a_refresh_clears_the_alerts_and_drops_the_old_answer() {
     let mut old = shell.take_alerts();
 
     shell.send(Event::Refresh);
+    assert!(shell.cancels.contains(&old.operation.id));
     let mut list = shell.take_inventory();
     shell.resolve(&mut list, Ok(inventory(THREE)));
     shell.resolve(&mut old, Ok(vec![fired("terra:9100", "Older")]));

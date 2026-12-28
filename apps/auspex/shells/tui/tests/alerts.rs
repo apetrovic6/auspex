@@ -14,7 +14,7 @@ use auspex_tui::demo::{self, Demo};
 use auspex_tui::keymap::Keymap;
 use auspex_tui::log::Log;
 use auspex_tui::shell::Shell;
-use auspex_tui::ui::{Ui, detail_lines, status_text};
+use auspex_tui::ui::{PanelSources, Ui, detail_lines, status_text};
 use common::{render, settled_demo};
 
 fn machine<'a>(view: &'a ViewModel, name: &str) -> &'a MachineReport {
@@ -26,7 +26,11 @@ fn machine<'a>(view: &'a ViewModel, name: &str) -> &'a MachineReport {
 }
 
 fn row(view: &ViewModel, m: &MachineReport, configured: bool) -> Option<String> {
-    detail_lines(m, &view.freeze, true, configured, None, 60)
+    let sources = PanelSources {
+        cache: true,
+        alerts: configured,
+    };
+    detail_lines(m, &view.freeze, sources, None, 60)
         .into_iter()
         .find(|(label, _)| *label == "alerts")
         .map(|(_, value)| value)

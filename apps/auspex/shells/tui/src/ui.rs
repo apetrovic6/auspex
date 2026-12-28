@@ -411,6 +411,15 @@ const fn health_source(s: HealthSource) -> &'static str {
     }
 }
 
+/// The optional sources that are configured: a source that is not has no line of its own.
+#[derive(Debug, Clone, Copy)]
+pub struct PanelSources {
+    /// `[cache]`.
+    pub cache: bool,
+    /// `[alertmanager]`.
+    pub alerts: bool,
+}
+
 /// The detail panel's lines for one machine: label, value, and an optional source.
 #[must_use]
 #[expect(
@@ -420,8 +429,7 @@ const fn health_source(s: HealthSource) -> &'static str {
 pub fn detail_lines(
     m: &MachineReport,
     freeze: &FreezeView,
-    cache_configured: bool,
-    alerts_configured: bool,
+    sources: PanelSources,
     diff_key: Option<&str>,
     value_cells: usize,
 ) -> Vec<(&'static str, String)> {
@@ -532,7 +540,7 @@ pub fn detail_lines(
         },
     ));
     // No row without `[alertmanager]`: "unknown" would suggest something is broken.
-    if alerts_configured {
+    if sources.alerts {
         out.push((
             "alerts",
             match &m.alerts {
@@ -597,7 +605,7 @@ pub fn detail_lines(
     ));
     // The package preview comes last, capped at a few lines: failed units and the systemd
     // state matter most just before an update, and the full list is on `d`.
-    out.extend(packages::panel_rows(m, cache_configured, value_cells));
+    out.extend(packages::panel_rows(m, sources.cache, value_cells));
     out
 }
 
@@ -650,8 +658,10 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
     for (label, value) in detail_lines(
         m,
         &view.freeze,
-        view.binary_cache,
-        view.alertmanager != SourceStatus::NotConfigured,
+        PanelSources {
+            cache: view.binary_cache,
+            alerts: view.alertmanager != SourceStatus::NotConfigured,
+        },
         diff_key.as_deref(),
         value_cells,
     ) {
