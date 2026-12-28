@@ -151,7 +151,9 @@ fn shown(line: &str) -> (String, bool) {
 }
 
 /// Reads the output of a `journalctl` that exited 0. `head_cut` says the start of `stdout` was
-/// dropped at the byte cap, so its first line is only an end of one.
+/// dropped at the byte cap, so its first line is only an end of one. That line is left out: with
+/// its indent gone, text inside a message could pass for an entry. It is kept, marked, only
+/// when there is no other.
 ///
 /// # Errors
 ///
@@ -159,9 +161,11 @@ fn shown(line: &str) -> (String, bool) {
 pub fn parse_journal(stdout: &str, stderr: &str, head_cut: bool) -> Result<Journal, String> {
     let partial = permission_hint(stderr);
     let mut cut = head_cut;
+    let only_line = stdout.lines().nth(1).is_none();
     let mut lines: Vec<String> = stdout
         .lines()
         .enumerate()
+        .filter(|(i, _)| !head_cut || *i > 0 || only_line)
         .filter(|(_, l)| l.trim() != "-- No entries --")
         .filter_map(|(i, l)| {
             let (mut line, shortened) = shown(l);
@@ -345,8 +349,11 @@ mod tests {
         assert_eq!(got.last().unwrap(), "l204");
         assert!(cut);
         let (got, cut, _) = lines(parse_journal("il\nwhole\n", "", true).unwrap());
-        assert_eq!(got, ["…il", "whole"]);
+        assert_eq!(got, ["whole"]);
         assert!(cut);
+        // The only line stays, marked: better than "no lines".
+        let (got, cut, _) = lines(parse_journal("il\n", "", true).unwrap());
+        assert_eq!((got, cut), (vec!["…il".to_owned()], true));
     }
 
     #[test]

@@ -1587,15 +1587,16 @@ fn draw_journal(
         .filter(|_| journal.position.is_some_and(|(_, of)| of > 1))
         .map_or_else(String::new, |k| format!("{k} next  "));
     // Ahead of the title, so that it is the unit's name that gives way when space runs out.
-    let flags =
-        journal::flags(journal, rect.width >= 80).map_or_else(String::new, |f| format!(" {f}"));
+    let wide = rect.width >= 80;
+    let flags = journal::flags(journal, wide).map_or_else(String::new, |f| format!(" {f}"));
+    let short = !wide && !flags.is_empty();
     let room = usize::from(rect.width.saturating_sub(4)).saturating_sub(flags.width());
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Line::from(vec![
             Span::styled(flags, theme.style(Role::Warning)),
             Span::styled(
-                cut(&format!(" {} ", journal::title(journal)), room),
+                cut(&format!(" {} ", journal::title(journal, short)), room),
                 theme.style(Role::Title),
             ),
         ]))

@@ -70,8 +70,15 @@ async fn it_starts_at_the_newest_and_scrolls() {
     let shell = settled_demo().await;
     let (mut ui, km) = (Ui::default(), Keymap::defaults());
     type_keys(&shell, &mut ui, &km, "/cerberus\nJ");
+    // "loading…" is a sentence, read from its top: the keys must turn round once lines are in.
+    let loading = frame(&shell.view(), &mut ui, &km, 60, 10);
+    assert!(loading.contains("loading…"), "{loading}");
     answered(&shell).await;
     let end = frame(&shell.view(), &mut ui, &km, 60, 10);
+    type_keys(&shell, &mut ui, &km, "k");
+    assert_ne!(frame(&shell.view(), &mut ui, &km, 60, 10), end);
+    type_keys(&shell, &mut ui, &km, "j");
+    assert_eq!(frame(&shell.view(), &mut ui, &km, 60, 10), end);
     assert!(
         end.contains("exit-code") && !end.contains("Forgejo Actions runner."),
         "{end}"
@@ -254,9 +261,31 @@ async fn cut_and_partial_are_in_the_frame_wherever_it_is_scrolled() {
         let top = frame(&view, &mut ui, &km, width, 30);
         assert!(!top.contains("line 99") && top.contains(said), "{top}");
     }
+    for (cut, partial, said) in [(true, false, "[cut]"), (false, true, "[partial]")] {
+        view.journal.as_mut().unwrap().state = read(vec!["x".to_owned()], cut, partial);
+        let one = frame(&view, &mut ui, &km, 40, 30);
+        // The unit still shows beside the flag.
+        assert!(
+            one.contains(said) && one.contains("cerberus forgejo"),
+            "{one}"
+        );
+    }
     view.journal.as_mut().unwrap().state = read(vec!["x".to_owned()], false, false);
     let whole = frame(&view, &mut ui, &km, 120, 30);
     assert!(!whole.contains('['), "{whole}");
+}
+
+/// journalctl drops entries past the newest 200 itself, so a full answer says there may be more.
+#[tokio::test(start_paused = true)]
+async fn a_full_answer_says_there_may_be_older_lines() {
+    let (shell, mut ui, km, mut view) = opened().await;
+    for (count, said) in [(199, false), (200, true)] {
+        let lines = (0..count).map(|i| format!("line {i}")).collect();
+        view.journal.as_mut().unwrap().state = read(lines, false, false);
+        type_keys(&shell, &mut ui, &km, "gg");
+        let top = frame(&view, &mut ui, &km, 120, 30);
+        assert_eq!(top.contains("there may be older ones"), said, "{top}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

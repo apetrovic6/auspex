@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use auspex_core::{JournalState, JournalView};
-use auspex_domain::journal::Journal;
+use auspex_domain::journal::{JOURNAL_LINES, Journal};
 use auspex_domain::text::{sanitize_line, sanitized_tail};
 
 /// What a line of the view is, for styling.
@@ -24,10 +24,12 @@ pub enum Kind {
 /// How many lines of a failure are shown.
 const REASON_LINES: usize = 5;
 
-/// The frame's title, without the spaces around it.
+/// The frame's title, without the spaces around it. `short` leaves the word "journal" out, for
+/// a narrow frame that has flags to show too.
 #[must_use]
-pub fn title(view: &JournalView) -> String {
-    let mut title = format!("journal: {}", view.machine);
+pub fn title(view: &JournalView, short: bool) -> String {
+    let mut title = if short { "" } else { "journal: " }.to_owned();
+    title.push_str(&view.machine);
     if let Some(unit) = &view.unit {
         title.push(' ');
         title.push_str(unit);
@@ -78,6 +80,13 @@ pub fn lines(view: &JournalView) -> Vec<(Kind, String)> {
                 out.push((
                     Kind::Note,
                     "cut: only the newest lines are shown, long ones shortened".to_owned(),
+                ));
+            }
+            if !*cut && lines.len() >= JOURNAL_LINES {
+                // journalctl leaves older entries out without a word.
+                out.push((
+                    Kind::Note,
+                    format!("the newest {JOURNAL_LINES} lines: there may be older ones"),
                 ));
             }
             if *partial {

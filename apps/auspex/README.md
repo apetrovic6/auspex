@@ -786,8 +786,9 @@ The query runs only while you ask for it, never at a refresh, over the probe's s
 master, same approval phase), with `journalctl --no-pager --output=short-iso --lines=200
 --unit='<name>'` on stdin to `/bin/sh -s`. It is bounded: 200 lines (an entry
 may be several, so fewer entries can show), the newest 256 KiB of output, 1000 characters a line
-and 60 seconds. The frame says `cut` when something was left out and `partial` when journalctl
-says this login does not see every message. Closing the view, moving to another unit or a refresh
+and 60 seconds. The frame says `cut` when auspex shortened what it received. Entries older than
+the newest 200 never arrive, so a full 200 lines start with a note that there may be older ones.
+The frame says `partial` when journalctl says this login does not see every message. Closing the view, moving to another unit or a refresh
 cancels the query and kills its ssh. So does the refresh of the one machine after an update of it,
 which closes its view.
 
