@@ -38,6 +38,7 @@ use auspex_domain::preflight::{Edits, TreeState, Upstream};
 use auspex_domain::status::NarCache;
 use auspex_effects::clan::{ClanRun, RunEnd};
 use auspex_effects::nix::EvalItem;
+use auspex_effects::reboot::{Asked, RebootEnd};
 use auspex_effects::{CancellationToken, Cancelled};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -765,6 +766,36 @@ impl Demo {
 }
 
 impl Demo {
+    /// A scripted reboot, which runs nothing: the unreachable host is never asked. With real
+    /// adapters (a test with a fake `ssh`) they are used instead.
+    pub(crate) async fn reboot(
+        &self,
+        op: &auspex_core::effects::ActionRequest,
+        cancel: &CancellationToken,
+        say: &(dyn Fn(&str) + Sync),
+    ) -> RebootEnd {
+        if let Some(real) = &self.real_actions {
+            return real.reboot(op, cancel, say).await;
+        }
+        say(&format!(
+            "demo: nothing is run; the reboot of {} is scripted",
+            op.machine
+        ));
+        if script(&op.machine).is_some_and(|s| matches!(s.probe, Probe::Unreachable(_))) {
+            return RebootEnd::NotAsked(
+                "ssh: connect to host 192.168.1.20 port 22: Connection timed out".to_owned(),
+            );
+        }
+        if after(400, cancel).await.is_err() {
+            return RebootEnd::Cancelled(Asked::No);
+        }
+        say("the machine has been asked to reboot");
+        if after(1200, cancel).await.is_err() {
+            return RebootEnd::Cancelled(Asked::Yes);
+        }
+        RebootEnd::Rebooted
+    }
+
     /// `Effect::RunAction`: a few scripted lines and a result, touching nothing. An update of
     /// the unreachable host fails at ssh, so the explanation can be seen.
     pub(crate) async fn run_action(
@@ -790,6 +821,10 @@ impl Demo {
                 .run_action(op, cancel, sink, &starting_then_panic)
                 .await;
         }
+        // [`Self::reboot`] is the reboot's.
+        if op.kind == ActionKind::Reboot {
+            return Ok(Err("refused: a reboot is not run this way".to_owned()));
+        }
         if op.kind == ActionKind::Update {
             starting();
         }
@@ -804,6 +839,7 @@ impl Demo {
             ),
         );
         let steps: &[(Stream, &str)] = match op.kind {
+            ActionKind::Reboot => &[],
             ActionKind::Build => &[
                 (Stream::Stderr, "these 3 derivations will be built:"),
                 (Stream::Stdout, "building the system configuration..."),

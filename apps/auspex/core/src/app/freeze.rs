@@ -45,7 +45,7 @@ use auspex_domain::fleet::is_plain_name;
 use crux_core::Command;
 use crux_core::render::render;
 
-use super::act::{Asked, confirm_update_after_read};
+use super::act::{Asked, RebootAsked, confirm_reboot_after_read, confirm_update_after_read};
 use super::{Event, Model};
 use crate::config::{FreezeConfig, SavedFreezes};
 use crate::effects::{
@@ -68,6 +68,7 @@ enum Why {
     /// requested. Carries what the confirmed dialog was about, so every rule can be decided
     /// again on the answer.
     Update(Asked),
+    Reboot(RebootAsked),
     /// The operator confirmed unfreezing a machine that is frozen for this run only: whether the
     /// file holds it now decides whether lifting it is a write.
     Unfreeze(String),
@@ -121,8 +122,8 @@ impl Freezes {
         self.is_declared(machine) || self.by_f(machine)
     }
 
-    /// Why `u` must not touch `machine`, or `None`.
-    pub(super) fn refusal(&self, machine: &str) -> Option<String> {
+    /// Why `u` or a reboot must not touch `machine`, or `None`. `doing` finishes "not … it".
+    pub(super) fn refusal(&self, machine: &str, doing: &str) -> Option<String> {
         if self.is_declared(machine) {
             return Some(format!(
                 "{machine} is frozen in config.toml (machines.{machine}.frozen); f cannot \
@@ -131,7 +132,7 @@ impl Freezes {
         }
         match &self.saved {
             SavedFreezes::Unknown(why) => Some(format!(
-                "which machines are frozen is unknown ({why}); not updating {machine}"
+                "which machines are frozen is unknown ({why}); not {doing} {machine}"
             )),
             SavedFreezes::Known(_) if self.by_f(machine) => {
                 Some(format!("{machine} is frozen; f to unfreeze"))
@@ -316,6 +317,11 @@ pub(super) fn recheck(model: &mut Model, asked: Asked) -> Command<Effect, Event>
     read(model, Why::Update(asked))
 }
 
+/// [`recheck`] for a reboot.
+pub(super) fn recheck_reboot(model: &mut Model, asked: RebootAsked) -> Command<Effect, Event> {
+    read(model, Why::Reboot(asked))
+}
+
 fn read(model: &mut Model, why: Why) -> Command<Effect, Event> {
     let id = model.fresh_id();
     model.freeze.recheck = Some(Recheck { id, why });
@@ -345,6 +351,10 @@ pub(super) fn loaded(
             "could not read which machines are frozen ({why}); not updating {}",
             asked.machine
         )),
+        (Why::Reboot(asked), Err(why)) => model.notice(format!(
+            "could not read which machines are frozen ({why}); not rebooting {}",
+            asked.machine
+        )),
         (Why::Unfreeze(machine), Err(why)) => model.notice(format!(
             "could not read which machines are frozen ({why}); {machine} is still frozen"
         )),
@@ -355,6 +365,7 @@ pub(super) fn loaded(
             match why {
                 // Every rule is decided again on what the core knows now.
                 Why::Update(asked) => confirm_update_after_read(model, asked),
+                Why::Reboot(asked) => confirm_reboot_after_read(model, asked),
                 Why::Unfreeze(machine) if model.freeze.in_file(&machine) => {
                     request(model, machine, false)
                 }

@@ -52,7 +52,7 @@ reference, so **a machine file that is not tracked yet is not evaluated** (the s
 
 auspex starts in **observe** mode, always: act mode is never persisted, and `--plain` and `--json` can
 never leave it. `A` asks `turn on act mode? y/N`; the status bar then shows `ACT` in a warning
-colour, and `A` turns it off again at once. In observe mode `u` and `s` only say `act mode is off (A)`.
+colour, and `A` turns it off again at once. In observe mode `u`, `s` and `X` only say `act mode is off (A)`.
 
 | Key | What it does |
 |---|---|
@@ -60,6 +60,7 @@ colour, and `A` turns it off again at once. In observe mode `u` and `s` only say
 | `U` | Act mode only. Updates **every machine with an update pending**, rolling per tag (see *Updating everything* below): one question for the whole plan (the order, what runs in parallel, what is skipped and why), then each machine goes through the checks of `u` at its turn. Frozen machines are skipped, and while it is unknown which are frozen `U` refuses outright, as `u` does. TUI only: `--plain` and `--json` never have it. |
 | `b` | Builds the machine's pending system here (`nix build --no-link --print-out-paths --no-write-lock-file <fleet>#nixosConfigurations.luna.config.system.build.toplevel`; `darwinConfigurations.<m>.system` for darwin). Changes nothing on any machine, so it needs no act mode. Refused for a machine of another system than this one. |
 | `s` | Act mode only. Suspends the TUI and opens `ssh` to the selected machine (see below); when ssh ends the TUI is back, and the status bar says `ssh to luna exited (code N)`. |
+| `X` | Act mode only. Reboots the machine, after its name is typed (see *Rebooting a machine* below). |
 | `f` | Freezes the machine: `u` refuses it from then on (`luna is frozen; f to unfreeze`) and a later `U` will skip it. Shows `❄` in the list and `frozen` in the detail panel. **Needs no act mode**, because it only prevents changes. On a frozen machine `f` asks `unfreeze luna? updates to it will be possible again. y/N` (answered like every question: only once it could be read). A freeze is kept across restarts, per fleet, in `$XDG_STATE_HOME/auspex/state.toml` (see *Freezing* below), and every freeze and unfreeze is a row in the action log. |
 | `L` | The Log tab: the streamed output of the current and last action, standard error in its own colour, the last 10 000 lines of each, following the tail until you scroll up (`k`, `Ctrl-u`, `gg`; `G` follows again). `Tab` switches to the adapters' notes. |
 | `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
@@ -139,7 +140,7 @@ The status bar names the running action and, at the end, how it ended. A deploy 
 ssh says so, and what to change (`nixos-rebuild` strips `SSH_AUTH_SOCK`; an agent with many keys
 makes the server give up). After an update the machine is probed and evaluated again.
 
-Every `u` and `b` is a row in `$XDG_STATE_HOME/auspex/log.sqlite` (start, end, result, exit code
+Every `u`, `b` and `X` is a row in `$XDG_STATE_HOME/auspex/log.sqlite` (start, end, result, exit code
 and a short summary, never the output: the last stderr lines of a failure or a cancel (which can include whatever a failing script printed there), the fixed text `exit 0, N lines` for a success; see the schema in `crates/auspex-effects`). If the log
 cannot be written the status bar says so; the action is not affected.
 
@@ -148,6 +149,41 @@ second `Ctrl-C`) kills the whole process group, waits until it is gone, logs the
 `cancelled` and only then exits; a third `Ctrl-C` stops waiting for that answer (the shell still
 gives the kill up to 5 s to finish). `SIGTERM`, `SIGINT` and
 `SIGHUP` take the same path without the question.
+
+## Rebooting a machine: `X`
+
+`X` (action `reboot`, remappable) asks `reboot luna? type luna, then Enter. Esc cancels`. The name
+is typed for every machine, public or not, and `y` never confirms. It needs no evaluated system, so
+a broken evaluation does not stop a reboot.
+
+It is refused in observe mode, for a machine that is not in the inventory or has no usable ssh
+target, for a frozen machine (and every machine while it is unknown which are frozen), for a Mac
+(**not supported yet**), while an action or an update of all runs, and for a machine whose address
+is unknown, still being resolved or **shared with another machine** (the name would reboot
+whatever answers there). The dialog warns when the machine is a Kubernetes node (a tag with a
+`[rolling.<tag>]` that uses the cluster), when its booted kernel and initrd are already the current
+ones, and when its last probe did not answer. At the Enter all of it is decided again, the freeze
+file is read again, and the fleet lock is taken and held until the end, as for `u`.
+
+**What it does not do: nothing is cordoned or drained**, and it does not wait for the node to be
+`Ready` afterwards. On a Kubernetes node, drain it yourself first.
+
+On the machine, a constant script on stdin to `/bin/sh -s` prints
+`/proc/sys/kernel/random/boot_id`, then runs `systemctl reboot` as root, else
+`sudo -n systemctl reboot`, **once**: nothing retries it. auspex then waits up to
+`update.ready_timeout` (10 minutes), asking every `update.poll_interval` over a **new** ssh
+connection each time (`ControlPath=none`, so your agent may be asked), until the machine answers with
+a different boot id. It ends in one of:
+
+| End | What it means |
+|---|---|
+| succeeded | it answers with a new boot id |
+| timed out | the reboot was asked for, and no new boot id was seen in time: look at the machine |
+| failed, `asked for and refused` | `sudo` wanted a password, an inhibitor blocked it, or `systemctl` said no |
+| failed, `not asked for` | ssh ended before the boot id came back: nothing was asked |
+| cancelled | quitting stops auspex's waiting, **not the reboot**, and the message says whether it was asked for |
+
+`--demo` scripts the reboot and runs nothing.
 
 ## Updating everything: `U`
 

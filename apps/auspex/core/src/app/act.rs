@@ -1,4 +1,4 @@
-//! Act mode, the two actions (`u` update, `b` build), the questions asked before them, and
+//! Act mode, the three actions (`u` update, `b` build, `X` reboot), the questions asked before them, and
 //! quitting while one runs. Also `s`, the operator's own ssh session ([`open_shell`]), which is
 //! not an action: it has no process auspex runs, no output and no log row, only the terminal
 //! lent to ssh until it answers.
@@ -24,6 +24,11 @@
 //! - **The rules are the domain's** ([`auspex_domain::preflight`]); this file only gathers
 //!   their inputs from what the core holds (the probe's free space on `/nix/store`, the
 //!   machines' addresses, the config's `public` flag) and from the shell's answer.
+//! - **A reboot is asked about by typed name, always.** [`Event::RebootSelected`] needs act mode, a
+//!   machine of the inventory with a usable target, not frozen, not a Mac, and an address that is
+//!   its own ([`reboot_review`]). It needs no evaluated system: a broken evaluation must not stop a
+//!   reboot. A `y` never confirms it, and everything is decided again at the Enter, after the
+//!   freeze file is read again and under the fleet's lock.
 //! - **One machine, validated.** The machine of an [`ActionRequest`] is the selected row's name,
 //!   checked against the domain's machine-name rule and against the inventory (a row exists).
 //!   An empty, unknown or malformed name is refused here, before any effect is asked for. The
@@ -46,9 +51,9 @@
 //! [`ViewModel::quit`]: crate::ViewModel::quit
 
 use auspex_domain::eval::EvalOutcome;
-use auspex_domain::fleet::{is_plain_name, shared_ips};
+use auspex_domain::fleet::{MachineClass, is_plain_name, shared_ips};
 use auspex_domain::observe::{ProbeOutcome, StorePath};
-use auspex_domain::preflight::{Addresses, Facts, Preflight, estimate, preflight};
+use auspex_domain::preflight::{Addresses, Facts, Preflight, address_rules, estimate, preflight};
 use auspex_domain::status::NarCache;
 use crux_core::Command;
 use crux_core::render::render;
@@ -99,6 +104,13 @@ pub(super) enum Confirm {
         review: Preflight,
         /// What has been typed, when the machine is one whose name has to be typed. Only for
         /// a review with no refusals: there is nothing to confirm otherwise.
+        typed: Option<Typed>,
+    },
+    /// Reboot `machine`. `review` is what was decided when the dialog opened (shown); it is
+    /// decided again at the Enter. `typed` is absent only for a refusal.
+    Reboot {
+        machine: String,
+        review: Preflight,
         typed: Option<Typed>,
     },
     /// Unfreeze `machine` (`f` on a machine frozen with `f`).
@@ -210,6 +222,24 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
             (ConfirmKind::CheckingCluster, Vec::new(), Vec::new(), None)
         }
         Confirm::UpdateAll(_) => (ConfirmKind::UpdateAll, Vec::new(), Vec::new(), None),
+        Confirm::Reboot {
+            machine,
+            review,
+            typed,
+        } => (
+            if review.refusals.is_empty() {
+                ConfirmKind::RebootTyped
+            } else {
+                ConfirmKind::Refused
+            },
+            review.refusals.clone(),
+            review.warnings.clone(),
+            typed.as_ref().map(|t| TypedView {
+                expected: machine.clone(),
+                text: t.text.clone(),
+                mismatch: t.mismatch,
+            }),
+        ),
         Confirm::Update {
             machine,
             review,
@@ -286,6 +316,15 @@ fn question(model: &Model, confirm: &Confirm) -> String {
                 format!("update {machine} to {to}? y/N")
             }
         }
+        Confirm::Reboot {
+            machine, review, ..
+        } => {
+            if review.refusals.is_empty() {
+                format!("reboot {machine}? type {machine}, then Enter. Esc cancels")
+            } else {
+                format!("{machine} will not be rebooted.")
+            }
+        }
         Confirm::Unfreeze { machine } => {
             format!("unfreeze {machine}? updates to it will be possible again. y/N")
         }
@@ -306,21 +345,19 @@ fn question(model: &Model, confirm: &Confirm) -> String {
             let what = model.action.as_ref().map_or_else(
                 || "an action".to_owned(),
                 |a| {
-                    let article = if a.kind == ActionKind::Update {
-                        "an"
-                    } else {
-                        "a"
-                    };
-                    format!("{article} {} of {}", a.kind.label(), a.machine)
+                    format!("{} of {}", article(a.kind), a.machine)
                 },
             );
-            // Only an update has a remote side: killing clan's group ends the local ssh, but an
-            // activation already running on the machine can finish without it.
-            let remote = match model.action.as_ref() {
-                Some(a) if a.kind == ActionKind::Update => {
+            // An update and a reboot have a remote side: stopping the local ssh does not take back
+            // what the machine was already told.
+            let remote = match model.action.as_ref().map(|a| a.kind) {
+                Some(ActionKind::Update) => {
                     " (an activation already under way on the machine may complete)"
                 }
-                _ => "",
+                Some(ActionKind::Reboot) => {
+                    " (a reboot already asked for goes ahead; only the waiting stops)"
+                }
+                Some(ActionKind::Build) | None => "",
             };
             format!("{what} is running; quit and stop it?{remote} y/N")
         }
@@ -361,10 +398,11 @@ pub(super) fn toggle_act(model: &mut Model) -> Command<Effect, Event> {
     Command::all(commands)
 }
 
-/// `u` or `b` on the selected machine.
+/// `u`, `b` or `X` on the selected machine.
 pub(super) fn request(model: &mut Model, kind: ActionKind) -> Command<Effect, Event> {
     model.view.notice = None;
-    if kind == ActionKind::Update && !model.act {
+    // Everything but a build changes a machine.
+    if kind != ActionKind::Build && !model.act {
         return model.notice(ACT_MODE_OFF);
     }
     // From the `y` of an update (of one machine or of all) to its start the fleet's lock is being
@@ -392,6 +430,9 @@ pub(super) fn request(model: &mut Model, kind: ActionKind) -> Command<Effect, Ev
     else {
         return model.notice("no machine selected");
     };
+    if kind == ActionKind::Reboot {
+        return ask_reboot(model, machine);
+    }
     match check(model, kind, &machine) {
         Err(why) => model.notice(why),
         Ok(checked) if kind == ActionKind::Update => match not_yet(model, &machine) {
@@ -423,23 +464,28 @@ pub(super) struct Shown {
     pub(super) store_path: StorePath,
 }
 
-/// Everything that must hold before an action on `machine` may be asked for. On success, the
-/// pending system the machine's evaluation produced.
-pub(super) fn check(model: &Model, kind: ActionKind, machine: &str) -> Result<Shown, String> {
+/// The row of `machine`, when its name is one auspex will pass on and the inventory has it.
+fn known_row<'a>(model: &'a Model, machine: &str) -> Result<&'a super::Row, String> {
     if !is_plain_name(machine) {
         return Err(format!(
             "{machine:?} is not a plain machine name; not touching it"
         ));
     }
-    let Some(row) = model.rows.iter().find(|r| r.machine.name == machine) else {
-        return Err(format!(
-            "{machine} is not in the inventory; not touching it"
-        ));
-    };
+    model
+        .rows
+        .iter()
+        .find(|r| r.machine.name == machine)
+        .ok_or_else(|| format!("{machine} is not in the inventory; not touching it"))
+}
+
+/// Everything that must hold before an action on `machine` may be asked for. On success, the
+/// pending system the machine's evaluation produced.
+pub(super) fn check(model: &Model, kind: ActionKind, machine: &str) -> Result<Shown, String> {
+    let row = known_row(model, machine)?;
     // A frozen machine is never updated, and neither is any machine while it is unknown which
     // are frozen (`freeze.rs`): the question is asked here, so it is asked again at the `y`.
     if kind == ActionKind::Update
-        && let Some(why) = model.freeze.refusal(machine)
+        && let Some(why) = model.freeze.refusal(machine, "updating")
     {
         return Err(why);
     }
@@ -618,6 +664,172 @@ pub(super) fn review(model: &Model, machine: &str, answer: &PreflightAnswer) -> 
     })
 }
 
+/// What must hold before a reboot of `machine` may be asked about: nothing about its evaluation,
+/// health or pending update, only that it is the machine named and may be touched.
+fn reboot_check(model: &Model, machine: &str) -> Result<(), String> {
+    let row = known_row(model, machine)?;
+    if let Some(why) = model.freeze.refusal(machine, "rebooting") {
+        return Err(why);
+    }
+    if row.machine.class == MachineClass::Darwin {
+        return Err(format!("{machine} is a Mac: auspex cannot reboot one yet"));
+    }
+    match &row.target {
+        Ok(_) => Ok(()),
+        Err(why) => Err(format!(
+            "{machine} has no usable ssh target ({why}): not rebooting it"
+        )),
+    }
+}
+
+/// The address rules (a name that resolves to another machine's address would reboot that one) and
+/// what the operator should read before typing the name.
+fn reboot_review(model: &Model, machine: &str) -> Preflight {
+    let known = |name: &str| model.addresses.get(name).is_some_and(|a| !a.is_empty());
+    let shared = shared_ips(&model.addresses);
+    let others_unknown = model
+        .rows
+        .iter()
+        .filter(|r| r.machine.name != machine && r.target.is_ok() && !known(&r.machine.name))
+        .count();
+    let mut review = address_rules(
+        machine,
+        Addresses {
+            own_known: known(machine),
+            shared: &shared,
+            others_unknown,
+            resolving: resolving(model),
+            resolution_timed_out: resolution_timed_out(model),
+        },
+        "a reboot",
+    );
+    let row = model.rows.iter().find(|r| r.machine.name == machine);
+    let is_node = model.config.as_ref().zip(row).is_some_and(|(c, row)| {
+        row.machine.tags.iter().any(|tag| {
+            c.rolling
+                .rules
+                .get(tag)
+                .is_some_and(|r| r.kubernetes || r.drain || r.etcd)
+        })
+    });
+    if is_node {
+        review.warnings.push(format!(
+            "{machine} is a Kubernetes node: nothing is cordoned or drained here"
+        ));
+    }
+    match row.and_then(|r| r.probe.as_ref()) {
+        Some(ProbeOutcome::Observed(o)) => {
+            let pairs_known = o.booted_kernel.is_some()
+                && o.current_kernel.is_some()
+                && o.booted_initrd.is_some()
+                && o.current_initrd.is_some();
+            if !o.reboot_needed() && pairs_known {
+                review.warnings.push(format!(
+                    "{machine} does not need a reboot: its booted kernel and initrd are the \
+                     current ones"
+                ));
+            }
+        }
+        Some(ProbeOutcome::Unreachable { .. } | ProbeOutcome::Failed { .. }) => {
+            review.warnings.push(format!(
+                "{machine} did not answer the last probe: the reboot may not reach it"
+            ));
+        }
+        None => review.warnings.push(format!(
+            "{machine} has not answered its probe yet, so whether it is reachable or needs a \
+             reboot is not known"
+        )),
+    }
+    review.typed_confirmation = true;
+    review
+}
+
+/// `X` has passed the guards shared with the other actions: opens the dialog.
+fn ask_reboot(model: &mut Model, machine: String) -> Command<Effect, Event> {
+    if let Err(why) = reboot_check(model, &machine) {
+        return model.notice(why);
+    }
+    let review = reboot_review(model, &machine);
+    let typed = review.refusals.is_empty().then(Typed::default);
+    let mut commands = drop_confirm(model);
+    model.ask(Confirm::Reboot {
+        machine,
+        review,
+        typed,
+    });
+    commands.push(render());
+    Command::all(commands)
+}
+
+/// What the reboot dialog the operator answered was about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RebootAsked {
+    pub(super) machine: String,
+    /// The warnings the dialog showed.
+    warnings: Vec<String>,
+}
+
+/// The name was typed: everything is decided again, and if it all still holds the freeze file is
+/// read, then the fleet's lock is taken ([`reboot_locked`]).
+fn confirm_reboot(model: &mut Model, asked: RebootAsked, stage: Stage) -> Command<Effect, Event> {
+    let RebootAsked { machine, warnings } = asked;
+    if !model.act {
+        return model.notice(ACT_MODE_OFF);
+    }
+    if model.action_active() {
+        return model.notice("another action is already running");
+    }
+    if let Err(why) = reboot_check(model, &machine) {
+        return model.notice(why);
+    }
+    let review = reboot_review(model, &machine);
+    if !review.refusals.is_empty() {
+        return model.notice(format!(
+            "not rebooting {machine}: {}",
+            review.refusals.join("; ")
+        ));
+    }
+    // What was agreed to is the dialog that was shown: new warnings are asked about again.
+    if review.warnings != warnings {
+        model.ask(Confirm::Reboot {
+            machine,
+            review,
+            typed: Some(Typed::default()),
+        });
+        return model.notice("what the checks found changed; asking again");
+    }
+    if stage == Stage::FreezesRead {
+        return roll::lock_for_reboot(model, machine);
+    }
+    super::freeze::recheck_reboot(model, RebootAsked { machine, warnings })
+}
+
+/// [`confirm_reboot`] once the freeze file has been read again.
+pub(super) fn confirm_reboot_after_read(
+    model: &mut Model,
+    asked: RebootAsked,
+) -> Command<Effect, Event> {
+    confirm_reboot(model, asked, Stage::FreezesRead)
+}
+
+/// The fleet's lock is held: the last look, then the request.
+pub(super) fn reboot_locked(
+    model: &mut Model,
+    machine: String,
+    lock: RequestId,
+) -> Command<Effect, Event> {
+    let refused = reboot_check(model, &machine)
+        .err()
+        .or_else(|| reboot_review(model, &machine).refusals.into_iter().next());
+    if let Some(why) = refused {
+        return Command::all([
+            Command::notify_shell(FleetUnlockRequest { id: lock }).into(),
+            model.notice(why),
+        ]);
+    }
+    launch_with(model, ActionKind::Reboot, machine, Some(lock))
+}
+
 /// The checks are in: opens the dialog.
 fn preflight_answered(
     model: &mut Model,
@@ -692,7 +904,15 @@ pub(super) fn action_request(
         .as_ref()
         .map(|c| c.flake.clone())
         .unwrap_or_default();
+    let (wait_seconds, poll_seconds) = model.config.as_ref().map_or((0, 0), |c| {
+        (
+            c.rolling.ready_timeout_seconds,
+            c.rolling.poll_interval_seconds,
+        )
+    });
     Ok(ActionRequest {
+        wait_seconds,
+        poll_seconds,
         id,
         kind,
         machine: machine.to_owned(),
@@ -967,9 +1187,10 @@ pub(super) fn answer(model: &mut Model, yes: bool) -> Command<Effect, Event> {
         }
         // A refusal has no yes.
         Confirm::Update { ref review, .. } if !review.refusals.is_empty() => render(),
+        Confirm::Reboot { ref review, .. } if !review.refusals.is_empty() => render(),
         // A typed confirmation is not answered by `y`: only the name confirms. `y` leaves it
         // open and as it was; anything else cancels.
-        confirm @ Confirm::Update { typed: Some(_), .. } => {
+        confirm @ (Confirm::Update { typed: Some(_), .. } | Confirm::Reboot { .. }) => {
             if yes {
                 model.confirm = Some(confirm);
             }
@@ -1008,9 +1229,14 @@ pub(super) fn answer(model: &mut Model, yes: bool) -> Command<Effect, Event> {
 
 /// A character typed into the typed confirmation.
 pub(super) fn typed_char(model: &mut Model, c: char) -> Command<Effect, Event> {
-    if let Some(Confirm::Update {
-        typed: Some(typed), ..
-    }) = &mut model.confirm
+    if let Some(
+        Confirm::Update {
+            typed: Some(typed), ..
+        }
+        | Confirm::Reboot {
+            typed: Some(typed), ..
+        },
+    ) = &mut model.confirm
     {
         // Only what a machine name can contain: nothing else can be the name, and nothing else
         // is worth showing back.
@@ -1024,9 +1250,14 @@ pub(super) fn typed_char(model: &mut Model, c: char) -> Command<Effect, Event> {
 
 /// Backspace in the typed confirmation.
 pub(super) fn typed_backspace(model: &mut Model) -> Command<Effect, Event> {
-    if let Some(Confirm::Update {
-        typed: Some(typed), ..
-    }) = &mut model.confirm
+    if let Some(
+        Confirm::Update {
+            typed: Some(typed), ..
+        }
+        | Confirm::Reboot {
+            typed: Some(typed), ..
+        },
+    ) = &mut model.confirm
     {
         typed.text.pop();
         typed.mismatch = false;
@@ -1037,6 +1268,23 @@ pub(super) fn typed_backspace(model: &mut Model) -> Command<Effect, Event> {
 /// Enter in the typed confirmation: the update goes ahead only for the exact name.
 pub(super) fn typed_submit(model: &mut Model) -> Command<Effect, Event> {
     model.view.notice = None;
+    if let Some(Confirm::Reboot {
+        machine,
+        review,
+        typed: Some(typed),
+    }) = &mut model.confirm
+    {
+        if typed.text != *machine {
+            typed.mismatch = true;
+            return render();
+        }
+        let asked = RebootAsked {
+            machine: machine.clone(),
+            warnings: review.warnings.clone(),
+        };
+        model.confirm = None;
+        return confirm_reboot(model, asked, Stage::Confirmed);
+    }
     let Some(Confirm::Update {
         machine,
         to,
@@ -1175,7 +1423,8 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
         commands.push(render());
         return Command::all(commands);
     }
-    if kind == ActionKind::Update {
+    // A build changes nothing on the machine; an update or a reboot may have, however it ended.
+    if kind != ActionKind::Build {
         commands.extend(refresh_machine(model, &machine));
     }
     commands.push(render());
@@ -1273,6 +1522,7 @@ pub(super) fn event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         Event::Terminate => terminate(model),
         Event::ToggleAct => toggle_act(model),
         Event::UpdateSelected => request(model, ActionKind::Update),
+        Event::RebootSelected => request(model, ActionKind::Reboot),
         Event::UpdateAll => roll::request(model),
         Event::KubeAnswered { id, answer } => {
             roll::kube_answered(model, id, &answer).unwrap_or_else(Command::done)

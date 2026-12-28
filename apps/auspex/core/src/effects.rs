@@ -472,15 +472,18 @@ pub enum ActionKind {
     Update,
     /// `nix build` of the pending system, here, changing nothing on the machine.
     Build,
+    /// `systemctl reboot` on the machine, over ssh, and a wait for it to come back.
+    Reboot,
 }
 
 impl ActionKind {
-    /// The word for the status bar and the confirmation: `update`, `build`.
+    /// The word for the status bar and the confirmation: `update`, `build`, `reboot`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Update => "update",
             Self::Build => "build",
+            Self::Reboot => "reboot",
         }
     }
 }
@@ -488,12 +491,14 @@ impl ActionKind {
 /// Run one action against one machine, streaming its output.
 ///
 /// **The one request that is not a pure question.** It starts a process that changes a machine
-/// (`Update`) or fills the local store (`Build`), so the core issues it only after the
+/// (`Update`, `Reboot`) or fills the local store (`Build`), so the core issues it only after the
 /// operator has said yes, and only for a machine it holds a row for. The shell resolves `Update`
 /// with the fleet's pinned `clan` (resolved here, not by the core), runs exactly
 /// `clan machines update --host-key-check strict --flake <fleet> -- <machine>`, and `Build`
 /// with `nix build --no-link --print-out-paths <fleet>#…`; it re-checks the machine name and,
-/// for a build, the system, and refuses before spawning anything.
+/// for a build, the system, and refuses before spawning anything. `Reboot` runs no program of the
+/// fleet: the shell sends a constant script over ssh to `target`, once, and waits `wait_seconds`
+/// for a new boot id (`auspex_effects::reboot`).
 ///
 /// The process's output goes to the shell's own log buffer, line by line, never through the
 /// core: a deploy can print hundreds of thousands of lines, and nothing the core decides
@@ -528,6 +533,11 @@ pub struct ActionRequest {
     /// only adds lines to it. `None`: a lone `u` or `b`, whose run the shell begins and ends
     /// itself, keyed by this request's id.
     pub log: Option<RequestId>,
+    /// A reboot: how long to wait for the machine to come back, in seconds
+    /// (`update.ready_timeout`). Unused by the others.
+    pub wait_seconds: u64,
+    /// A reboot: how often that wait tries, in seconds (`update.poll_interval`).
+    pub poll_seconds: u64,
 }
 
 impl ActionRequest {
@@ -540,8 +550,15 @@ impl ActionRequest {
     #[must_use]
     pub fn start_note(&self) -> String {
         use auspex_domain::text::sanitize_line;
-        if self.kind == ActionKind::Build {
-            return "building on this machine".to_owned();
+        match self.kind {
+            ActionKind::Build => return "building on this machine".to_owned(),
+            ActionKind::Reboot => {
+                return format!(
+                    "rebooting {} over ssh: nothing is drained or cordoned",
+                    sanitize_line(&self.machine)
+                );
+            }
+            ActionKind::Update => {}
         }
         let host = self.build_host.as_deref().map(sanitize_line);
         match host.as_deref() {
@@ -979,7 +996,7 @@ pub enum Effect {
     Preflight(PreflightRequest),
     /// [`CancelRequest`].
     Cancel(CancelRequest),
-    /// [`ActionRequest`]: an update or a build, with its output streamed to the shell's log.
+    /// [`ActionRequest`]: an update, a build or a reboot, with its output streamed to the shell's log.
     RunAction(ActionRequest),
     /// [`ShellRequest`]: the operator's own ssh session, with the terminal.
     OpenShell(ShellRequest),

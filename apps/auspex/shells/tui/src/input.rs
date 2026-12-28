@@ -175,7 +175,7 @@ impl Input {
             // A typed confirmation takes text, so its keys are not "y or anything": every
             // character goes to the core, which keeps only what a machine name can contain,
             // and only Enter with the exact name confirms.
-            if kind == ConfirmKind::UpdateTyped {
+            if matches!(kind, ConfirmKind::UpdateTyped | ConfirmKind::RebootTyped) {
                 return typed_confirmation_key(key);
             }
             let yes = matches!(key.text(), Some('y' | 'Y'))
@@ -281,7 +281,7 @@ impl Input {
             Action::Act => vec![Event::ToggleAct],
             // Observe mode: the key does nothing but say why. The core refuses too (it is the
             // one that must), but only this layer knows which key the operator bound to act.
-            Action::Update | Action::UpdateAll | Action::Shell if !screen.act => {
+            Action::Update | Action::UpdateAll | Action::Shell | Action::Reboot if !screen.act => {
                 let key = keymap
                     .keys_for(Action::Act)
                     .into_iter()
@@ -294,6 +294,7 @@ impl Input {
             Action::UpdateAll => vec![Event::UpdateAll],
             Action::Build => vec![Event::BuildSelected],
             Action::Shell => vec![Event::ShellSelected],
+            Action::Reboot => vec![Event::RebootSelected],
             Action::Freeze => vec![Event::ToggleFreeze],
             Action::Down => vec![Event::MoveDown(n)],
             Action::Up => vec![Event::MoveUp(n)],
@@ -399,6 +400,7 @@ impl Input {
             | Action::UpdateAll
             | Action::Build
             | Action::Shell
+            | Action::Reboot
             | Action::Freeze => {}
         }
         Vec::new()
@@ -439,6 +441,7 @@ impl Input {
             | Action::UpdateAll
             | Action::Build
             | Action::Shell
+            | Action::Reboot
             | Action::Freeze => {}
         }
         Vec::new()
@@ -480,6 +483,7 @@ impl Input {
             | Action::UpdateAll
             | Action::Build
             | Action::Shell
+            | Action::Reboot
             | Action::Freeze => {}
         }
         Vec::new()
@@ -541,6 +545,7 @@ impl Input {
             | Action::UpdateAll
             | Action::Build
             | Action::Shell
+            | Action::Reboot
             | Action::Freeze => {}
         }
         Vec::new()

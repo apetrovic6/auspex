@@ -47,6 +47,7 @@ use auspex_effects::deploylog::{
 use auspex_effects::fleetlock::{self, FleetLock};
 use auspex_effects::freeze::FreezeStore;
 use auspex_effects::nix::EvalItem;
+use auspex_effects::reboot::{Asked, RebootEnd};
 use auspex_effects::{CancellationToken, Cancelled};
 use crux_core::Request;
 use crux_core::capability::Operation;
@@ -1173,6 +1174,7 @@ impl Shell {
             kind: match op.kind {
                 ActionKind::Update => LoggedKind::Deploy,
                 ActionKind::Build => LoggedKind::Build,
+                ActionKind::Reboot => LoggedKind::Reboot,
             },
             machine: op.machine.clone(),
             fleet_commit: None,
@@ -1445,6 +1447,21 @@ impl Shell {
         self.start_action(op, move |shell, end| shell.resolve(&mut request, end));
     }
 
+    /// The reboot's ssh and wait, each step of it a line of the Log tab.
+    async fn reboot(
+        &self,
+        op: &auspex_core::effects::ActionRequest,
+        token: &CancellationToken,
+        key: Option<u64>,
+    ) -> RebootEnd {
+        self.backend
+            .reboot(op, token, &|text| {
+                let text = auspex_domain::text::sanitize_line(text);
+                self.output.push_to(key, Stream::Note, &text);
+            })
+            .await
+    }
+
     /// Runs `op` and hands its end to `answer`: `Shell::run_action` without the core's
     /// request, so a test can ask for an update directly, as a core that is behind the file
     /// would.
@@ -1466,22 +1483,26 @@ impl Shell {
         self.output.push_to(key, Stream::Note, &op.start_note());
         let shell = Arc::clone(self);
         self.tasks.spawn(async move {
-            // An update is the one action that can lift nothing a freeze holds: asked again, here.
-            let gate = if op.kind == ActionKind::Update {
+            // What changes a machine can lift nothing a freeze holds: asked again, here.
+            let gate = if op.kind == ActionKind::Build {
+                Ok(())
+            } else {
                 // A panic reading the file is a refusal (nothing was done), not a lost answer.
                 match guarded(shell.freeze_gate(&op.machine)).await {
                     Ok(gate) => gate,
                     Err(Panicked(why)) => Err(internal_error(&why)),
                 }
-            } else {
-                Ok(())
             };
             // The row is written only for an action that starts: a refused one is not a deploy
             // that was tried.
             let gate_refused = gate.is_err();
             let started = AtomicBool::new(false);
             let (logged, ran) = if let Err(reason) = gate {
-                (None, Ok(Ok(Err(reason))))
+                (None, Ok(Did::Ran(Ok(Err(reason)))))
+            } else if op.kind == ActionKind::Reboot {
+                let logged = Some(shell.log_action(&op));
+                let ran = guarded(shell.reboot(&op, &token, key)).await;
+                (logged, ran.map(Did::Reboot))
             } else {
                 // A machine of an update of all has its row open already when it was drained, and
                 // closes it when its run ends (with the wait, the uncordon); a lone `u` or `b` has
@@ -1508,7 +1529,7 @@ impl Shell {
                     },
                 ))
                 .await;
-                (logged, ran)
+                (logged, ran.map(Did::Ran))
             };
             shell.forget(op.id);
             // A panic in the call: before `clan` was started it is a refusal like any other (nothing
@@ -1516,7 +1537,10 @@ impl Shell {
             // whatever kind of action it was, and the node stays cordoned.
             let started = started.load(Ordering::SeqCst);
             let end = match ran {
-                Ok(ran) => action_end(&shell.output, key, &op, gate_refused, started, ran),
+                Ok(Did::Ran(ran)) => {
+                    action_end(&shell.output, key, &op, gate_refused, started, ran)
+                }
+                Ok(Did::Reboot(end)) => reboot_end(&shell.output, key, end),
                 Err(Panicked(why)) if started => {
                     let end = ActionEnd::internal(&why);
                     shell
@@ -1565,6 +1589,61 @@ impl Shell {
             }
             answer(&shell, end);
         });
+    }
+}
+
+/// What an action's task got back.
+enum Did {
+    /// A program that ran, or did not.
+    Ran(Result<Result<ClanRun, String>, Cancelled>),
+    Reboot(RebootEnd),
+}
+
+/// How a reboot ended, in the words of the status bar, the Log tab and the action log.
+fn reboot_end(output: &Output, key: Option<u64>, end: RebootEnd) -> ActionEnd {
+    let (result, exit_code, why) = match end {
+        RebootEnd::Rebooted => (
+            ActionResult::Succeeded,
+            None,
+            "rebooted: it answers with a new boot id".to_owned(),
+        ),
+        RebootEnd::NotBack(why) => (
+            ActionResult::TimedOut,
+            None,
+            format!("the reboot was asked for, and it is not back: {why}"),
+        ),
+        RebootEnd::Refused { code, why } => (
+            ActionResult::Failed,
+            Some(code),
+            format!("the reboot was asked for and refused: {why}"),
+        ),
+        RebootEnd::NotAsked(why) => (
+            ActionResult::Failed,
+            None,
+            format!("the reboot was not asked for: {why}"),
+        ),
+        RebootEnd::Cancelled(asked) => (
+            ActionResult::Cancelled,
+            None,
+            match asked {
+                Asked::No => "cancelled: the reboot was not asked for",
+                Asked::Unknown => {
+                    "cancelled before the machine answered: it may or may not reboot, so check it"
+                }
+                Asked::Yes => {
+                    "stopped waiting: the reboot was asked for and goes ahead all the same"
+                }
+            }
+            .to_owned(),
+        ),
+    };
+    let why = auspex_domain::text::sanitize_line(&why);
+    output.push_to(key, Stream::Note, &why);
+    ActionEnd {
+        result,
+        exit_code,
+        summary: vec![why],
+        explanation: None,
     }
 }
 
@@ -1961,6 +2040,8 @@ mod tests {
     #[test]
     fn a_stop_before_clan_was_spawned_is_a_refusal_only_in_a_roll() {
         let request = |kind, log| auspex_core::effects::ActionRequest {
+            wait_seconds: 0,
+            poll_seconds: 0,
             id: RequestId(1),
             kind,
             machine: "luna".to_owned(),

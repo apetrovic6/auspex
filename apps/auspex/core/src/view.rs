@@ -260,6 +260,8 @@ pub enum ConfirmKind {
     Update,
     /// Update a machine marked public: the machine's name has to be typed, then Enter.
     UpdateTyped,
+    /// The reboot of a machine: its name has to be typed, always.
+    RebootTyped,
     /// The checks refused the update. There is no way to proceed; any key closes the dialog.
     Refused,
     /// Quit while an action runs.

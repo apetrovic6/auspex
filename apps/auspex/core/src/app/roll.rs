@@ -879,6 +879,8 @@ pub(super) enum LockWait {
         machine: String,
         tree: Result<TreeState, String>,
     },
+    /// A reboot of this machine, confirmed.
+    Reboot { id: RequestId, machine: String },
     /// The lock for a `u` is held and the repository is being read once more: `id` is that
     /// request, `lock` the lock's. The update starts only if the tree is still as the dialog
     /// showed it.
@@ -898,7 +900,10 @@ pub(super) enum LockWait {
 impl LockWait {
     const fn id(&self) -> RequestId {
         match self {
-            Self::Update { id, .. } | Self::UpdateTree { id, .. } | Self::Roll { id, .. } => *id,
+            Self::Update { id, .. }
+            | Self::Reboot { id, .. }
+            | Self::UpdateTree { id, .. }
+            | Self::Roll { id, .. } => *id,
         }
     }
 }
@@ -922,6 +927,15 @@ pub(super) fn lock_for_update(
     Command::all([lock_command(id, what), render()])
 }
 
+/// A reboot has passed every rule and the last look at the freeze file: take the fleet's lock,
+/// then ask for it.
+pub(super) fn lock_for_reboot(model: &mut Model, machine: String) -> Command<Effect, Event> {
+    let id = model.fresh_id();
+    let what = format!("reboot {machine}");
+    model.lock_wait = Some(LockWait::Reboot { id, machine });
+    Command::all([lock_command(id, what), render()])
+}
+
 /// The shell's answer about the lock.
 pub(super) fn lock_answered(
     model: &mut Model,
@@ -932,7 +946,11 @@ pub(super) fn lock_answered(
         return Command::done();
     };
     if let Err(why) = answer {
-        return model.notice(format!("not updating: {why}"));
+        let doing = match wait {
+            LockWait::Reboot { .. } => "rebooting",
+            _ => "updating",
+        };
+        return model.notice(format!("not {doing}: {why}"));
     }
     let unlock =
         || -> Command<Effect, Event> { Command::notify_shell(FleetUnlockRequest { id }).into() };
@@ -973,6 +991,7 @@ pub(super) fn lock_answered(
                 render(),
             ])
         }
+        LockWait::Reboot { machine, .. } => super::act::reboot_locked(model, machine, id),
         // Not the lock's answer: that is a tree look, which has its own.
         LockWait::UpdateTree { .. } => Command::done(),
         LockWait::Roll { planned, .. } => start(model, &planned, id),

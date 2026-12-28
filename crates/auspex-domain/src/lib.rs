@@ -48,6 +48,7 @@ pub mod fleet;
 pub mod journal;
 pub mod observe;
 pub mod preflight;
+pub mod reboot;
 pub mod report;
 pub mod roll;
 pub mod runners;

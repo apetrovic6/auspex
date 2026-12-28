@@ -671,7 +671,16 @@ pub fn preflight(facts: &Facts<'_>) -> Preflight {
     };
     tree_check(facts, &mut out);
     disk_check(facts, &mut out);
-    address_check(facts, &mut out);
+    address_check(facts.machine, facts.addresses, "an update", &mut out);
+    out
+}
+
+/// The duplicate-address rules alone, for an action that runs none of the others (a reboot). `what`
+/// names the action in the refusal ("a reboot could land on the wrong machine").
+#[must_use]
+pub fn address_rules(machine: &str, addresses: Addresses<'_>, what: &str) -> Preflight {
+    let mut out = Preflight::default();
+    address_check(machine, addresses, what, &mut out);
     out
 }
 
@@ -781,9 +790,7 @@ fn disk_check(facts: &Facts<'_>, out: &mut Preflight) {
     }
 }
 
-fn address_check(facts: &Facts<'_>, out: &mut Preflight) {
-    let machine = facts.machine;
-    let a = facts.addresses;
+fn address_check(machine: &str, a: Addresses<'_>, what: &str, out: &mut Preflight) {
     if a.resolving {
         out.refusals.push(format!(
             "still resolving addresses, so whether {machine}'s address is shared with another \
@@ -817,7 +824,7 @@ fn address_check(facts: &Facts<'_>, out: &mut Preflight) {
             .map(String::as_str)
             .collect();
         out.refusals.push(format!(
-            "{machine}'s target resolves to {}, which {} also resolve{} to: an update could \
+            "{machine}'s target resolves to {}, which {} also resolve{} to: {what} could \
              land on the wrong machine",
             s.ip,
             with.join(" and "),

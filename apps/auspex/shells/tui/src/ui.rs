@@ -1274,7 +1274,9 @@ fn confirm_tail(confirm: &ConfirmView, cells: usize, theme: &Theme) -> Vec<Line<
     let hint = match confirm.kind {
         ConfirmKind::Refused => "any key closes",
         ConfirmKind::Checking | ConfirmKind::CheckingCluster => "any key cancels",
-        ConfirmKind::UpdateTyped => "Enter confirms the exact name; Esc cancels",
+        ConfirmKind::UpdateTyped | ConfirmKind::RebootTyped => {
+            "Enter confirms the exact name; Esc cancels"
+        }
         _ => "y confirms; any other key cancels",
     };
     tail.extend(
