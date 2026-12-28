@@ -21,4 +21,4 @@
 │└q/esc close ────────────────────────┘│
 └──────────────────────────────────────┘
 fleet demo:omnissiah
-OBSERVE │ settled │ 0 pending │ prom: ok
+OBSERVE │ settled │ 0 pending │ prom: o…

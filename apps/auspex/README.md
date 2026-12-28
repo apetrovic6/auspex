@@ -8,7 +8,7 @@ shells/tui      terminal (ratatui): rendering, keys, and fulfilling the core's e
 ```
 
 The core never performs an effect; it asks for one, and the shell fulfils it by calling
-`crates/auspex-effects` (ssh, nix, Prometheus, the binary cache, the forge's CI status, the CI runners). The rules both sides apply
+`crates/auspex-effects` (ssh, nix, Prometheus, Alertmanager, the binary cache, the forge's CI status, the CI runners). The rules both sides apply
 live in `crates/auspex-domain`. Dependencies point inward: the core never sees the effects
 crate.
 
@@ -32,7 +32,8 @@ fleet has a problem (the machine list or the evaluator failed, or `timeouts.sett
 scan short); 2 when auspex itself could not do its job (a usage or config error, no usable
 terminal, the report could not be written, a closed pipe on stdout); 128 + n after signal n.
 Unreachable or out-of-date machines are findings, not failures. With Prometheus configured
-but unreachable, headless mode says so on stderr and takes health from ssh.
+but unreachable, headless mode says so on stderr and takes health from ssh. With Alertmanager
+configured but unreachable, it says so on stderr too, and the alerts are unknown (see Alerts).
 
 Clan's inventory adds `all` and the machine's class (`nixos` or `darwin`) to every machine's
 tags. The TUI's detail panel leaves those two out of its `tags:` list (they say nothing the
@@ -485,6 +486,9 @@ probe = 10          # script execution, after authentication
 settle = 120        # global refresh deadline, including approval
 diff = 120          # one machine's package preview, and the checks before an update; 1..86400 seconds (see below)
 
+[alertmanager]      # firing alerts per machine (see Alerts); omit it and nothing is asked or shown
+url = "http://alertmanager.example:9093"
+
 [diff]
 enabled = true      # false: never query a closure; package_diff stays null
 
@@ -567,6 +571,24 @@ auspex quits**. Lower the value to shorten that window, or close a known master 
 non-default port): ssh works out the socket name itself. Without `XDG_RUNTIME_DIR` (or with a
 relative one) the directory is `auspex-<uid>` under `$TMPDIR`, or `/tmp`; use that in place of
 `$XDG_RUNTIME_DIR/auspex`.
+
+## Alerts
+
+With `[alertmanager] url` set, each refresh asks once for what is firing:
+`GET <url>/api/v2/alerts?active=true&silenced=false&inhibited=false&unprocessed=false` (`http` or
+`https`, a path prefix kept, no authentication, as for Prometheus; 2 MiB and 5,000 alerts at most).
+It needs no `[prometheus]`, and Prometheus needs no Alertmanager. A machine with an alert firing
+gets the `⚠` badge and the count in its reason, whether or not it is reachable; the detail panel's
+`alerts` row lists them as `Name (severity): summary`, and `--json` has them in `alerts`. The
+status bar says `alerts: …`, `alerts: ok` or `alerts: down`. A failed or unanswered request makes
+the alerts **unknown** (`alerts: null`, `unknown` in the panel), never "none", and does not change
+the exit status. Without the section nothing is asked and nothing on screen changes.
+
+**Which machine an alert is about** is its `instance` label, against each machine's label:
+`machines.<name>.prometheus_instance`, else `<name>:9100`. An exact match wins. Failing that, the
+host part is compared (`luna:9633`, a second exporter, is luna's), but only when one machine has
+that host: an alert for a host two machines share is shown on neither. An alert with no `instance`
+label or no `alertname` is not shown.
 
 ## CI badge
 

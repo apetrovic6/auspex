@@ -4,7 +4,7 @@ auspex's adapters: everything that touches the outside world. The ssh probe, the
 list (`nix eval`), the evaluation (`nix-eval-jobs`), the eval cache, which `clan` binary
 the fleet pins (`clan`: built from its lock, never taken from `PATH`) and running it, the two actions
 (`act`: `clan machines update` for one validated machine, and a local `nix build`, both streamed),
-Prometheus, the forge's combined commit status (the CI badge: `forge`) and its runners and queue (`runners`), the narinfo
+Prometheus, the alerts Alertmanager says are firing (`alertmanager`), the forge's combined commit status (the CI badge: `forge`) and its runners and queue (`runners`), the narinfo
 "cached" badge, DNS, and the local action log (`deploylog`, a SQLite database whose schema is a
 documented contract: see "The action log" below). This crate is the only one in auspex with tokio.
 
@@ -89,7 +89,7 @@ Tests: `tests/ssh.rs` (fake `ssh` scripts, control-directory checks), `tests/nix
 `tests/cache.rs` (temporary git repositories), `tests/cache_key.rs` (what git may read, and
 what the key must tell apart), `tests/cache_hostile.rs` (a fleet repository,
 cache directory or `flake.lock` prepared by someone else), `tests/signals.rs` (auspex itself
-signalled), and `tests/http.rs` (a server on 127.0.0.1, and TLS with an untrusted
+signalled), and `tests/http.rs` (Prometheus, Alertmanager and narinfo against a server on 127.0.0.1, and TLS with an untrusted
 certificate from `tests/fixtures/tls`).
 The freeze state file's tests (`src/freeze/tests.rs`) are unit tests too, each in its own temporary
 directory; a test build panics if one asks for the real state file.

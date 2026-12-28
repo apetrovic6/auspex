@@ -25,6 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::alerts::Alert;
 use crate::eval::EvalOutcome;
 use crate::fleet::MachineClass;
 use crate::observe::{Observation, ProbeOutcome};
@@ -142,7 +143,7 @@ pub enum NarCache {
 pub struct Outstanding {
     /// The Prometheus answer that feeds this machine's health is not back.
     pub prometheus: bool,
-    /// The Alertmanager answer that feeds `alerts_firing` is not back.
+    /// The Alertmanager answer that feeds `alerts` is not back.
     pub alerts: bool,
 }
 
@@ -165,8 +166,10 @@ pub struct MachineFacts<'a> {
     pub cache: NarCache,
     /// Frozen in the config.
     pub frozen: bool,
-    /// Alertmanager alerts firing for this machine (0 until step 3 collects them).
-    pub alerts_firing: u32,
+    /// The Alertmanager alerts firing for this machine, or `None` when that is not known
+    /// (not configured, not back, or failed). The badge, the count in the reason and the
+    /// report's list all come from this.
+    pub alerts: Option<&'a [Alert]>,
     /// Why the machine's target was refused, when it was. Such a machine is never probed,
     /// so without this it would show "checking" forever and `--json` would never settle;
     /// with it, the machine is unreachable with this reason.
@@ -285,9 +288,10 @@ pub fn machine_status(facts: &MachineFacts<'_>) -> MachineStatus {
     // Health qualifies a machine that is up. All its notes are appended to the reason of a
     // sync state (or of "evaluating", which becomes one). For a machine that is up but not
     // installed, only the warnings are, so the reason explains the ⚠ next to the `?`. They
-    // never replace the reason for an unreachable or failing machine.
-    let notes = health_notes(observation, facts.alerts_firing);
-    let warn = !notes.warnings.is_empty();
+    // never replace the reason for an unreachable or failing machine. The alert count is
+    // appended to every reason: for a machine that is down it may be all there is.
+    let notes = health_notes(observation, facts.alerts);
+    let warn = !notes.warnings.is_empty() || notes.alerts.is_some();
     let reason = with_notes(primary, reason, notes);
 
     let mut badges = vec![primary];
@@ -333,13 +337,14 @@ pub fn machine_status(facts: &MachineFacts<'_>) -> MachineStatus {
 
 /// Appends the health notes that apply to `primary` to its reason; see [`machine_status`].
 fn with_notes(primary: Badge, reason: Option<String>, notes: HealthNotes) -> Option<String> {
-    let appended: Vec<String> = match primary {
+    let mut appended: Vec<String> = match primary {
         Badge::Evaluating | Badge::InSync | Badge::UpdatePending => {
             notes.warnings.into_iter().chain(notes.info).collect()
         }
         Badge::NotInstalled => notes.warnings,
         _ => Vec::new(),
     };
+    appended.extend(notes.alerts);
     if appended.is_empty() {
         return reason;
     }
@@ -353,8 +358,11 @@ const UNITS_IN_REASON: usize = 3;
 /// What the health facts add to a reason.
 struct HealthNotes {
     /// Notes that come with [`Badge::FailedUnits`]: failed units, `degraded`,
-    /// `maintenance`, alerts. Non-empty exactly when that badge applies.
+    /// `maintenance`.
     warnings: Vec<String>,
+    /// How many alerts are firing, when any are. That badge applies exactly when this is
+    /// `Some` or `warnings` is not empty.
+    alerts: Option<String>,
     /// Notes without a badge: health unknown, or a transitional systemd state.
     info: Vec<String>,
 }
@@ -371,7 +379,7 @@ struct HealthNotes {
 ///   failed-unit list unreadable, is "health unknown", a note without a badge (the values
 ///   stay `null` and the row keeps its sync badge, but no longer reads as a plain `✓`).
 ///   `starting`, `initializing` and `stopping` are named in a note, without a badge.
-fn health_notes(observation: Option<&Observation>, alerts_firing: u32) -> HealthNotes {
+fn health_notes(observation: Option<&Observation>, alerts: Option<&[Alert]>) -> HealthNotes {
     let mut warnings = Vec::new();
     let mut info = Vec::new();
     if let Some(o) = observation {
@@ -406,13 +414,16 @@ fn health_notes(observation: Option<&Observation>, alerts_firing: u32) -> Health
             }
         }
     }
-    if alerts_firing > 0 {
-        warnings.push(match alerts_firing {
-            1 => "1 alert firing".to_owned(),
-            n => format!("{n} alerts firing"),
-        });
+    let alerts = match alerts.map_or(0, <[Alert]>::len) {
+        0 => None,
+        1 => Some("1 alert firing".to_owned()),
+        n => Some(format!("{n} alerts firing")),
+    };
+    HealthNotes {
+        warnings,
+        alerts,
+        info,
     }
-    HealthNotes { warnings, info }
 }
 
 /// The plan's table order, which is also the display order of badges.
@@ -490,6 +501,10 @@ mod tests {
     }
 
     use Badge as B_;
+
+    fn alerts(n: usize) -> Vec<Alert> {
+        vec![Alert::new("DiskFull", None, None).unwrap(); n]
+    }
 
     #[test]
     fn row_checking() {
@@ -576,10 +591,11 @@ mod tests {
         assert_eq!(s.badges, [B_::InSync, B_::FailedUnits]);
 
         let clean = at(A);
+        let firing = alerts(2);
         let s = machine_status(&MachineFacts {
             probe: Some(&clean),
             eval: Some(&o),
-            alerts_firing: 2,
+            alerts: Some(&firing),
             ..MachineFacts::default()
         });
         assert_eq!(s.badges, [B_::InSync, B_::FailedUnits]);
@@ -800,15 +816,92 @@ mod tests {
     fn alerts_are_named_in_the_reason() {
         let (p, o) = (at(A), ok(A));
         for (n, why) in [(1, "1 alert firing"), (3, "3 alerts firing")] {
+            let firing = alerts(n);
             let s = machine_status(&MachineFacts {
                 probe: Some(&p),
                 eval: Some(&o),
-                alerts_firing: n,
+                alerts: Some(&firing),
                 ..MachineFacts::default()
             });
             assert_eq!(s.badges, [B_::InSync, B_::FailedUnits]);
             assert_eq!(s.reason.as_deref(), Some(why));
         }
+    }
+
+    /// No alerts and unknown alerts both badge nothing.
+    #[test]
+    fn no_alerts_and_unknown_alerts_badge_nothing() {
+        let (p, o) = (at(A), ok(A));
+        for firing in [None, Some(&[][..])] {
+            let s = machine_status(&MachineFacts {
+                probe: Some(&p),
+                eval: Some(&o),
+                alerts: firing,
+                ..MachineFacts::default()
+            });
+            assert_eq!((s.badges, s.reason), (vec![B_::InSync], None), "{firing:?}");
+        }
+    }
+
+    #[test]
+    fn a_machine_that_is_down_or_failing_still_shows_its_alerts() {
+        let firing = alerts(1);
+        let (down, bad, good) = (unreachable(), err(), ok(A));
+        let up = at(A);
+        for (probe, eval, reason) in [
+            (
+                Some(&down),
+                Some(&good),
+                "Host key verification failed.; 1 alert firing",
+            ),
+            (
+                Some(&up),
+                Some(&bad),
+                "error: attribute 'x' missing; 1 alert firing",
+            ),
+            (None, Some(&good), "waiting for the probe; 1 alert firing"),
+        ] {
+            let s = machine_status(&MachineFacts {
+                probe,
+                eval,
+                alerts: Some(&firing),
+                ..MachineFacts::default()
+            });
+            assert!(s.badges.contains(&B_::FailedUnits), "{s:?}");
+            assert_eq!(s.reason.as_deref(), Some(reason));
+        }
+    }
+
+    /// Alerts are added after the machine's own health notes, and an outstanding answer
+    /// keeps it unsettled.
+    #[test]
+    fn alerts_follow_the_health_notes_and_hold_settling() {
+        let p = probe(&format!(
+            "current_system={A}\nsystem_state=degraded\nfailed_units=[]\n"
+        ));
+        let o = ok(A);
+        let firing = alerts(1);
+        let facts = MachineFacts {
+            probe: Some(&p),
+            eval: Some(&o),
+            alerts: Some(&firing),
+            ..MachineFacts::default()
+        };
+        assert_eq!(
+            machine_status(&facts).reason.as_deref(),
+            Some("systemd reports degraded; 1 alert firing")
+        );
+        assert!(facts.is_settled());
+        assert!(
+            !MachineFacts {
+                outstanding: Outstanding {
+                    alerts: true,
+                    ..Outstanding::default()
+                },
+                ..facts
+            }
+            .is_settled()
+        );
     }
 
     /// M43: a changed initrd alone needs a reboot.

@@ -1,1 +1,1 @@
-OBSERVE │ ci … 01234567 │ settled │ 0 pending │ prom: ok                                                          ? help
+OBSERVE │ ci … 01234567 │ settled │ 0 pending │ prom: ok │ alerts: ok                                             ? help

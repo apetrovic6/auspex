@@ -11,9 +11,9 @@
 //!   change is not an addition.
 //!
 //! Conventions: field names are `snake_case`; enums are `snake_case` strings; a value that is
-//! unknown or not applicable is `null`, never omitted; lists are never `null`, with one
-//! documented exception, `failed_units`, where `null` means "unknown" and `[]` means
-//! "none".
+//! unknown or not applicable is `null`, never omitted; lists are never `null`, with two
+//! documented exceptions, `failed_units` and `alerts`, where `null` means "unknown" and `[]`
+//! means "none".
 //!
 //! Every string that came from outside auspex (ssh's and nix's text, inventory tags and
 //! `buildHost`, fleet error reasons) has had escape sequences, control characters and
@@ -21,6 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::alerts::Alert;
 use crate::ci::FleetCi;
 use crate::diff::{DiffState, PackageDiff};
 use crate::eval::EvalOutcome;
@@ -212,8 +213,9 @@ pub struct MachineReport {
     /// `systemd reports degraded`, maintenance mode, alerts firing, a transitional systemd
     /// state, or `health unknown: …` when a NixOS machine's systemd state or failed-unit list
     /// could not be read (or systemd says `offline` or `unknown`). For `not_installed`, only
-    /// the notes behind a `failed_units` badge are added. `null` for `in_sync` with nothing
-    /// to note. Programs must read `badges`, `system_state` and `failed_units` instead, never
+    /// the notes behind a `failed_units` badge are added. The count of alerts firing is
+    /// added for every status, an unreachable or failing one too. `null` for `in_sync` with
+    /// nothing to note. Programs must read `badges`, `system_state` and `failed_units` instead, never
     /// parse this text.
     /// An update-pending row appends `cache lookup failed` when its cache lookup failed.
     pub reason: Option<String>,
@@ -234,9 +236,16 @@ pub struct MachineReport {
     pub system_state: Option<String>,
     /// Failed systemd units, each a systemd unit name (`[A-Za-z0-9:_.\@-]`, at most 255
     /// characters), or `null` when unknown (darwin, not observed, not readable, or holding a
-    /// name outside that set). `[]` means systemd reported none. The one list in this
-    /// contract that can be `null`.
+    /// name outside that set). `[]` means systemd reported none. With `alerts`, one of the two
+    /// lists in this contract that can be `null`.
     pub failed_units: Option<Vec<String>>,
+    /// The Alertmanager alerts firing for this machine, each `{"name", "severity",
+    /// "summary"}` (`severity` and `summary` may be `null`), sorted by name; silenced,
+    /// inhibited and unprocessed alerts are left out. `null` means unknown (`[alertmanager]`
+    /// is not configured, or has not answered, or failed), `[]` that none is firing. Present
+    /// for unreachable machines too. Added to version 1; a report without it reads as `null`.
+    #[serde(default)]
+    pub alerts: Option<Vec<Alert>>,
     /// Health values, each `null` or `{"value": …, "source": "prometheus" | "ssh"}`:
     /// `uptime_seconds` (integer), `root_disk` (`{total_bytes, used_bytes,
     /// available_bytes}`), `load` (`{one, five, fifteen}`), `memory` (`{total_bytes,
@@ -417,6 +426,7 @@ pub fn machine_report(
         deployed_revision: observation.and_then(|o| o.configuration_revision.clone()),
         system_state: observation.and_then(|o| o.system_state.clone()),
         failed_units: observation.and_then(|o| o.failed_units.clone()),
+        alerts: facts.alerts.map(<[Alert]>::to_vec),
         health,
         lints,
         frozen: facts.frozen,

@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use auspex_core::{
     ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView, Mode,
-    Phase, PrometheusStatus, ViewModel,
+    Phase, SourceStatus, ViewModel,
 };
+use auspex_domain::alerts::Alert;
 use auspex_domain::fleet::{Lint, TargetSource};
 use auspex_domain::observe::{HealthSource, StorePath};
 use auspex_domain::report::MachineReport;
@@ -420,6 +421,7 @@ pub fn detail_lines(
     m: &MachineReport,
     freeze: &FreezeView,
     cache_configured: bool,
+    alerts_configured: bool,
     diff_key: Option<&str>,
     value_cells: usize,
 ) -> Vec<(&'static str, String)> {
@@ -529,6 +531,17 @@ pub fn detail_lines(
             Some(u) => u.join(", "),
         },
     ));
+    // No row without `[alertmanager]`: "unknown" would suggest something is broken.
+    if alerts_configured {
+        out.push((
+            "alerts",
+            match &m.alerts {
+                None => "unknown".to_owned(),
+                Some(a) if a.is_empty() => "none".to_owned(),
+                Some(a) => a.iter().map(alert_text).collect::<Vec<_>>().join(", "),
+            },
+        ));
+    }
     let h = &m.health;
     out.push((
         "uptime",
@@ -588,6 +601,18 @@ pub fn detail_lines(
     out
 }
 
+/// `Name (severity): summary`, leaving out what an alert does not have.
+fn alert_text(a: &Alert) -> String {
+    let mut s = a.name().to_owned();
+    if let Some(severity) = a.severity() {
+        let _ = write!(s, " ({severity})");
+    }
+    if let Some(summary) = a.summary() {
+        let _ = write!(s, ": {summary}");
+    }
+    s
+}
+
 const LABEL_CELLS: usize = 9;
 
 fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_>) {
@@ -626,6 +651,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
         m,
         &view.freeze,
         view.binary_cache,
+        view.alertmanager != SourceStatus::NotConfigured,
         diff_key.as_deref(),
         value_cells,
     ) {
@@ -785,7 +811,7 @@ pub fn runners_text(view: &ViewModel) -> Option<String> {
     auspex_domain::runners::summary_line(&view.report.runner_forges, &view.report.runners)
 }
 
-/// The status bar's text: mode, the CI badge, the runners, refresh state, pending machines, Prometheus, fleet
+/// The status bar's text: mode, the CI badge, the runners, refresh state, pending machines, Prometheus, Alertmanager, fleet
 /// errors.
 #[must_use]
 pub fn status_text(view: &ViewModel, ui: &Ui) -> (String, Option<String>) {
@@ -797,11 +823,18 @@ pub fn status_text(view: &ViewModel, ui: &Ui) -> (String, Option<String>) {
         Phase::Settled => "settled",
     };
     let prometheus = match &view.prometheus {
-        PrometheusStatus::NotConfigured => None,
-        PrometheusStatus::NotAsked => Some("prom: not asked".to_owned()),
-        PrometheusStatus::Pending => Some("prom: …".to_owned()),
-        PrometheusStatus::Available => Some("prom: ok".to_owned()),
-        PrometheusStatus::Unavailable { .. } => Some("prom: down, ssh".to_owned()),
+        SourceStatus::NotConfigured => None,
+        SourceStatus::NotAsked => Some("prom: not asked".to_owned()),
+        SourceStatus::Pending => Some("prom: …".to_owned()),
+        SourceStatus::Available => Some("prom: ok".to_owned()),
+        SourceStatus::Unavailable { .. } => Some("prom: down, ssh".to_owned()),
+    };
+    let alertmanager = match &view.alertmanager {
+        SourceStatus::NotConfigured => None,
+        SourceStatus::NotAsked => Some("alerts: not asked".to_owned()),
+        SourceStatus::Pending => Some("alerts: …".to_owned()),
+        SourceStatus::Available => Some("alerts: ok".to_owned()),
+        SourceStatus::Unavailable { .. } => Some("alerts: down".to_owned()),
     };
     let mut parts = vec![mode_label(view).to_owned()];
     // Right after the mode, before the refresh state: at 40 columns the bar is cut, and the badge
@@ -832,9 +865,8 @@ pub fn status_text(view: &ViewModel, ui: &Ui) -> (String, Option<String>) {
         let noun = if ui.approvals == 1 { "host" } else { "hosts" };
         parts.push(format!("ssh: connecting {} {noun}", ui.approvals));
     }
-    if let Some(p) = prometheus {
-        parts.push(p);
-    }
+    parts.extend(prometheus);
+    parts.extend(alertmanager);
     if let Some(c) = ui.input.count {
         parts.push(format!("count {c}"));
     }

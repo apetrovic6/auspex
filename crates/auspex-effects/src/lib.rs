@@ -20,6 +20,7 @@
 //! - [`cache`]: the evaluation cache under `$XDG_CACHE_HOME/auspex/`, and
 //!   [`cache::evaluate_cached`], which puts it in front of [`nix::evaluate`].
 //! - [`prometheus`]: the fleet-wide health query.
+//! - [`alertmanager`]: the alerts firing now.
 //! - [`narinfo`]: the "already cached" badge.
 //! - [`closure`]: the two closure queries behind the package preview: a machine's
 //!   `/run/current-system` over ssh, and the pending toplevel from the local store or the cache.
@@ -114,6 +115,7 @@
 #![feature(process_setsid)]
 
 pub mod act;
+pub mod alertmanager;
 pub mod cache;
 pub mod clan;
 pub mod closure;

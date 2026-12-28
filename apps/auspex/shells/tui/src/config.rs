@@ -35,6 +35,8 @@ pub struct Settings {
     pub diff: DiffSettings,
     /// `[prometheus]`, or `None` when there is no `url` (then health comes from ssh).
     pub prometheus: Option<PrometheusSettings>,
+    /// `alertmanager.url`, or `None` (then no alerts are asked for or shown).
+    pub alertmanager_url: Option<String>,
     /// `[cache] url`: the binary cache for the "cached" badge, or `None` for no badge.
     pub cache_url: Option<String>,
     /// `[forge]`, or `None` when there is no `url` (then the CI badge is off and nothing is read
@@ -442,6 +444,15 @@ pub fn parse(text: &str) -> Result<(Settings, Vec<String>), String> {
                     );
                 }
                 s.prometheus = url.map(|url| PrometheusSettings { url, stale_after });
+            }
+            "alertmanager" => {
+                for (k, v) in w.table(value, "alertmanager")? {
+                    let name = format!("alertmanager.{k}");
+                    match k.as_str() {
+                        "url" => s.alertmanager_url = Some(w.string(v, &name)?),
+                        _ => w.unknown(&name),
+                    }
+                }
             }
             "cache" => {
                 let t = w.table(value, "cache")?;

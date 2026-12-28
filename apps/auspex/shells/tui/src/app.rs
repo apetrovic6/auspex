@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auspex_core::{
-    Config, DiffConfig, Event, ForgeConfig, FreezeConfig, PrometheusConfig, PrometheusStatus,
-    RunnerForge, RunnersSetup, SavedFreezes,
+    AlertmanagerConfig, Config, DiffConfig, Event, ForgeConfig, FreezeConfig, PrometheusConfig,
+    RunnerForge, RunnersSetup, SavedFreezes, SourceStatus,
 };
 use auspex_domain::runners::RunnersConfig;
 use auspex_effects::Termination;
@@ -77,6 +77,18 @@ pub fn core_config(settings: &Settings, flake: String) -> Config {
                 .collect(),
             max_age_seconds: p.stale_after,
         }),
+        alertmanager: settings
+            .alertmanager_url
+            .as_ref()
+            .map(|_| AlertmanagerConfig {
+                instances: settings
+                    .machines
+                    .iter()
+                    .filter_map(|(name, m)| {
+                        m.prometheus_instance.clone().map(|i| (name.clone(), i))
+                    })
+                    .collect(),
+            }),
         forge: settings.forge.as_ref().map(|f| ForgeConfig {
             host: f.host.clone(),
             repo: f.repo.clone(),
@@ -394,9 +406,14 @@ async fn headless(
     shell.note_ci(&view);
     shell.note_runners(&view);
     // The TUI shows "prom: down"; headless output would otherwise not say it at all (C3).
-    if let PrometheusStatus::Unavailable { reason } = &view.prometheus {
+    if let SourceStatus::Unavailable { reason } = &view.prometheus {
         shell.log.line(&format!(
             "prometheus unavailable, so health comes from ssh: {reason}"
+        ));
+    }
+    if let SourceStatus::Unavailable { reason } = &view.alertmanager {
+        shell.log.line(&format!(
+            "alertmanager unavailable, so alerts are unknown: {reason}"
         ));
     }
     let text = match mode {

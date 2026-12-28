@@ -1,1 +1,1 @@
-OBSERVE │ settled │ 0 pending │ runners: … │ prom: ok                                                             ? help
+OBSERVE │ settled │ 0 pending │ runners: … │ prom: ok │ alerts: ok                                                ? help

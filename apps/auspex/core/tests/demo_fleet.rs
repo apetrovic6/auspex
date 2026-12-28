@@ -144,6 +144,7 @@ fn expected_report(
                 "deployed_revision": null,
                 "system_state": "degraded",
                 "failed_units": ["forgejo-runner-cerberus.service"],
+                "alerts": null,
                 "health": prom_health(3_600),
                 "lints": [],
                 "frozen": false
@@ -166,6 +167,7 @@ fn expected_report(
                 "deployed_revision": null,
                 "system_state": "running",
                 "failed_units": [],
+                "alerts": null,
                 "health": ssh_health,
                 "lints": [],
                 "frozen": false
@@ -188,6 +190,7 @@ fn expected_report(
                 "deployed_revision": null,
                 "system_state": null,
                 "failed_units": null,
+                "alerts": null,
                 "health": {"uptime_seconds": null, "root_disk": null, "load": null, "memory": null},
                 "lints": [],
                 "frozen": false
@@ -210,6 +213,7 @@ fn expected_report(
                 "deployed_revision": null,
                 "system_state": "running",
                 "failed_units": [],
+                "alerts": null,
                 "health": prom_health(86_400),
                 "lints": [],
                 "frozen": false

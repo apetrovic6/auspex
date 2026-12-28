@@ -167,6 +167,9 @@ in
           url = optional types.str "Prometheus URL; omit to use SSH only.";
           stale_after = seconds "Sample age in seconds before falling back to SSH.";
         };
+        alertmanager = section {
+          url = optional types.str "Alertmanager URL; its firing alerts are shown on each machine. Omit it and nothing is asked or shown.";
+        };
         cache = section {
           url = optional types.str "Binary cache URL for the cached badge.";
         };

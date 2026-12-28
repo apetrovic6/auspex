@@ -9,4 +9,4 @@
 │└ 18–23/23 q/esc close ──────────────────────────────────┘│
 └──────────────────────────────────────────────────────────┘
 fleet demo:omnissiah
-OBSERVE │ settled │ 0 pending │ prom: ok              ? help
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok ? help

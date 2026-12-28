@@ -9,11 +9,11 @@
 │ ✓    genetor         in sync         │
 │ ✓    io              in sync         │
 │ ↑◆   luna            update pending  │
-│›✗    mars            unreachable     │
+│›✗⚠   mars            unreachable     │
 │ ✓    mechanicus-for… in sync         │
 │ ✓    phobos          in sync         │
 │ ↑◆   sol             update pending  │
-│ ✓    terra           in sync         │
+│ ✓⚠   terra           in sync         │
 │ ✓    titan           in sync         │
 │ ✗    triton          unreachable     │
 │ !    vulcan          eval error      │
@@ -21,4 +21,4 @@
 │                                      │
 └──────────────────────────────────────┘
 /ar▏  2 matches
-OBSERVE │ settled │ 0 pending │ prom: ok
+OBSERVE │ settled │ 0 pending │ prom: o…

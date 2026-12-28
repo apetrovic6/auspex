@@ -9,13 +9,13 @@
 │ ✓    genetor              in s│n             next match                              │lfrost-25.11.20261101.6a2f1c0  │
 │ ✓    io                   in s│N             previous match                          │                               │
 │ ↑◆   luna                 upda│enter tab     machine detail (narrow)                 │                               │
-│ ✗    mars                 unre│L             log tab: action output (Tab: notes)     │                               │
+│ ✗⚠   mars                 unre│L             log tab: action output (Tab: notes)     │                               │
 │ ✓    mechanicus-forge-wo… in s│d             package diff (q closes)                 │                               │
-│ ✓    phobos               in s│R             CI runners tab (q closes)               │sed, 128.3 GiB free            │
-│ ↑◆   sol                  upda│A             toggle act mode (asks first)            │                               │
-│ ✓    terra                in s│u             update the machine (act mode)           │eus)                           │
-│ ✓    titan                in s│U             update all that are pending (act mode)  │ee (prometheus)                │
-│ ✗    triton               unre│b             build its pending system here           │                               │
+│ ✓    phobos               in s│R             CI runners tab (q closes)               │                               │
+│ ↑◆   sol                  upda│A             toggle act mode (asks first)            │sed, 128.3 GiB free            │
+│ ✓⚠   terra                in s│u             update the machine (act mode)           │                               │
+│ ✓    titan                in s│U             update all that are pending (act mode)  │eus)                           │
+│ ✗    triton               unre│b             build its pending system here           │ee (prometheus)                │
 │ !    vulcan               eval│s             ssh to the machine (act mode)           │                               │
 │                               │f             freeze the machine (asks to unfreeze)   │                               │
 │                               │r             scan again                              │                               │
@@ -37,4 +37,4 @@
 │                               │❄ frozen                                              │                               │
 └───────────────────────────────└──────────────────────────────────────────────────────┘───────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
-OBSERVE │ settled │ 0 pending │ prom: ok                                                                          ? help
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

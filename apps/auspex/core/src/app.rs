@@ -8,7 +8,8 @@
 //! 2. When the list arrives, each machine's target is resolved
 //!    ([`auspex_domain::fleet::resolve_target`]) and the core asks, all at once: one probe
 //!    per machine whose target parsed, one evaluation of all machines, the Prometheus query
-//!    if configured, and address resolution for hostname targets. A refused target gets no
+//!    and the Alertmanager one (each if configured, neither depending on the other), and
+//!    address resolution for hostname targets. A refused target gets no
 //!    probe and is unreachable with its reason, as the domain decides.
 //! 3. Each answer updates its own machine and nothing else. One dead or slow host never
 //!    delays or changes another row.
@@ -56,6 +57,7 @@ mod roll;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use auspex_domain::alerts::{Alert, assign};
 use auspex_domain::ci::{FleetCi, Plan, plan};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::diff::{DiffState, PackageDiff, diff_closures};
@@ -70,16 +72,14 @@ use crux_core::{App, Command};
 
 use crate::config::{Config, SavedFreezes};
 use crate::effects::{
-    ActionEnd, AwaitAnswer, CacheRequest, CancelRequest, ClosureAnswer, DeployedClosureRequest,
-    Effect, EvalAnswer, EvalMachine, EvalRequest, ForgeHeadAnswer, ForgeHeadRequest,
-    ForgeStatusAnswer, ForgeStatusRequest, Generation, InventoryAnswer, InventoryRequest,
-    KubeAnswer, LoadFreezesAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest,
-    PrometheusAnswer, PrometheusRequest, RequestId, ResolveRequest, RunnersRequest,
-    SaveFreezeAnswer, ShellEnd,
+    ActionEnd, AlertsAnswer, AlertsRequest, AwaitAnswer, CacheRequest, CancelRequest,
+    ClosureAnswer, DeployedClosureRequest, Effect, EvalAnswer, EvalMachine, EvalRequest,
+    ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, Generation,
+    InventoryAnswer, InventoryRequest, KubeAnswer, LoadFreezesAnswer, PendingClosureRequest,
+    PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest, RequestId, ResolveRequest,
+    RunnersRequest, SaveFreezeAnswer, ShellEnd,
 };
-use crate::view::{
-    FreezeView, Phase, PrometheusStatus, RefreshView, SearchView, ViewModel, ViewState,
-};
+use crate::view::{FreezeView, Phase, RefreshView, SearchView, SourceStatus, ViewModel, ViewState};
 
 /// The reason a probe still out at the global deadline is shown with.
 pub const PROBE_TIMED_OUT: &str = "timed out: no answer from the probe before the global deadline";
@@ -89,6 +89,8 @@ pub const EVAL_TIMED_OUT: &str = "error: the evaluation did not finish before th
 pub const EVAL_MISSING: &str = "error: the evaluator finished without a result for this machine";
 /// The Prometheus reason when the deadline passed first.
 pub const PROMETHEUS_TIMED_OUT: &str = "no answer before the global deadline";
+/// The Alertmanager reason when the deadline passed first.
+pub const ALERTMANAGER_TIMED_OUT: &str = "no answer before the global deadline";
 /// The reason of a `failed` preview whose cache lookup failed.
 pub const CACHE_LOOKUP_FAILED: &str =
     "the cache lookup failed, so the pending packages are unknown";
@@ -113,6 +115,11 @@ pub const INVENTORY_TIMED_OUT: &str = "the machine list did not arrive before th
 /// built by the core itself from a resolved request, stamped with that request's generation
 /// and id; a shell never constructs one.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "`Start` carries the whole `Config` and is sent once a run; boxing it would change \
+              every shell and test that starts the core, to save moves that do not matter"
+)]
 pub enum Event {
     // --- lifecycle --------------------------------------------------------------------
     /// Configure and start the first refresh. Sent again, it replaces the configuration and
@@ -186,6 +193,15 @@ pub enum Event {
         id: RequestId,
         /// What it answered.
         answer: PrometheusAnswer,
+    },
+    /// [`AlertsRequest`] answered.
+    AlertsAnswered {
+        /// The request's generation.
+        generation: Generation,
+        /// The request.
+        id: RequestId,
+        /// What it answered.
+        answer: AlertsAnswer,
     },
     /// [`ForgeHeadRequest`] answered.
     ForgeHeadAnswered {
@@ -402,6 +418,7 @@ enum Pending {
     /// its `Finished` can only mark that machine's row.
     EvalOne(String),
     Prometheus,
+    Alerts,
     /// `HEAD` of the fleet checkout, for the CI badge.
     ForgeHead,
     /// The forge's combined status of this commit.
@@ -502,21 +519,18 @@ struct Row {
 }
 
 impl Row {
-    /// The domain's facts for this row. `prometheus_out` is whether the fleet-wide
-    /// Prometheus query that feeds its health is still outstanding.
-    const fn facts(&self, prometheus_out: bool) -> MachineFacts<'_> {
+    /// The domain's facts for this row. `outstanding` says which fleet-wide queries that
+    /// feed it (Prometheus, Alertmanager) are still out.
+    const fn facts(&self, outstanding: Outstanding) -> MachineFacts<'_> {
         MachineFacts {
             probe: self.probe.as_ref(),
             eval: self.eval.as_ref(),
             cache: self.cache,
             // `view` sets it: whether a machine is frozen is the model's, not the row's.
             frozen: false,
-            alerts_firing: 0,
-            outstanding: Outstanding {
-                prometheus: prometheus_out,
-                // No Alertmanager query until step 3.
-                alerts: false,
-            },
+            // `view` sets it, like `frozen`.
+            alerts: None,
+            outstanding,
             target_error: None, // machine_report derives it from `target`
         }
     }
@@ -526,7 +540,7 @@ impl Row {
         let error = self.target.as_ref().err().map(|e| e.error.to_string());
         let facts = MachineFacts {
             target_error: error.as_deref(),
-            ..self.facts(false)
+            ..self.facts(Outstanding::default())
         };
         machine_status(&facts).badges.iter().any(|b| b.is_spinner())
     }
@@ -544,7 +558,11 @@ pub struct Model {
     inventory: Inventory,
     /// The current generation's machines, sorted by name.
     rows: Vec<Row>,
-    prometheus: PrometheusStatus,
+    prometheus: SourceStatus,
+    alertmanager: SourceStatus,
+    /// Each machine's firing alerts; `None` until Alertmanager has answered, and after it
+    /// failed: unknown, never "none".
+    alerts: Option<BTreeMap<String, Vec<Alert>>>,
     /// The CI badge (`[forge]`): `HEAD` of the fleet checkout and what the forge says of it.
     ci: CiSlot,
     /// What each `[[runners.forge]]` entry has answered this refresh, by index; `None` while out.
@@ -665,15 +683,15 @@ impl Model {
         }
     }
 
-    /// Prometheus is configured but there is nothing to ask it about this refresh.
-    fn prometheus_not_asked(&mut self) {
-        if self.prometheus == PrometheusStatus::Pending {
-            self.prometheus = PrometheusStatus::NotAsked;
-        }
+    /// Prometheus and Alertmanager may be configured, but there are no machines to ask
+    /// about this refresh.
+    fn sources_not_asked(&mut self) {
+        self.prometheus.not_asked();
+        self.alertmanager.not_asked();
     }
 
     /// Every fleet-wide request is back: the machine list, the evaluator's `Finished`, the
-    /// Prometheus query and address resolution. Per-machine answers (probes, cache
+    /// Prometheus and Alertmanager queries and address resolution. Per-machine answers (probes, cache
     /// lookups) are the rows' own business. After the deadline nothing is outstanding, so
     /// this is true and `timed_out` says why the report is not settled.
     fn scan_complete(&self) -> bool {
@@ -684,6 +702,7 @@ impl Model {
                     Pending::Inventory
                         | Pending::Eval
                         | Pending::Prometheus
+                        | Pending::Alerts
                         | Pending::ForgeHead
                         | Pending::ForgeStatus(_)
                         | Pending::Runners(_)
@@ -812,6 +831,11 @@ impl App for Auspex {
                 id,
                 answer,
             } => prometheus_answered(model, generation, id, answer),
+            Event::AlertsAnswered {
+                generation,
+                id,
+                answer,
+            } => alerts_answered(model, generation, id, answer),
             Event::ForgeHeadAnswered {
                 generation,
                 id,
@@ -904,6 +928,7 @@ impl App for Auspex {
             .outstanding
             .values()
             .any(|p| *p == Pending::Prometheus);
+        let alerts_out = model.outstanding.values().any(|p| *p == Pending::Alerts);
         let machines = model
             .rows
             .iter()
@@ -913,7 +938,15 @@ impl App for Auspex {
                     &r.target,
                     &MachineFacts {
                         frozen: model.freeze.is_frozen(&r.machine.name),
-                        ..r.facts(prometheus_out)
+                        alerts: model
+                            .alerts
+                            .as_ref()
+                            .and_then(|a| a.get(&r.machine.name))
+                            .map(Vec::as_slice),
+                        ..r.facts(Outstanding {
+                            prometheus: prometheus_out,
+                            alerts: alerts_out,
+                        })
                     },
                     model.health(r),
                     &shared,
@@ -982,6 +1015,7 @@ impl App for Auspex {
             },
             report,
             prometheus: model.prometheus.clone(),
+            alertmanager: model.alertmanager.clone(),
             binary_cache: model.config.as_ref().is_some_and(|c| c.binary_cache),
             selected: model.view.index(&names),
             search: (!model.view.query.is_empty()).then(|| SearchView {
@@ -1033,15 +1067,10 @@ fn refresh(model: &mut Model) -> Command<Effect, Event> {
     model.timed_out = false;
     model.ci = CiSlot::Off;
     model.runners = Vec::new();
-    model.prometheus = if model
-        .config
-        .as_ref()
-        .is_some_and(|c| c.prometheus.is_some())
-    {
-        PrometheusStatus::Pending
-    } else {
-        PrometheusStatus::NotConfigured
-    };
+    model.alerts = None;
+    let config = model.config.as_ref();
+    model.prometheus = SourceStatus::at_refresh(config.is_some_and(|c| c.prometheus.is_some()));
+    model.alertmanager = SourceStatus::at_refresh(config.is_some_and(|c| c.alertmanager.is_some()));
 
     let generation = model.generation;
     let id = model.issue(Pending::Inventory);
@@ -1079,7 +1108,7 @@ fn inventory_answered(model: &mut Model, answer: InventoryAnswer) -> Command<Eff
             model
                 .fleet_errors
                 .push(FleetError::new(FleetErrorKind::InventoryFailed, &reason));
-            model.prometheus_not_asked();
+            model.sources_not_asked();
             return render();
         }
     };
@@ -1117,6 +1146,7 @@ fn inventory_answered(model: &mut Model, answer: InventoryAnswer) -> Command<Eff
     let mut commands = ask_probes(model);
     commands.extend(ask_evaluation(model, &config.flake));
     commands.extend(ask_prometheus(model, &config));
+    commands.extend(ask_alerts(model, &config));
     commands.extend(ask_addresses(model));
     commands.push(render());
     Command::all(commands)
@@ -1194,7 +1224,7 @@ fn ask_evaluation(model: &mut Model, flake: &str) -> Option<Command<Effect, Even
 fn ask_prometheus(model: &mut Model, config: &Config) -> Option<Command<Effect, Event>> {
     let prom = config.prometheus.as_ref()?;
     if model.rows.is_empty() {
-        model.prometheus_not_asked();
+        model.prometheus.not_asked();
         return None;
     }
     let generation = model.generation;
@@ -1216,6 +1246,60 @@ fn ask_prometheus(model: &mut Model, config: &Config) -> Option<Command<Effect, 
             answer,
         }),
     )
+}
+
+/// Every alert firing now, when Alertmanager is configured.
+fn ask_alerts(model: &mut Model, config: &Config) -> Option<Command<Effect, Event>> {
+    config.alertmanager.as_ref()?;
+    if model.rows.is_empty() {
+        model.alertmanager.not_asked();
+        return None;
+    }
+    let generation = model.generation;
+    let id = model.issue(Pending::Alerts);
+    Some(
+        Command::request_from_shell(AlertsRequest { id, generation }).then_send(move |answer| {
+            Event::AlertsAnswered {
+                generation,
+                id,
+                answer,
+            }
+        }),
+    )
+}
+
+fn alerts_answered(
+    model: &mut Model,
+    generation: Generation,
+    id: RequestId,
+    answer: AlertsAnswer,
+) -> Command<Effect, Event> {
+    if model
+        .accept(generation, id, |p| *p == Pending::Alerts)
+        .is_none()
+    {
+        return Command::done();
+    }
+    let Some(am) = model.config.as_ref().and_then(|c| c.alertmanager.as_ref()) else {
+        return Command::done();
+    };
+    match answer {
+        Ok(fired) => {
+            let labels = model
+                .rows
+                .iter()
+                .map(|r| {
+                    let name = r.machine.name.clone();
+                    let label = am.instance_for(&name);
+                    (name, label)
+                })
+                .collect();
+            model.alerts = Some(assign(&fired, &labels));
+            model.alertmanager = SourceStatus::Available;
+        }
+        Err(reason) => model.alertmanager = SourceStatus::Unavailable { reason },
+    }
+    render()
 }
 
 /// Asks for `HEAD` of the fleet checkout, when `[forge]` is configured.
@@ -1323,9 +1407,9 @@ fn prometheus_answered(
     match answer {
         Ok(samples) => {
             model.samples = samples;
-            model.prometheus = PrometheusStatus::Available;
+            model.prometheus = SourceStatus::Available;
         }
-        Err(reason) => model.prometheus = PrometheusStatus::Unavailable { reason },
+        Err(reason) => model.prometheus = SourceStatus::Unavailable { reason },
     }
     render()
 }
@@ -1753,11 +1837,16 @@ fn deadline(model: &mut Model, generation: Generation) -> Command<Effect, Event>
                     FleetErrorKind::InventoryTimedOut,
                     INVENTORY_TIMED_OUT,
                 ));
-                model.prometheus_not_asked();
+                model.sources_not_asked();
             }
             Pending::Prometheus => {
-                model.prometheus = PrometheusStatus::Unavailable {
+                model.prometheus = SourceStatus::Unavailable {
                     reason: PROMETHEUS_TIMED_OUT.to_owned(),
+                };
+            }
+            Pending::Alerts => {
+                model.alertmanager = SourceStatus::Unavailable {
+                    reason: ALERTMANAGER_TIMED_OUT.to_owned(),
                 };
             }
             // Not heard from in time: the badge says so, with the commit when `HEAD` was read.
@@ -1841,6 +1930,7 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::ProbeAnswered { .. }
         | Event::EvalAnswered { .. }
         | Event::PrometheusAnswered { .. }
+        | Event::AlertsAnswered { .. }
         | Event::ForgeHeadAnswered { .. }
         | Event::ForgeStatusAnswered { .. }
         | Event::RunnersAnswered { .. }

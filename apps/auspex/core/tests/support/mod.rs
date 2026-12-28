@@ -10,11 +10,11 @@
 use std::collections::BTreeMap;
 
 use auspex_core::effects::{
-    ActionRequest, AwaitRequest, CacheRequest, DeployedClosureRequest, EvalAnswer, EvalRequest,
-    FleetLockRequest, ForgeHeadRequest, ForgeStatusRequest, InventoryRequest, KubeRequest,
-    LoadFreezesRequest, LogRequest, PendingClosureRequest, PreflightRequest, ProbeRequest,
-    PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest, ShellRequest,
-    TreeRequest,
+    ActionRequest, AlertsRequest, AwaitRequest, CacheRequest, DeployedClosureRequest, EvalAnswer,
+    EvalRequest, FleetLockRequest, ForgeHeadRequest, ForgeStatusRequest, InventoryRequest,
+    KubeRequest, LoadFreezesRequest, LogRequest, PendingClosureRequest, PreflightRequest,
+    ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest,
+    ShellRequest, TreeRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -117,6 +117,7 @@ pub fn full_config() -> Config {
             instances: BTreeMap::new(),
             max_age_seconds: 60,
         }),
+        alertmanager: None,
         forge: None,
         runners: None,
         binary_cache: true,
@@ -155,6 +156,7 @@ pub struct Shell {
     pub probes: Vec<Request<ProbeRequest>>,
     pub evals: Vec<Request<EvalRequest>>,
     pub prometheus: Vec<Request<PrometheusRequest>>,
+    pub alerts: Vec<Request<AlertsRequest>>,
     /// The CI badge's reads of `HEAD`, and its questions to the forge.
     pub forge_heads: Vec<Request<ForgeHeadRequest>>,
     pub forge_statuses: Vec<Request<ForgeStatusRequest>>,
@@ -217,6 +219,7 @@ impl Shell {
             probes: Vec::new(),
             evals: Vec::new(),
             prometheus: Vec::new(),
+            alerts: Vec::new(),
             forge_heads: Vec::new(),
             forge_statuses: Vec::new(),
             runner_requests: Vec::new(),
@@ -277,6 +280,7 @@ impl Shell {
                     self.issued.push(r.operation.id);
                     self.evals.push(r);
                 }
+                Effect::Alerts(r) => self.alerts.push(r),
                 Effect::Prometheus(r) => {
                     self.issued.push(r.operation.id);
                     self.prometheus.push(r);
@@ -397,6 +401,7 @@ impl Shell {
         self.probes.retain(|r| live(&r.operation.id));
         self.evals.retain(|r| live(&r.operation.id));
         self.prometheus.retain(|r| live(&r.operation.id));
+        self.alerts.retain(|r| live(&r.operation.id));
         self.forge_heads.retain(|r| live(&r.operation.id));
         self.forge_statuses.retain(|r| live(&r.operation.id));
         self.caches.retain(|r| live(&r.operation.id));
@@ -412,6 +417,7 @@ impl Shell {
             + self.probes.len()
             + self.evals.len()
             + self.prometheus.len()
+            + self.alerts.len()
             + self.forge_heads.len()
             + self.forge_statuses.len()
             + self.caches.len()
@@ -453,6 +459,11 @@ impl Shell {
             "one Prometheus request outstanding"
         );
         self.prometheus.remove(0)
+    }
+
+    pub fn take_alerts(&mut self) -> Request<AlertsRequest> {
+        assert_eq!(self.alerts.len(), 1, "one Alertmanager request outstanding");
+        self.alerts.pop().unwrap()
     }
 
     pub fn take_forge_head(&mut self) -> Request<ForgeHeadRequest> {
