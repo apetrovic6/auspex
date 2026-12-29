@@ -8,6 +8,7 @@ use auspex_core::{
     Config, Event, GENERATIONS_TIMEOUT_SECONDS, GenerationsState, HistoryView, TimelineState,
 };
 use auspex_domain::history::Timeline;
+use auspex_domain::notify::{Action as Told, Message, Outcome};
 use auspex_domain::observe::{ProbeOutcome, StorePath};
 use support::*;
 
@@ -315,4 +316,27 @@ fn h_leaves_the_journal_view_and_ends_its_ssh() {
     shell.send(Event::History);
     assert_eq!(shell.view().journal, None);
     assert!(shell.cancels.contains(&journal));
+}
+
+/// The end of an update is told (AUS-14) and what it made is recorded, from the same answer.
+#[test]
+fn an_update_that_ends_is_told_and_what_it_made_is_recorded() {
+    for (result, outcome) in [
+        (ActionResult::Succeeded, Outcome::Succeeded),
+        (ActionResult::Failed, Outcome::Failed),
+    ] {
+        let mut shell = ready_to_deploy();
+        deploy(&mut shell, result);
+        let told: Vec<_> = shell.notifications.iter().map(|n| &n.message).collect();
+        assert_eq!(
+            told,
+            [&Message::Ended {
+                action: Told::Update,
+                machine: "luna".to_owned(),
+                outcome,
+            }]
+        );
+        shell.probe("luna", confirmed());
+        assert_eq!(shell.made.len(), 1, "{result:?}");
+    }
 }
