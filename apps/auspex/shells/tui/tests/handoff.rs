@@ -1229,3 +1229,53 @@ fn the_demo_never_runs_notify_send() {
     // Leaving waited for every send.
     assert_eq!(run.read("told"), "");
 }
+
+// ---------------------------------------------------------------------------------------
+// A terminal nobody reads (AUS-55; `tests/stuck.rs` for the rest)
+// ---------------------------------------------------------------------------------------
+
+/// The Ctrl-C that was ssh's reaches auspex too, and must not count as auspex ending: it would
+/// give up on a frozen terminal afterwards, and leave a wrong screen.
+#[test]
+fn a_ctrl_c_typed_at_ssh_does_not_make_auspex_give_up_on_a_frozen_terminal() {
+    // Ready by the shell's own redirection: a shell that is still waiting for a `touch` ignores
+    // the Ctrl-C, and the login never ends.
+    let Some(mut run) = Run::start("", INVENTORY, ": > '@dir@/ssh.ready'\nread line") else {
+        return;
+    };
+    run.act();
+    run.pty.send(b"s");
+    run.wait_for_login();
+    run.pty.send(b"\x03");
+    run.pty.wait_until("the TUI again", |raw| {
+        state(raw, ENTER_ALT, LEAVE_ALT) == Some(true) && count(raw, ENTER_ALT) == 2
+    });
+    run.pty.wait_for_text("terra");
+    run.pty.stop_reading();
+    std::thread::sleep(Duration::from_secs(4));
+    run.pty.send(b"?");
+    std::thread::sleep(Duration::from_millis(500));
+    run.pty.read_again();
+    run.pty.wait_until("the whole help", |raw| {
+        let raw: Vec<u8> = raw.iter().copied().filter(|b| *b != 0).collect();
+        let screen = common::pty::screen(&raw);
+        screen.contains("half a page down") && screen.contains("search names")
+    });
+}
+
+#[test]
+fn sigterm_while_ssh_has_a_frozen_terminal_still_ends_both() {
+    let Some(mut run) = Run::start("", INVENTORY, "touch '@dir@/ssh.ready'\nexec @sleep@ 600")
+    else {
+        return;
+    };
+    run.act();
+    run.pty.send(b"s");
+    run.wait_for_login();
+    let ssh = wait_for_pids(&run.file("ssh.pid"), 1)[0];
+    run.pty.stop_reading();
+    run.pty.signal(Signal::TERM);
+    assert_eq!(run.pty.wait_exit().code(), Some(143));
+    assert!(!alive(ssh), "ssh is gone");
+    assert!(run.pty.cooked());
+}

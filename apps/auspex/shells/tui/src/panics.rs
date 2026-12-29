@@ -65,16 +65,42 @@ pub struct Real;
 
 impl Terminal for Real {
     fn restore(&self) {
-        ratatui::restore();
+        crate::tty::restore();
     }
 
     fn paste_and_focus_off(&self) {
+        let mut screen = crate::tty::Screen::default();
         let _ = crossterm::execute!(
-            std::io::stdout(),
+            screen,
             crossterm::event::DisableBracketedPaste,
             crossterm::event::DisableFocusChange
         );
     }
+}
+
+/// What the default hook prints, written so that it cannot block the exit ([`crate::tty`]): the
+/// default one writes with a plain `write`. `main` sets it, and [`Hooks::install`] goes on top.
+pub fn print(info: &PanicHookInfo<'_>) {
+    use std::backtrace::{Backtrace, BacktraceStatus};
+
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    if name == "main" {
+        crate::tty::end();
+    }
+    let at = info
+        .location()
+        .map_or_else(String::new, |l| format!(" at {l}"));
+    let trace = Backtrace::capture();
+    let trace = if trace.status() == BacktraceStatus::Captured {
+        format!("stack backtrace:\n{trace}")
+    } else {
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace".to_owned()
+    };
+    crate::log::to_stderr(&format!(
+        "\nthread '{name}' panicked{at}:\n{}\n{trace}",
+        payload_text(info.payload())
+    ));
 }
 
 /// Set when a task panics after the loop has finished with the terminal and read the record
@@ -188,6 +214,9 @@ impl Hooks {
         // back for good.
         let terminal_is_ours =
             !self.lent.load(Ordering::SeqCst) && !self.done.load(Ordering::SeqCst);
+        // Either kind ends the run, so none of what follows may wait for a terminal nobody reads,
+        // and a loop that is waiting for one now stops doing so.
+        crate::tty::end();
         if std::thread::current().id() == self.loop_thread {
             if terminal_is_ours {
                 self.terminal.paste_and_focus_off();

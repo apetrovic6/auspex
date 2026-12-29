@@ -48,6 +48,8 @@ pub struct Pty {
     child: Child,
     master: File,
     out: Arc<Mutex<Vec<u8>>>,
+    /// Set while nothing reads the terminal ([`Pty::stop_reading`]).
+    unread: Arc<std::sync::atomic::AtomicBool>,
     pub pid: i32,
 }
 
@@ -109,6 +111,8 @@ pub fn spawn(cmd: &Command, setsid: &Path) -> Pty {
     let out = Arc::new(Mutex::new(Vec::new()));
     let mut reader = master.try_clone().unwrap();
     let sink = Arc::clone(&out);
+    let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let paused = Arc::clone(&unread);
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         // `EIO` at the end: every slave descriptor is closed.
@@ -117,6 +121,9 @@ pub fn spawn(cmd: &Command, setsid: &Path) -> Pty {
                 break;
             }
             sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            while paused.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     });
     let pid = i32::try_from(child.id()).unwrap();
@@ -124,11 +131,48 @@ pub fn spawn(cmd: &Command, setsid: &Path) -> Pty {
         child,
         master,
         out,
+        unread,
         pid,
     }
 }
 
 impl Pty {
+    /// Nothing reads the terminal from here on, and its buffer is filled, so that the next write
+    /// to it blocks: a frozen terminal. Filled with NULs, which a terminal ignores.
+    pub fn stop_reading(&self) {
+        self.unread.store(true, std::sync::atomic::Ordering::SeqCst);
+        let name = ptsname(&self.master, Vec::new()).unwrap();
+        let slave = File::from(
+            open(
+                name.as_c_str(),
+                OFlags::WRONLY | OFlags::NOCTTY | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        // Until there is no room for a single byte several times running: the kernel moves what
+        // is written on a little later, and the reader may still take one chunk.
+        let mut full = 0;
+        while full < 10 {
+            let mut size = 4096;
+            let mut took = false;
+            while size > 0 {
+                match (&slave).write(&[0; 4096][..size]) {
+                    Ok(written) => took |= written > 0,
+                    Err(_) => size /= 2,
+                }
+            }
+            full = if took { 0 } else { full + 1 };
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Reads the terminal again.
+    pub fn read_again(&self) {
+        self.unread
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Everything written to the terminal so far, raw.
     pub fn raw(&self) -> Vec<u8> {
         self.out.lock().unwrap().clone()

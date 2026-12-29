@@ -39,6 +39,10 @@ serde_json.workspace = true
 # and reap what it started before the runtime goes. Already in the graph (auspex-effects).
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "signal"] }
+# A flag per termination signal, set by the handler itself, for the writes to the terminal
+# (`tty`): they must see a signal while the thread that acts on it is the one waiting. Already in
+# the graph (tokio and crossterm).
+signal-hook = { version = "0.3", default-features = false }
 # The config file. The version the workspace's other TOML readers (xtask, i18n-keygen)
 # already pull in, so nothing new enters Cargo.lock.
 toml = "0.9"

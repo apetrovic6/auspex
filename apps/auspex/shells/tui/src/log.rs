@@ -38,9 +38,7 @@ static STDERR_FAILURES: AtomicUsize = AtomicUsize::new(0);
 /// `auspex --plain 2>&1 | head -1` took the whole deadline. Nothing about the scan may
 /// depend on whether stderr is readable.
 pub fn to_stderr(line: &str) {
-    use std::io::Write as _;
-    let mut err = std::io::stderr().lock();
-    if writeln!(err, "{line}").and_then(|()| err.flush()).is_err() {
+    if crate::tty::write_stderr(format!("{line}\n").as_bytes()).is_err() {
         STDERR_FAILURES.fetch_add(1, Ordering::Relaxed);
     }
 }
