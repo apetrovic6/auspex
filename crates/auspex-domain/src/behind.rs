@@ -124,7 +124,7 @@ pub fn parse_left_right(out: &[u8]) -> Result<(u64, u64), String> {
     Ok((count(left)?, count(right)?))
 }
 
-/// The line the detail panel puts under the deployed revision.
+/// What the detail panel says beside the deployed revision.
 ///
 /// `None` when there is nothing to say (the machine was not observed). `revision` is the report's
 /// `deployed_revision`, which says whether it was dirty even when the count is unknown.

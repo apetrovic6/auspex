@@ -517,8 +517,9 @@ async fn on_linux_the_commands_run_under_the_memory_limit() {
     let found = format!("echo {SOME_ID}");
     let limit = "ulimit -v >&2; exit 2";
     let answer = ask_fake(&t, limit, &found).await;
+    let kib = format!(": {}", auspex_effects::cache::GIT_MEMORY_LIMIT >> 10);
     assert!(
-        matches!(&answer, Err(BehindUnknown::Git(why)) if why.ends_with(": 524288")),
+        matches!(&answer, Err(BehindUnknown::Git(why)) if why.ends_with(&kib)),
         "{answer:?}"
     );
 }

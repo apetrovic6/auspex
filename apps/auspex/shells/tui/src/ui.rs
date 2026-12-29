@@ -17,7 +17,7 @@ use auspex_core::{
     JournalView, Mode, Phase, SourceStatus, ViewModel,
 };
 use auspex_domain::alerts::Alert;
-use auspex_domain::behind;
+use auspex_domain::behind::{self, DeployedCommit};
 use auspex_domain::fleet::{Lint, TargetSource};
 use auspex_domain::observe::{HealthSource, StorePath};
 use auspex_domain::report::MachineReport;
@@ -424,6 +424,29 @@ pub struct PanelSources {
     pub alerts: bool,
 }
 
+/// How much of a commit id the panel shows; `--json` has all of it.
+const SHORT_COMMIT: usize = 12;
+
+/// The deployed commit and how far behind `HEAD` it is, in one row.
+fn revision_text(m: &MachineReport) -> String {
+    let Some(revision) = m.deployed_revision.as_deref() else {
+        return m
+            .commits_behind_unknown
+            .clone()
+            .unwrap_or_else(|| "not set".to_owned());
+    };
+    let shown = DeployedCommit::parse(revision).map_or_else(
+        || revision.to_owned(),
+        |commit| commit.id()[..SHORT_COMMIT].to_owned(),
+    );
+    behind::describe(
+        Some(revision),
+        m.commits_behind.as_ref(),
+        m.commits_behind_unknown.as_deref(),
+    )
+    .map_or_else(|| revision.to_owned(), |text| format!("{shown} · {text}"))
+}
+
 /// The detail panel's lines for one machine: label, value, and an optional source.
 #[must_use]
 #[expect(
@@ -526,19 +549,6 @@ pub fn detail_lines(
             .as_deref()
             .map_or_else(|| "—".to_owned(), short_path),
     ));
-    out.push((
-        "revision",
-        m.deployed_revision
-            .clone()
-            .unwrap_or_else(|| "not set".to_owned()),
-    ));
-    if let Some(text) = behind::describe(
-        m.deployed_revision.as_deref(),
-        m.commits_behind.as_ref(),
-        m.commits_behind_unknown.as_deref(),
-    ) {
-        out.push(("behind", text));
-    }
     if let Some(state) = &m.system_state {
         out.push(("systemd", state.clone()));
     }
@@ -561,6 +571,8 @@ pub fn detail_lines(
             },
         ));
     }
+    // After what is wrong now: the panel does not scroll, and this row can wrap.
+    out.push(("revision", revision_text(m)));
     let h = &m.health;
     out.push((
         "uptime",

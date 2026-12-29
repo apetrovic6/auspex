@@ -10,20 +10,20 @@
 │ ✓    io                   in sync                  ││lints     none                                                  │
 │›↑◆❄  luna                 update pending           ││current   0357acgi nixos-system-luna-25.11.20261019.b81e2d4     │
 │ ✗⚠   mars          ┌ confirm ───────────────────────────────────────────────────────────────────┐0261101.6a2f1c0     │
-│ ✓    mechanicus-for│unfreeze luna? updates to it will be possible again. y/N                    │6b5a40              │
+│ ✓    mechanicus-for│unfreeze luna? updates to it will be possible again. y/N                    │                    │
 │ ✓    phobos        │                                                                            │                    │
 │ ↑◆   sol           │y confirms; any other key cancels                                           │                    │
-│ ✓⚠   terra         └────────────────────────────────────────────────────────────────────────────┘                    │
-│ ✓    titan                in sync                  ││alerts    none                                                  │
-│ ✗    triton               unreachable              ││uptime    14d 0h (prometheus)                                   │
-│ !    vulcan               eval error               ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
-│                                                    ││          (prometheus)                                          │
+│ ✓⚠   terra         └────────────────────────────────────────────────────────────────────────────┘AD                  │
+│ ✓    titan                in sync                  ││uptime    14d 0h (prometheus)                                   │
+│ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│ !    vulcan               eval error               ││          (prometheus)                                          │
 │                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      linux 6.12.38 → 6.12.41, +3 −2 ~12                    │
 │                                                    ││critical  linux 6.12.38 → 6.12.41, systemd 256.10 → 257.2, glibc│
 │                                                    ││          2.40-66 → 2.40-77, nix rebuilt                        │
 │                                                    ││counts    4 other major-version changes; +3 −2 ~12  1 rebuilt … │
+│                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 fleet demo:omnissiah

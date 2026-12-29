@@ -1361,7 +1361,12 @@ fn behind_run(t: &Tools, dir: &Path, probe: u64, slow: &str) -> serde_json::Valu
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    report["machines"][0].clone()
+    let machines = report["machines"].as_array().unwrap();
+    machines
+        .iter()
+        .find(|m| m["name"] == "terra")
+        .unwrap()
+        .clone()
 }
 
 /// `timeouts.probe` bounds the look, not the 2 s a git command has otherwise: a git that takes

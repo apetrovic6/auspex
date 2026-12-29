@@ -17,8 +17,8 @@
 │pending   8jx7iv6h                    │
 │          nixos-system-cypramundi-25.1│
 │          1.20261101.6a2f1c0          │
-│revision  6a2f1c0e9d8b7a6f5e4d3c2b1a0f│
-│          9e8d7c6b5a40-dirty          │
+│systemd   running                     │
+│failed    none                        │
 └──────────────────────────────────────┘
 fleet demo:omnissiah
 OBSERVE │ settled │ 0 pending │ prom: o…

@@ -1536,11 +1536,6 @@ fn probe_answered(model: &mut Model, name: &str, outcome: ProbeOutcome) -> Comma
 /// A machine that was not observed, or has no system installed, has no answer at all. One with
 /// no revision, or with text that is not a commit id, is answered here and nothing is asked.
 fn ask_behind(model: &mut Model, name: &str) -> Command<Effect, Event> {
-    let flake = model
-        .config
-        .as_ref()
-        .map(|c| c.flake.clone())
-        .unwrap_or_default();
     let Some(row) = model.row_mut(name) else {
         return Command::done();
     };
@@ -1564,6 +1559,11 @@ fn ask_behind(model: &mut Model, name: &str) -> Command<Effect, Event> {
         }
     };
     row.behind = Some(Err(BehindUnknown::Checking));
+    let flake = model
+        .config
+        .as_ref()
+        .map(|c| c.flake.clone())
+        .unwrap_or_default();
     let generation = model.generation;
     let id = model.issue(Pending::Behind(name.to_owned()));
     Command::request_from_shell(BehindRequest {

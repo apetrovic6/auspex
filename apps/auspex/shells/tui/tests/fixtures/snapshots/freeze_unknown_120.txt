@@ -11,13 +11,12 @@
 │›↑◆   luna                 update pending           ││lints     none                                                  │
 │ ✗⚠   mars                 unreachable              ││current   0357acgi nixos-system-luna-25.11.20261019.b81e2d4     │
 │ ✓    mechanicus-forge-wo… in sync                  ││pending   g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0     │
-│ ✓    phobos               in sync                  ││revision  6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40              │
-│ ↑◆   sol                  update pending           ││behind    3 commits behind HEAD                                 │
-│ ✓⚠   terra                in sync                  ││systemd   running                                               │
-│ ✓    titan                in sync                  ││failed    none                                                  │
-│ ✗    triton               unreachable              ││alerts    none                                                  │
-│ !    vulcan               eval error               ││uptime    14d 0h (prometheus)                                   │
-│                                                    ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│ ✓    phobos               in sync                  ││systemd   running                                               │
+│ ↑◆   sol                  update pending           ││failed    none                                                  │
+│ ✓⚠   terra                in sync                  ││alerts    none                                                  │
+│ ✓    titan                in sync                  ││revision  6a2f1c0e9d8b · 3 commits behind HEAD                  │
+│ ✗    triton               unreachable              ││uptime    14d 0h (prometheus)                                   │
+│ !    vulcan               eval error               ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
 │                                                    ││          (prometheus)                                          │
 │                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
@@ -25,6 +24,7 @@
 │                                                    ││critical  linux 6.12.38 → 6.12.41, systemd 256.10 → 257.2, glibc│
 │                                                    ││          2.40-66 → 2.40-77, nix rebuilt                        │
 │                                                    ││counts    4 other major-version changes; +3 −2 ~12  1 rebuilt … │
+│                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 fleet demo:omnissiah
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok │ freezes unknown: u and f refused                          ? help

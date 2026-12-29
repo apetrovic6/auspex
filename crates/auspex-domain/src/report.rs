@@ -370,8 +370,14 @@ impl MachineReport {
     #[must_use]
     pub fn with_commits_behind(mut self, answer: &BehindAnswer) -> Self {
         match answer {
-            Ok(counts) => self.commits_behind = Some(*counts),
-            Err(why) => self.commits_behind_unknown = Some(sanitize_line(&why.to_string())),
+            Ok(counts) => {
+                self.commits_behind = Some(*counts);
+                self.commits_behind_unknown = None;
+            }
+            Err(why) => {
+                self.commits_behind = None;
+                self.commits_behind_unknown = Some(sanitize_line(&why.to_string()));
+            }
         }
         self
     }

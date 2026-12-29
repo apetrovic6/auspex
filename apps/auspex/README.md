@@ -805,7 +805,7 @@ join `systemd-journal`); or what else failed.
 
 ## Commits behind
 
-For each machine that reports a deployed revision, the detail panel says under it how that commit
+For each machine that reports a deployed revision, the detail panel says beside it how that commit
 stands against `HEAD` of the local fleet checkout: up to date, N commits behind, or diverged (N
 behind, and M commits that `HEAD` does not have). `--json` has `commits_behind`
 (`{"behind", "not_in_head", "dirty"}`) and, when that is `null`, `commits_behind_unknown` with the

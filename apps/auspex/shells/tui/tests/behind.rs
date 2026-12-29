@@ -1,4 +1,4 @@
-//! What the TUI says about commits behind: the detail panel's row under the revision, for each
+//! What the TUI says about commits behind: the detail panel's revision row, for each
 //! answer the demo gives, at both widths. The JSON is in `headless.rs`'s `demo.json`.
 
 mod common;
@@ -14,7 +14,7 @@ use auspex_tui::ui::{PanelSources, Ui, detail_lines};
 use common::{expect_file, render, settled_demo, started_demo_with, type_keys};
 
 #[tokio::test(start_paused = true)]
-async fn the_row_under_the_revision_gives_each_answer() {
+async fn the_revision_row_gives_each_answer() {
     let shell = settled_demo().await;
     let view = shell.view();
     let row = |name: &str| {
@@ -29,47 +29,64 @@ async fn the_row_under_the_revision_gives_each_answer() {
             alerts: false,
         };
         let lines = detail_lines(m, &view.freeze, sources, None, 60);
-        let at = lines.iter().position(|(label, _)| *label == "behind")?;
-        assert_eq!(lines[at - 1].0, "revision", "next to the commit");
-        Some(lines[at].1.clone())
+        lines
+            .into_iter()
+            .find(|(label, _)| *label == "revision")
+            .unwrap()
+            .1
     };
     for (name, want) in [
-        ("terra", Some("up to date with HEAD")),
-        ("luna", Some("3 commits behind HEAD")),
-        ("sol", Some("diverged: 1 commit behind HEAD, 2 not in HEAD")),
+        ("terra", "6a2f1c0e9d8b · up to date with HEAD"),
+        ("luna", "6a2f1c0e9d8b · 3 commits behind HEAD"),
+        (
+            "sol",
+            "6a2f1c0e9d8b · diverged: 1 commit behind HEAD, 2 not in HEAD",
+        ),
         (
             "cypramundi",
-            Some("12 commits behind HEAD; deployed with uncommitted changes"),
+            "6a2f1c0e9d8b · 12 commits behind HEAD; deployed with uncommitted changes",
         ),
         (
             "callisto",
-            Some("unknown: the deployed commit is not in this checkout (a pull may help)"),
+            "6a2f1c0e9d8b · unknown: the deployed commit is not in this checkout (a pull may help)",
         ),
         (
             "genetor",
-            Some("unknown: no revision set: import auspex's configurationRevision module"),
+            "no revision set: import auspex's configurationRevision module",
         ),
         // Not installed, and unreachable: nothing to say.
-        ("deimos", None),
-        ("mars", None),
+        ("deimos", "not set"),
+        ("mars", "not set"),
     ] {
-        assert_eq!(row(name).as_deref(), want, "{name}");
+        assert_eq!(row(name), want, "{name}");
     }
 }
 
+/// Narrow, where the detail is a view of its own. At 120 columns the panel is in `diff_view.rs`'s
+/// frames of the same machines.
 #[tokio::test(start_paused = true)]
-async fn the_answers_are_readable_at_both_widths() {
+async fn the_answers_are_readable_at_40_columns() {
     let shell = settled_demo().await;
     let km = Keymap::defaults();
     for (machine, file) in [("sol", "diverged"), ("cypramundi", "dirty")] {
-        // Narrow: the detail is a view of its own.
         let mut ui = Ui::default();
         type_keys(&shell, &mut ui, &km, &format!("/{machine}\n\n"));
-        let frame = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 40, 30);
+        let frame = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 40, 40);
         expect_file("snapshots", &format!("behind_{file}_40.txt"), &frame);
+    }
+}
+
+/// The panel does not scroll: what matters most before an update must fit a 24-row terminal.
+#[tokio::test(start_paused = true)]
+async fn the_failed_units_still_show_on_a_short_terminal() {
+    let shell = settled_demo().await;
+    let km = Keymap::defaults();
+    for machine in ["luna", "sol", "cypramundi"] {
         let mut ui = Ui::default();
-        let frame = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 120, 30);
-        expect_file("snapshots", &format!("behind_{file}_120.txt"), &frame);
+        type_keys(&shell, &mut ui, &km, &format!("/{machine}\n\n"));
+        let frame = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 40, 24);
+        assert!(frame.contains("failed"), "{machine}\n{frame}");
+        assert!(frame.contains("systemd"), "{machine}\n{frame}");
     }
 }
 

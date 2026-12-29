@@ -14,10 +14,10 @@
 │pending   bp4hxan3                    │
 │          nixos-system-mars-25.11.2026│
 │          1101.6a2f1c0                │
-│revision  not set                     │
 │failed    unknown                     │
 │alerts    InstanceDown (critical): no │
 │          scrape for 5 minutes        │
+│revision  not set                     │
 │uptime    —                           │
 └──────────────────────────────────────┘
 log: eval results stored in the cache: …

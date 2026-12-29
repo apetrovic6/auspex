@@ -10,20 +10,20 @@
 │ ✓    io            │fleet repository: HEAD 5e1f0c9a47b3                                         │1019.b81e2d4        │
 │ ↑◆   luna          │                                                                            │                    │
 │ ✗⚠   mars          │update cypramundi to 8jx7iv6h                                               │1101.6a2f1c0        │
-│ ✓    mechanicus-for│nixos-system-cypramundi-25.11.20261101.6a2f1c0? it is marked public: type   │6b5a40-dirty        │
-│ ✓    phobos        │cypramundi, then Enter. Esc cancels                                         │ith uncommitted     │
+│ ✓    mechanicus-for│nixos-system-cypramundi-25.11.20261101.6a2f1c0? it is marked public: type   │                    │
+│ ✓    phobos        │cypramundi, then Enter. Esc cancels                                         │                    │
 │ ↑◆   sol           │                                                                            │                    │
-│ ✓⚠   terra         │> cypramundi▏                                                               │                    │
+│ ✓⚠   terra         │> cypramundi▏                                                               │EAD; deployed with  │
 │ ✓    titan         │                                                                            │                    │
 │ ✗    triton        │Enter confirms the exact name; Esc cancels                                  │                    │
-│ !    vulcan        └────────────────────────────────────────────────────────────────────────────┘                    │
-│                                                    ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│ !    vulcan        └────────────────────────────────────────────────────────────────────────────┘GiB free            │
 │                                                    ││          (prometheus)                                          │
 │                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      not cached: the binary cache does not have the pending│
 │                                                    ││          closure, so there is no preview until it is built and │
 │                                                    ││          pushed                                                │
+│                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
