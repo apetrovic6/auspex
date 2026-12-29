@@ -1025,6 +1025,12 @@ in
         system.configurationRevision = "consumer";
       } == "consumer"
   );
+  # The option diff's selectors on real NixOS modules (slow: a few dozen evaluations).
+  auspex-access-options =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      import ./access-options.nix { inherit pkgs; }
+    else
+      pkgs.runCommand "auspex-access-options" { } "touch $out";
   auspex-package =
     assert lib.assertMsg (
       defaultPackage.drvPath == exportedPackage.drvPath

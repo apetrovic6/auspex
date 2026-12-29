@@ -1,9 +1,13 @@
 //! The option diff (AUS-22): when it is asked for, what is kept of it, and what it says.
 //!
 //! It is asked only for the update dialog and the diff view, never by a scan, so it is not in
-//! `outstanding` and holds no fleet unsettled. An answer is kept by (machine, deployed commit,
-//! pending toplevel), the three things it depends on. A request nobody is looking at any more
-//! is cancelled ([`reap`]).
+//! `outstanding` and holds no fleet unsettled. A request nobody is looking at any more is
+//! cancelled ([`reap`]).
+//!
+//! An answer depends on the machine, the deployed commit, the pending toplevel of the last scan
+//! and the tree the evaluation read, which may have moved since that scan. So it is kept with
+//! the clean tree it was made from, and used only while the last look saw that tree. One from a
+//! dirty or moving tree is kept only while somebody is looking at it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,6 +19,7 @@ use auspex_domain::behind::DeployedCommit;
 use auspex_domain::eval::EvalOutcome;
 use auspex_domain::fleet::MachineClass;
 use auspex_domain::observe::ProbeOutcome;
+use auspex_domain::preflight::TreeState;
 use crux_core::Command;
 use crux_core::render::render;
 
@@ -36,10 +41,22 @@ struct Key {
     pending: String,
 }
 
+#[derive(Debug)]
+struct Entry {
+    key: Key,
+    /// The commit of the clean tree the pending side was evaluated from; `None` for a tree
+    /// that was dirty or moved.
+    tree: Option<String>,
+    sides: Sides,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Store {
     /// Oldest first.
-    cache: Vec<(Key, Sides)>,
+    cache: Vec<Entry>,
+    /// The clean tree the last look at the fleet repository saw; `None` when it was dirty, or
+    /// nothing was seen since the last refresh.
+    tree: Option<String>,
     pending: BTreeMap<RequestId, Key>,
     /// Why the last ask failed, until the next ask or refresh. Not kept: a failure may pass.
     failed: BTreeMap<Key, String>,
@@ -49,7 +66,10 @@ pub(super) struct Store {
 
 impl Store {
     fn cached(&self, key: &Key) -> Option<&Sides> {
-        self.cache.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.cache
+            .iter()
+            .find(|e| e.key == *key && (e.tree.is_none() || e.tree == self.tree))
+            .map(|e| &e.sides)
     }
 }
 
@@ -72,6 +92,21 @@ impl Status {
 
 fn enabled(model: &Model) -> bool {
     model.config.as_ref().is_some_and(|c| c.access_check)
+}
+
+/// The commit a look at the tree stands for: `HEAD`, when nothing tracked has changed.
+pub(super) fn identity(tree: &Result<TreeState, String>) -> Option<String> {
+    tree.as_ref()
+        .ok()
+        .filter(|t| t.changed_files == 0)
+        .and_then(|t| t.head.clone())
+}
+
+/// A look at the fleet repository: what was kept from another tree is not used while this one
+/// stands, and what had no tree of its own is dropped.
+pub(super) fn seen_tree(model: &mut Model, tree: Option<String>) {
+    model.access.tree = tree;
+    model.access.cache.retain(|e| e.tree.is_some());
 }
 
 /// What a comparison for `machine` would be about, or why there can be none.
@@ -144,17 +179,26 @@ pub(super) fn lockout(model: &Model, machine: &str) -> bool {
     enabled(model) && is_lockout(status(model, machine).state())
 }
 
-/// The lockouts of a comparison already made, for the plan of an update of all.
+/// The lockouts of a comparison already made, for the plan of an update of all. One of another
+/// tree counts too: it can only take a machine out of the plan.
 pub(super) fn cached_lockouts(model: &Model, machine: &str) -> Vec<String> {
-    match status(model, machine) {
-        Status::Compared(diff) if enabled(model) => diff.lockouts,
-        _ => Vec::new(),
+    if !enabled(model) {
+        return Vec::new();
     }
+    let Ok((key, _)) = key(model, machine) else {
+        return Vec::new();
+    };
+    model
+        .access
+        .cache
+        .iter()
+        .find(|e| e.key == key)
+        .map_or_else(Vec::new, |e| compared(model, machine, &e.sides).lockouts)
 }
 
-/// Whether `machine` has a comparison to read, whatever it says.
+/// Whether `machine` has a comparison of this tree with everything in it read.
 pub(super) fn is_compared(model: &Model, machine: &str) -> bool {
-    matches!(status(model, machine), Status::Compared(_))
+    matches!(status(model, machine), Status::Compared(d) if d.unreadable.is_empty())
 }
 
 /// The dialog's lines; none when the check is off.
@@ -201,7 +245,7 @@ pub(super) fn request(model: &mut Model, machine: &str) -> Option<Command<Effect
 pub(super) fn answered(
     model: &mut Model,
     id: RequestId,
-    answer: Result<(AccessConfig, AccessConfig), String>,
+    answer: Result<(AccessConfig, AccessConfig, Option<String>), String>,
 ) -> Command<Effect, Event> {
     // Cancelled or from before a refresh: not waited for.
     let Some(key) = model.access.pending.remove(&id) else {
@@ -209,11 +253,17 @@ pub(super) fn answered(
     };
     let machine = key.machine.clone();
     match answer {
-        Ok(sides) => {
+        Ok((old, new, tree)) => {
+            model.access.cache.retain(|e| e.key != key);
             if model.access.cache.len() >= CACHE_CAP {
                 model.access.cache.remove(0);
             }
-            model.access.cache.push((key, Arc::new(sides)));
+            model.access.tree.clone_from(&tree);
+            model.access.cache.push(Entry {
+                key,
+                tree,
+                sides: Arc::new((old, new)),
+            });
         }
         Err(why) => {
             model.access.failed.insert(key, why);
@@ -256,21 +306,37 @@ fn update_pending(model: &Model, machine: &str) -> bool {
     })
 }
 
-/// Cancels the requests nobody is looking at any more.
+/// Cancels the requests nobody is looking at any more, and asks again where somebody is
+/// looking and nothing is out (a refresh cancelled it).
 pub(super) fn reap(model: &mut Model) -> Vec<Command<Effect, Event>> {
     let asking = match &model.confirm {
         Some(Confirm::Update { machine, .. }) => Some(machine.clone()),
         _ => None,
     };
     let view = model.access.view.clone();
+    let rechecking = model.freeze.rechecking_update().map(str::to_owned);
+    let wanted = |machine: &String| {
+        [&asking, &view, &rechecking]
+            .iter()
+            .any(|w| w.as_ref() == Some(machine))
+    };
     let mut commands = Vec::new();
     model.access.pending.retain(|id, key| {
-        let wanted = asking.as_ref() == Some(&key.machine) || view.as_ref() == Some(&key.machine);
-        if !wanted {
+        let keep = wanted(&key.machine);
+        if !keep {
             commands.push(Command::notify_shell(CancelRequest { id: *id }).into());
         }
-        wanted
+        keep
     });
+    model
+        .access
+        .cache
+        .retain(|e| e.tree.is_some() || wanted(&e.key.machine));
+    for machine in [&asking, &view].into_iter().flatten() {
+        if matches!(status(model, machine), Status::Checking) {
+            commands.extend(request(model, machine));
+        }
+    }
     commands
 }
 
@@ -278,6 +344,7 @@ pub(super) fn reap(model: &mut Model) -> Vec<Command<Effect, Event>> {
 /// what it is about.
 pub(super) fn refresh(model: &mut Model) -> Vec<Command<Effect, Event>> {
     model.access.failed.clear();
+    model.access.tree = None;
     std::mem::take(&mut model.access.pending)
         .into_keys()
         .map(|id| Command::notify_shell(CancelRequest { id }).into())
@@ -298,6 +365,7 @@ pub(super) fn view(model: &Model) -> Option<AccessView> {
     let lines = view_lines(status.state())
         .into_iter()
         .map(|text| AccessLine {
+            lockout: text.starts_with("lockout risk:"),
             alarm: lockout && public && text.starts_with("lockout risk:"),
             text,
         })

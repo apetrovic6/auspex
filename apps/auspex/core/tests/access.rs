@@ -9,9 +9,9 @@ use auspex_core::effects::{EvalAnswer, PreflightAnswer};
 use auspex_core::{Config, ConfirmKind, ConfirmView, Event};
 use auspex_domain::access::{AccessConfig, OPTIONS, parse_config};
 use serde_json::{Value, json};
-use support::{HEAD_A, Shell, clean_preflight, evaluated, observed, path};
+use support::{HEAD_A, HEAD_B, Shell, clean_preflight, evaluated, observed, path};
 
-type Sides = Result<(AccessConfig, AccessConfig), String>;
+type Sides = Result<(AccessConfig, AccessConfig, Option<String>), String>;
 
 fn config(public: &[&str]) -> Config {
     Config {
@@ -80,12 +80,12 @@ fn side(port: u16, name_server: &str) -> AccessConfig {
 
 #[expect(clippy::unnecessary_wraps, reason = "what the shell answers")]
 fn lockout() -> Sides {
-    Ok((side(22, "a"), side(2222, "a")))
+    Ok((side(22, "a"), side(2222, "a"), Some(HEAD_A.to_owned())))
 }
 
 #[expect(clippy::unnecessary_wraps, reason = "what the shell answers")]
 fn harmless() -> Sides {
-    Ok((side(22, "a"), side(22, "b")))
+    Ok((side(22, "a"), side(22, "b"), Some(HEAD_A.to_owned())))
 }
 
 fn preflight_in(s: &mut Shell, answer: PreflightAnswer) -> ConfirmView {
@@ -367,4 +367,153 @@ fn update_all_leaves_a_lockout_machine_to_u_and_says_what_it_did_not_compare() {
     );
     assert!(lines.contains("update 1 machine:"), "{lines}");
     assert!(lines.contains("of 1 of these machines"), "{lines}");
+}
+
+/// The scan again: the pending systems are `pending-…` and the running ones say `revision`.
+fn rescan(s: &mut Shell, pending: &str, revision: &str) {
+    s.send(Event::Refresh);
+    let mut list = s.take_inventory();
+    s.resolve(&mut list, Ok(support::inventory(FLEET)));
+    let mut eval = s.take_eval();
+    let system = |m: &str| path('b', &format!("nixos-system-{m}-{pending}"));
+    for m in ["luna", "sol"] {
+        s.eval_item(&mut eval, m, evaluated(m, &system(m)));
+    }
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    for m in ["luna", "sol"] {
+        let old = path('a', &format!("nixos-system-{m}-old"));
+        s.probe(
+            m,
+            observed(&old, &format!("configuration_revision={revision}\n")),
+        );
+    }
+}
+
+fn close(s: &mut Shell) {
+    s.send(Event::ConfirmAnswer(false));
+}
+
+#[test]
+fn an_answer_is_about_one_deployed_commit_and_one_pending_system() {
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    answer(&mut s, harmless());
+    close(&mut s);
+    rescan(&mut s, "new", HEAD_A);
+    dialog(&mut s);
+    assert!(s.accesses.is_empty(), "the same three: known");
+    close(&mut s);
+    rescan(&mut s, "newer", HEAD_A);
+    dialog(&mut s);
+    answer(&mut s, harmless());
+    close(&mut s);
+    rescan(&mut s, "newer", HEAD_B);
+    dialog(&mut s);
+    assert_eq!(s.accesses.len(), 1, "another deployed commit");
+}
+
+#[test]
+fn an_answer_of_a_dirty_or_another_tree_is_not_used_again() {
+    for tree in [None, Some(HEAD_B.to_owned())] {
+        let mut s = ready(config(&[]));
+        dialog(&mut s);
+        let Ok((old, new, _)) = harmless() else {
+            unreachable!()
+        };
+        answer(&mut s, Ok((old, new, tree.clone())));
+        assert_eq!(texts(&now(&s)), ["1 access option changed (d shows them)"]);
+        close(&mut s);
+        // The dialog's look sees `HEAD_A`, clean.
+        dialog(&mut s);
+        assert_eq!(s.accesses.len(), 1, "{tree:?}");
+    }
+    // A dirty tree still gets its `y`.
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    let Ok((old, new, _)) = harmless() else {
+        unreachable!()
+    };
+    answer(&mut s, Ok((old, new, None)));
+    s.send(Event::ConfirmAnswer(true));
+    assert_eq!(s.actions.len(), 1);
+    assert!(s.accesses.is_empty());
+}
+
+#[test]
+fn what_the_dialog_said_and_no_longer_holds_is_asked_again() {
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    answer(&mut s, harmless());
+    rescan(&mut s, "new", &format!("{HEAD_A}-dirty"));
+    s.send(Event::ConfirmAnswer(true));
+    assert!(s.actions.is_empty(), "{:?}", s.view().notice);
+    assert!(texts(&now(&s))[0].starts_with("cannot compare"));
+}
+
+#[test]
+fn a_refresh_under_the_dialog_asks_again_and_forgets_a_failure() {
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    let first = s.accesses[0].operation.id;
+    rescan(&mut s, "new", HEAD_A);
+    assert!(s.cancels.contains(&first));
+    let out = s.accesses.iter().map(|r| r.operation.id);
+    let still_out = out.filter(|id| !s.cancels.contains(id)).count();
+    assert_eq!(still_out, 1, "asked again");
+    close(&mut s);
+
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    answer(&mut s, Err("no".to_owned()));
+    close(&mut s);
+    rescan(&mut s, "new", HEAD_A);
+    dialog(&mut s);
+    assert_eq!(s.accesses.len(), 1, "a failure may pass");
+
+    // Under a dialog that stays open, too.
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    answer(&mut s, Err("no".to_owned()));
+    rescan(&mut s, "new", HEAD_A);
+    assert_eq!(s.accesses.len(), 1, "asked again after the refresh");
+}
+
+#[test]
+fn update_all_counts_an_unreadable_option_as_not_compared() {
+    let mut s = ready(config(&[]));
+    let Ok((old, new, tree)) = harmless() else {
+        unreachable!()
+    };
+    let mut broken: serde_json::Map<String, Value> = OPTIONS
+        .iter()
+        .map(|(n, _)| ((*n).to_owned(), json!({ "failed": true })))
+        .collect();
+    broken.insert("services.openssh.enable".to_owned(), json!({ "v": true }));
+    let broken = parse_config(&Value::Object(broken).to_string()).unwrap();
+    for (sides, lines) in [((old, new), 1), ((broken.clone(), broken), 2)] {
+        s.send(Event::AccessViewOpened);
+        answer(&mut s, Ok((sides.0, sides.1, tree.clone())));
+        s.send(Event::AccessViewClosed);
+        s.send(Event::UpdateAll);
+        let said = now(&s).lines.join("\n");
+        assert!(
+            said.contains(&format!("of {lines} of these machines")),
+            "{said}"
+        );
+        close(&mut s);
+        rescan(&mut s, "newer", HEAD_A);
+    }
+}
+
+/// An answer about another tree can only take a machine out of the plan.
+#[test]
+fn update_all_still_skips_a_lockout_after_a_refresh() {
+    let mut s = ready(config(&[]));
+    s.send(Event::AccessViewOpened);
+    answer(&mut s, lockout());
+    s.send(Event::AccessViewClosed);
+    rescan(&mut s, "new", HEAD_A);
+    s.send(Event::UpdateAll);
+    let said = now(&s).lines.join("\n");
+    assert!(said.contains("skipped luna: lockout risk"), "{said}");
 }

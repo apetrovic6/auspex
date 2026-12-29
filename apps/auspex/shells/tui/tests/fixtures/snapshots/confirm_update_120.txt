@@ -12,17 +12,17 @@
 │ ✗⚠   mars          │                                                                            │                    │
 │ ✓    mechanicus-for│warning: 1 access option changed (d shows them)                             │                    │
 │ ✓    phobos        │                                                                            │                    │
-│ ↑◆   sol           │update luna to g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0? y/N       │AD                  │
+│ ↑◆   sol           │update luna to g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0? y/N       │AD; 1 touches files │
 │ ✓⚠   terra         │                                                                            │                    │
-│ ✓    titan         │y confirms; any other key cancels                                           │GiB free            │
-│ ✗    triton        └────────────────────────────────────────────────────────────────────────────┘                    │
-│ !    vulcan               eval error               ││load      0.40 0.35 0.30 (prometheus)                           │
+│ ✓    titan         │y confirms; any other key cancels                                           │                    │
+│ ✗    triton        └────────────────────────────────────────────────────────────────────────────┘GiB free            │
+│ !    vulcan               eval error               ││          (prometheus)                                          │
+│                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      linux 6.12.38 → 6.12.41, +3 −2 ~12                    │
 │                                                    ││critical  linux 6.12.38 → 6.12.41, systemd 256.10 → 257.2, glibc│
 │                                                    ││          2.40-66 → 2.40-77, nix rebuilt                        │
 │                                                    ││counts    4 other major-version changes; +3 −2 ~12  1 rebuilt … │
-│                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘

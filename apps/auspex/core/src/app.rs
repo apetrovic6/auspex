@@ -177,7 +177,7 @@ pub enum Event {
         /// The request.
         id: RequestId,
         /// Both sides, or why they cannot be compared.
-        answer: Result<(AccessConfig, AccessConfig), String>,
+        answer: Result<(AccessConfig, AccessConfig, Option<String>), String>,
     },
     /// The diff view (`d`) was opened on the selected machine: the option diff is asked for.
     AccessViewOpened,
@@ -1250,6 +1250,9 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
         | Event::ShellEnded { .. }
         | Event::ActionEnded { .. }) => act::event(model, event),
         Event::Journal => journal::press(model),
+        Event::AccessAnswered { id, answer } => access::answered(model, id, answer),
+        Event::AccessViewOpened => access::open_view(model),
+        Event::AccessViewClosed => access::close_view(model),
         Event::JournalClose => {
             let mut commands = journal::close_commands(model);
             commands.push(render());
@@ -1317,169 +1320,6 @@ fn view_freeze(model: &Model) -> FreezeView {
             SavedFreezes::Known(_) => None,
         },
         saving: model.freeze.saving(),
-    }
-}
-
-/// Where each event goes.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one arm per event, in the order the events are declared; split, it stops reading as the routing table"
-)]
-fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
-    match event {
-        Event::Start(config) => {
-            model.freeze = freeze::Freezes::new(&config.freeze);
-            model.config = Some(config);
-            refresh(model)
-        }
-        Event::Refresh if matches!(model.lock_wait, Some(roll::LockWait::Reboot { .. })) => {
-            model.notice("a reboot is starting: refresh when it has started")
-        }
-        Event::Refresh if model.roll_active() || model.lock_wait.is_some() => {
-            model.notice("an update of all machines is running: refresh when it has ended")
-        }
-        Event::Refresh if model.config.is_some() => refresh(model),
-        Event::Refresh => Command::done(),
-        Event::DeadlinePassed { generation } => deadline(model, generation),
-        Event::PreviewDeadlinePassed { generation } => preview_deadline(model, generation),
-        Event::PreviewStarted { generation, id } => preview_started(model, generation, id),
-        Event::InventoryAnswered {
-            generation,
-            id,
-            answer,
-        } => match model.accept(generation, id, |p| *p == Pending::Inventory) {
-            Some(_) => inventory_answered(model, answer),
-            None => Command::done(),
-        },
-        Event::ProbeAnswered {
-            generation,
-            id,
-            outcome,
-        } => match model.accept(generation, id, |p| matches!(p, Pending::Probe(_))) {
-            Some(Pending::Probe(name)) => probe_answered(model, &name, outcome),
-            // The baseline probe of a machine of an update of all is not in `outstanding`.
-            _ => roll::probed(model, id, &outcome).unwrap_or_else(Command::done),
-        },
-        Event::EvalAnswered {
-            generation,
-            id,
-            answer,
-        } => eval_answered(model, generation, id, answer),
-        Event::PrometheusAnswered {
-            generation,
-            id,
-            answer,
-        } => prometheus_answered(model, generation, id, answer),
-        Event::AlertsAnswered {
-            generation,
-            id,
-            answer,
-        } => alerts_answered(model, generation, id, answer),
-        Event::ForgeHeadAnswered {
-            generation,
-            id,
-            answer,
-        } => forge_head_answered(model, generation, id, answer),
-        Event::BehindAnswered {
-            generation,
-            id,
-            answer,
-        } => behind_answered(model, generation, id, answer),
-        Event::ForgeStatusAnswered {
-            generation,
-            id,
-            answer,
-        } => forge_status_answered(model, generation, id, answer),
-        Event::RunnersAnswered {
-            generation,
-            id,
-            answer,
-        } => runners_answered(model, generation, id, answer),
-        Event::CacheAnswered {
-            generation,
-            id,
-            cache,
-        } => match model.accept(generation, id, |p| matches!(p, Pending::Cache(_))) {
-            Some(Pending::Cache(name)) => {
-                if let Some(row) = model.row_mut(&name) {
-                    // `Pending` or `NotApplicable` from the shell is not an answer; read
-                    // either as a failed lookup so the row cannot wait forever.
-                    row.cache = match cache {
-                        NarCache::Pending | NarCache::NotApplicable => NarCache::Failed,
-                        answered => answered,
-                    };
-                }
-                Command::all([ask_closures(model, &name), render()])
-            }
-            _ => Command::done(),
-        },
-        Event::DeployedClosureAnswered {
-            generation,
-            id,
-            answer,
-        } => closure_event(model, generation, id, Side::Deployed, answer),
-        Event::PendingClosureAnswered {
-            generation,
-            id,
-            answer,
-        } => closure_event(model, generation, id, Side::Pending, answer),
-        Event::AddressesResolved {
-            generation,
-            id,
-            addresses,
-        } => match model.accept(generation, id, |p| matches!(p, Pending::Resolve(_))) {
-            Some(Pending::Resolve(asked)) => {
-                for (name, ips) in addresses {
-                    if asked.contains(&name) {
-                        model.addresses.insert(name, ips);
-                    }
-                }
-                render()
-            }
-            _ => Command::done(),
-        },
-        event @ (Event::Quit
-        | Event::Terminate
-        | Event::ToggleAct
-        | Event::UpdateSelected
-        | Event::RebootSelected
-        | Event::UpdateAll
-        | Event::KubeAnswered { .. }
-        | Event::AwaitAnswered { .. }
-        | Event::TreeChecked { .. }
-        | Event::FleetLockAnswered { .. }
-        | Event::BuildSelected
-        | Event::ShellSelected
-        | Event::ConfirmAnswer(_)
-        | Event::ConfirmChar(_)
-        | Event::ConfirmBackspace
-        | Event::ConfirmSubmit
-        | Event::PreflightAnswered { .. }
-        | Event::ShellEnded { .. }
-        | Event::ActionEnded { .. }) => act::event(model, event),
-        Event::Journal => journal::press(model),
-        Event::AccessAnswered { id, answer } => access::answered(model, id, answer),
-        Event::AccessViewOpened => access::open_view(model),
-        Event::AccessViewClosed => access::close_view(model),
-        Event::JournalClose => {
-            let mut commands = journal::close_commands(model);
-            commands.push(render());
-            Command::all(commands)
-        }
-        Event::JournalAnswered {
-            generation,
-            id,
-            answer,
-        } => journal::answered(model, generation, id, answer),
-        Event::ToggleFreeze => freeze::toggle(model),
-        Event::FreezeSaved { id, answer } => freeze::saved(model, id, answer),
-        Event::FreezesLoaded { id, answer } => freeze::loaded(model, id, answer),
-        view_event => {
-            view_update(model, view_event);
-            let mut commands = journal::follow_selection(model);
-            commands.push(render());
-            Command::all(commands)
-        }
     }
 }
 

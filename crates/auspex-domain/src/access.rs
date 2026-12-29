@@ -8,9 +8,9 @@
 //! Only [`OPTIONS`], and inside each of those only the fields its selector names. It is an
 //! **allow list**: nothing is read and then removed, so a `privateKey`, a `password*`, a
 //! `presharedKey` or the contents of a `*File` option never leaves nix. Text that could hold a
-//! secret anyway (custom firewall rules, an nftables ruleset) is turned into a length and a
-//! digest inside nix, and an authorised key into its type, comment and a short fingerprint
-//! as it is parsed here.
+//! secret anyway (firewall rules, an nftables ruleset, sshd's `extraConfig`) is turned into a
+//! length and a digest inside nix, a key file into the digest of its contents, and an authorised
+//! key into its type, comment and a short fingerprint as it is parsed here. No digest is shown.
 //!
 //! # Which way it fails
 //!
@@ -45,12 +45,23 @@ pub const OPTIONS: &[(&str, &str)] = &[
         "services.openssh.listenAddresses",
         "v: map (a: { addr = a.addr or null; port = a.port or null; }) v",
     ),
+    // Text added to sshd_config by hand can shut anybody out (`Match` blocks).
+    ("services.openssh.extraConfig", "v: sshExtra v"),
+    // Where sshd looks for keys.
+    (
+        "services.openssh.authorizedKeysFiles",
+        "v: digest (builtins.concatStringsSep \" \" v)",
+    ),
+    ("services.openssh.authorizedKeysInHomedir", "v: v"),
     // Who may log in and how. The other settings are not read: they are freeform.
     (
         "services.openssh.settings",
         "v: { PasswordAuthentication = v.PasswordAuthentication or null; \
          KbdInteractiveAuthentication = v.KbdInteractiveAuthentication or null; \
          PermitRootLogin = v.PermitRootLogin or null; \
+         PubkeyAuthentication = v.PubkeyAuthentication or null; \
+         AuthenticationMethods = v.AuthenticationMethods or null; \
+         AuthorizedKeysFile = v.AuthorizedKeysFile or null; \
          AllowUsers = v.AllowUsers or null; DenyUsers = v.DenyUsers or null; \
          AllowGroups = v.AllowGroups or null; DenyGroups = v.DenyGroups or null; }",
     ),
@@ -69,23 +80,26 @@ pub const OPTIONS: &[(&str, &str)] = &[
          tcpRanges = map range (i.allowedTCPPortRanges or []); udp = i.allowedUDPPorts or []; \
          udpRanges = map range (i.allowedUDPPortRanges or []); }) v",
     ),
-    // Hand-written rules can drop anything; only a digest leaves nix.
-    ("networking.firewall.extraCommands", "v: digest v"),
-    ("networking.firewall.extraInputRules", "v: digest v"),
+    // Added rules can drop anything; a digest per line leaves nix, and whether it only accepts.
+    ("networking.firewall.extraCommands", "v: rules v"),
+    ("networking.firewall.extraInputRules", "v: rules v"),
     // The other firewall backend.
     ("networking.nftables.enable", "v: v"),
     ("networking.nftables.ruleset", "v: digest v"),
+    // `nixos-*` tables are written by the firewall and NAT modules from options read above.
     (
         "networking.nftables.tables",
         "v: builtins.mapAttrs (_: t: { enable = t.enable or null; family = t.family or null; \
-         content = digest (t.content or \"\"); }) v",
+         content = digest (t.content or \"\"); }) (builtins.removeAttrs v (builtins.filter \
+         (n: builtins.substring 0 6 n == \"nixos-\") (builtins.attrNames v)))",
     ),
     // Static addresses and per-interface DHCP.
     (
         "networking.interfaces",
         "v: builtins.mapAttrs (_: i: { useDHCP = i.useDHCP or null; \
          ipv4 = map address (i.ipv4.addresses or []); \
-         ipv6 = map address (i.ipv6.addresses or []); }) v",
+         ipv6 = map address (i.ipv6.addresses or []); \
+         routes = map route (i.ipv4.routes or [] ++ i.ipv6.routes or []); }) v",
     ),
     // The way out, and so the way back.
     ("networking.defaultGateway", "v: gateway v"),
@@ -104,7 +118,10 @@ pub const OPTIONS: &[(&str, &str)] = &[
          networkAddress = n.networkConfig.Address or null; \
          addresses = map (a: a.Address or a.addressConfig.Address or null) (n.addresses or []); \
          gateway = n.gateway or []; networkGateway = n.networkConfig.Gateway or null; \
-         routes = map (r: r.Gateway or r.routeConfig.Gateway or null) (n.routes or []); \
+         routes = map (r: { via = r.Gateway or r.routeConfig.Gateway or null; \
+         to = r.Destination or r.routeConfig.Destination or null; }) (n.routes or []); \
+         bridge = n.networkConfig.Bridge or null; vlan = n.networkConfig.VLAN or null; \
+         vlans = n.vlan or []; \
          dns = n.dns or []; }) v",
     ),
     // Virtual devices. `Name` and `Kind` only: the other sections hold private keys.
@@ -115,17 +132,19 @@ pub const OPTIONS: &[(&str, &str)] = &[
     ),
     // Whether passwords and keys set by hand on the machine survive.
     ("users.mutableUsers", "v: v"),
-    // Who holds a key. `keyFiles` are counted, never read.
+    // Who holds a key. A key file leaves nix as a digest of its contents (`keyFile`).
     (
         "users.users",
         "v: builtins.listToAttrs (builtins.concatMap (n: let \
          a = v.${n}.openssh.authorizedKeys or {}; keys = a.keys or []; \
-         files = builtins.length (a.keyFiles or []); in \
-         if keys == [] && files == 0 then [] else \
-         [ { name = n; value = { inherit keys; keyFiles = files; }; } ]) (builtins.attrNames v))",
+         files = map keyFile (a.keyFiles or []); in \
+         if keys == [] && files == [] then [] else \
+         [ { name = n; value = { inherit keys files; }; } ]) (builtins.attrNames v))",
     ),
     // VPNs the operator may come in through.
     ("services.tailscale.enable", "v: v"),
+    ("services.zerotierone.enable", "v: v"),
+    ("services.zerotierone.joinNetworks", "v: v"),
     (
         "networking.wireguard.interfaces",
         "v: builtins.mapAttrs (_: i: { ips = i.ips or []; listenPort = i.listenPort or null; \
@@ -139,8 +158,11 @@ pub const OPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+const SSH_ENABLE: &str = "services.openssh.enable";
+
 /// The option that holds authorised keys, whose values are reduced as they are parsed.
 const USERS: &str = "users.users";
+const SETTINGS: &str = "services.openssh.settings";
 
 /// Options whose value is a set by name, compared one name at a time.
 const BY_NAME: &[&str] = &[
@@ -155,16 +177,50 @@ const BY_NAME: &[&str] = &[
 ];
 
 /// Helpers the selectors use.
+///
+/// Store paths are cut out of free text, so that a new package version is not a change. A key
+/// file is read only when it is in the store (which is where a flake's own files are) and is
+/// not a derivation's output; reading one of those would build it, so its path is compared.
 const HELPERS: &str = r#"
   range = r: { from = r.from; to = r.to; };
   address = a: "${a.address}/${toString a.prefixLength}";
+  route = r: "${r.address}/${toString r.prefixLength} via ${toString (r.via or null)}";
   gateway = g: if g == null then null else
     { address = g.address or null; interface = g.interface or null; metric = g.metric or null; };
   peer = p: { publicKey = p.publicKey or null; endpoint = p.endpoint or null;
     allowedIPs = p.allowedIPs or []; };
-  digest = s: if s == null || s == "" then "" else
-    "${toString (builtins.stringLength s)} characters, sha256 ${
-      builtins.substring 0 12 (builtins.hashString "sha256" s)}";
+  hash = builtins.hashString "sha256";
+  noStore = s: builtins.concatStringsSep "<store>" (builtins.filter builtins.isString
+    (builtins.split "${builtins.storeDir}/[^[:space:]\"']*"
+      (builtins.unsafeDiscardStringContext (if s == null then "" else s))));
+  digest = s: let t = noStore s; in
+    if t == "" then "" else { len = builtins.stringLength t; sha = hash t; };
+  lines = s: builtins.filter
+    (l: builtins.isString l && builtins.match "[[:space:]]*(#.*)?" l == null)
+    (builtins.split "\n" (noStore s));
+  rules = s: map (l: { sha = hash l; accept =
+    builtins.match ".*-A nixos-fw .*-j nixos-fw-accept[[:space:]]*" l != null
+    || builtins.match "[^#;]*[[:space:]]accept([[:space:]]+comment[[:space:]]+\"[^\"]*\")?[[:space:]]*" l != null;
+    }) (lines s);
+  sshExtra = s: let
+    own = map (p: "Port ${toString p}") (c.config.services.openssh.ports or [])
+      ++ map (a: "ListenAddress ${a.addr}${if (a.port or null) == null then "" else ":${toString a.port}"}")
+        (c.config.services.openssh.listenAddresses or []);
+    in digest (builtins.concatStringsSep "\n"
+      (builtins.filter (l: !(builtins.elem l own)) (lines s)));
+  keyFile = f: let
+    s = toString f;
+    p = builtins.unsafeDiscardStringContext s;
+    built = builtins.any (x: x ? outputs || x ? allOutputs)
+      (builtins.attrValues (builtins.getContext s));
+    store = "${builtins.storeDir}/";
+    inStore = builtins.substring 0 (builtins.stringLength store) p == store
+      && builtins.match ".*/\.\.(/.*)?" p == null;
+    in if built then { path = p; }
+    else if inStore && builtins.pathExists s then
+      let t = builtins.unsafeDiscardStringContext (builtins.readFile s);
+      in { len = builtins.stringLength t; sha = hash t; }
+    else { unread = p; };
 "#;
 
 /// The function `nix eval --apply` runs on `nixosConfigurations.<machine>`: one entry per
@@ -230,7 +286,7 @@ pub fn parse_config(json: &str) -> Result<AccessConfig, String> {
     Ok(AccessConfig { items })
 }
 
-/// Every authorised key line as [`describe_key`] says it.
+/// Every authorised key line as `{id, shown}` ([`key_entry`]).
 fn reduce_keys(users: &Value) -> Value {
     let Value::Object(users) = users else {
         return Value::Null;
@@ -242,12 +298,18 @@ fn reduce_keys(users: &Value) -> Value {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|k| Value::String(describe_key(k.as_str().unwrap_or_default())))
+            .map(|k| {
+                let (id, shown) = key_entry(k.as_str().unwrap_or_default());
+                serde_json::json!({ "id": id, "shown": shown })
+            })
             .collect();
-        let files = user.get("keyFiles").and_then(Value::as_u64).unwrap_or(0);
+        let files = user
+            .get("files")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
         out.insert(
             name.clone(),
-            serde_json::json!({ "keys": keys, "keyFiles": files }),
+            serde_json::json!({ "keys": keys, "files": files }),
         );
     }
     Value::Object(out)
@@ -256,10 +318,11 @@ fn reduce_keys(users: &Value) -> Value {
 /// The most of a key's comment that is kept.
 const COMMENT_CHARS: usize = 40;
 
-/// An `authorized_keys` line as its type, comment and short fingerprint. A line that is not
-/// a public key is described by a digest alone: nothing of it is shown, whatever it holds.
-#[must_use]
-pub fn describe_key(line: &str) -> String {
+/// An `authorized_keys` line as what tells it apart and what is shown of it: its type,
+/// comment and short fingerprint. The comment is not part of the identity; the options before
+/// the key (`command=…`) are, since they change what the key may do. A line that is not a public
+/// key is told apart by a digest: nothing of it is shown, whatever it holds.
+fn key_entry(line: &str) -> (String, String) {
     let words: Vec<&str> = line.split_ascii_whitespace().collect();
     for (i, pair) in words.windows(2).enumerate() {
         let kind = pair[0];
@@ -282,22 +345,30 @@ pub fn describe_key(line: &str) -> String {
             .chars()
             .take(COMMENT_CHARS)
             .collect();
-        let options = if i > 0 { " (restricted)" } else { "" };
-        // The options before the key (`command=…`) change what it may do, so a change of
-        // them must show: by digest, since they may hold anything.
-        let prefix = if i > 0 {
-            format!(" {}", short_digest(&words[..i].join(" ")))
-        } else {
-            String::new()
-        };
-        return format!("{kind} {comment} SHA256:{print}{options}{prefix}");
+        let restricted = if i > 0 { " (restricted)" } else { "" };
+        return (
+            format!("{kind} {print} {}", digest(&words[..i].join(" "))),
+            format!("{kind} {comment} SHA256:{print}{restricted}"),
+        );
     }
-    format!("unrecognised key entry {}", short_digest(line))
+    (
+        format!("other {}", digest(line)),
+        format!(
+            "unrecognised key entry ({} characters)",
+            line.chars().count()
+        ),
+    )
 }
 
-fn short_digest(text: &str) -> String {
+/// What is shown of one `authorized_keys` line.
+#[must_use]
+pub fn describe_key(line: &str) -> String {
+    key_entry(line).1
+}
+
+fn digest(text: &str) -> String {
     let mut out = String::new();
-    for b in Sha256::digest(text.as_bytes()).iter().take(6) {
+    for b in Sha256::digest(text.as_bytes()) {
         let _ = write!(out, "{b:02x}");
     }
     out
@@ -318,12 +389,25 @@ pub struct Change {
     pub new: String,
 }
 
+impl AccessConfig {
+    /// Why this side cannot be compared at all: an option every NixOS defines is not there, so
+    /// the option names read are not this configuration's, and "no change" would mean nothing.
+    #[must_use]
+    pub fn cannot(&self) -> Option<&'static str> {
+        (self.items.get(SSH_ENABLE) == Some(&Item::Absent)).then_some(
+            "it defines no services.openssh.enable, so the option names auspex reads do not fit it",
+        )
+    }
+}
+
 /// What differs, and what of it could lock the operator out.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AccessDiff {
     pub changes: Vec<Change>,
     /// One sentence each, naming what changes.
     pub lockouts: Vec<String>,
+    /// What should be read but locks nobody out.
+    pub warnings: Vec<String>,
     /// Options that could not be evaluated on a side.
     pub unreadable: Vec<String>,
 }
@@ -356,11 +440,11 @@ pub fn compare(old: &AccessConfig, new: &AccessConfig, login: Login<'_>) -> Acce
             let names: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
             for n in names {
                 if a.get(n) != b.get(n) {
-                    out.changes.push(Change {
-                        option: clip(&format!("{name}.{n}")),
-                        old: a.get(n).map_or_else(|| "none".to_owned(), show),
-                        new: b.get(n).map_or_else(|| "none".to_owned(), show),
-                    });
+                    out.changes.push(change(
+                        clip(&format!("{name}.{n}")),
+                        a.get(n).map_or_else(|| "none".to_owned(), show),
+                        b.get(n).map_or_else(|| "none".to_owned(), show),
+                    ));
                 }
             }
         } else {
@@ -368,25 +452,34 @@ pub fn compare(old: &AccessConfig, new: &AccessConfig, login: Login<'_>) -> Acce
                 Some(Item::Value(v)) => show(v),
                 _ => "not defined".to_owned(),
             };
-            out.changes.push(Change {
-                option: (*name).to_owned(),
-                old: side(a),
-                new: side(b),
-            });
+            out.changes
+                .push(change((*name).to_owned(), side(a), side(b)));
         }
     }
     let sides = Sides { old, new };
+    unread_key_files(&sides, &mut out.unreadable);
     ssh_off(&sides, &mut out.lockouts);
     port_closed(&sides, login, &mut out.lockouts);
     listen_narrowed(&sides, &mut out.lockouts);
-    last_key_removed(&sides, login, &mut out.lockouts);
+    keys_removed(&sides, login, &mut out.lockouts, &mut out.warnings);
+    sshd_rules_changed(&sides, login, &mut out.lockouts);
     password_off_without_keys(&sides, login, &mut out.lockouts);
     login_refused(&sides, login, &mut out.lockouts);
     network_changed(&sides, &mut out.lockouts);
     vpn_changed(&sides, &mut out.lockouts);
-    rules_changed(&sides, &mut out.lockouts);
+    rules_changed(&sides, &mut out.lockouts, &mut out.warnings);
     out.changes.truncate(MAX_CHANGES);
     out
+}
+
+/// Two values that differ and read the same (a digest) say so.
+fn change(option: String, old: String, new: String) -> Change {
+    let new = if old == new {
+        format!("changed ({new})")
+    } else {
+        new
+    };
+    Change { option, old, new }
 }
 
 fn clip(text: &str) -> String {
@@ -408,6 +501,10 @@ fn show(v: &Value) -> String {
             Value::Null => out.push_str("unset"),
             Value::String(s) if s.is_empty() => out.push_str("empty"),
             Value::String(s) => out.push_str(s),
+            // Firewall rules are a digest per line.
+            Value::Array(a) if a.first().is_some_and(|v| v.get("accept").is_some()) => {
+                let _ = write!(out, "{} lines", a.len());
+            }
             Value::Array(a) => {
                 out.push('[');
                 for (i, v) in a.iter().enumerate() {
@@ -417,6 +514,14 @@ fn show(v: &Value) -> String {
                     walk(v, out);
                 }
                 out.push(']');
+            }
+            Value::Object(m) if m.contains_key("sha") => {
+                if let Some(len) = m.get("len") {
+                    let _ = write!(out, "{len} characters");
+                }
+            }
+            Value::Object(m) if m.contains_key("shown") => {
+                out.push_str(m.get("shown").and_then(Value::as_str).unwrap_or_default());
             }
             Value::Object(m) => {
                 out.push('{');
@@ -573,7 +678,7 @@ fn list(ports: &BTreeSet<u64>) -> String {
 }
 
 fn ssh_off(s: &Sides<'_>, out: &mut Vec<String>) {
-    let name = "services.openssh.enable";
+    let name = SSH_ENABLE;
     if flag(s.old, name) == Some(true) && flag(s.new, name) != Some(true) {
         // An option that threw is listed as unreadable, not as turned off.
         if s.new.items.get(name) != Some(&Item::Failed) {
@@ -626,40 +731,134 @@ fn listen_narrowed(s: &Sides<'_>, out: &mut Vec<String>) {
     }
 }
 
-/// How many keys and key files `user` has; `None` when the users could not be read.
-fn keys_of(c: &AccessConfig, user: &str) -> Option<u64> {
+/// What `user` can log in with: each key, and each key file by its contents (or, unread, by
+/// its path). `None` when the users could not be read.
+fn keys_of(c: &AccessConfig, user: &str) -> Option<BTreeSet<String>> {
     let users = value(c, USERS)?;
-    Some(users.get(user).map_or(0, |u| {
-        u.get("keys")
-            .and_then(Value::as_array)
-            .map_or(0, |k| k.len() as u64)
-            + u.get("keyFiles").and_then(Value::as_u64).unwrap_or(0)
-    }))
+    let Some(u) = users.get(user) else {
+        return Some(BTreeSet::new());
+    };
+    let list = |k: &str| u.get(k).and_then(Value::as_array).into_iter().flatten();
+    Some(
+        list("keys")
+            .filter_map(|k| k.get("id").and_then(Value::as_str).map(str::to_owned))
+            .chain(list("files").map(ToString::to_string))
+            .collect(),
+    )
 }
 
-fn last_key_removed(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
-    if keys_of(s.old, login.user).is_some_and(|n| n > 0) && keys_of(s.new, login.user) == Some(0) {
+fn keyless(c: &AccessConfig, user: &str) -> bool {
+    keys_of(c, user).is_some_and(|k| k.is_empty())
+}
+
+fn keys_removed(
+    s: &Sides<'_>,
+    login: Login<'_>,
+    lockouts: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let (Some(old), Some(new)) = (keys_of(s.old, login.user), keys_of(s.new, login.user)) else {
+        return;
+    };
+    let lost = old.difference(&new).count();
+    let user = clip(login.user);
+    if lost == 0 {
+    } else if new.is_empty() {
+        lockouts.push(format!("the last authorised key of {user} is removed"));
+    } else if lost == old.len() {
+        lockouts.push(format!("none of {user}'s old authorised keys is kept"));
+    } else {
+        warnings.push(format!(
+            "{lost} of {user}'s {} authorised keys removed",
+            old.len()
+        ));
+    }
+}
+
+/// A key file that was not read cannot be said to be unchanged.
+fn unread_key_files(s: &Sides<'_>, out: &mut Vec<String>) {
+    let mut unread = BTreeSet::new();
+    for side in [s.old, s.new] {
+        let Some(Value::Object(users)) = value(side, USERS) else {
+            continue;
+        };
+        for (name, user) in users {
+            let files = user.get("files").and_then(Value::as_array);
+            if files
+                .into_iter()
+                .flatten()
+                .any(|f| f.get("unread").is_some())
+            {
+                unread.insert(clip(&format!("the key files of {name}")));
+            }
+        }
+    }
+    out.extend(unread);
+}
+
+fn setting<'a>(c: &'a AccessConfig, key: &str) -> Option<&'a Value> {
+    value(c, SETTINGS)?.get(key)
+}
+
+/// Whether sshd takes a password, by either of its two ways. Unset is sshd's yes.
+fn password_login(c: &AccessConfig) -> bool {
+    ["PasswordAuthentication", "KbdInteractiveAuthentication"]
+        .iter()
+        .any(|k| setting(c, k).and_then(Value::as_bool) != Some(false))
+}
+
+fn password_off_without_keys(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
+    let off = |c| setting(c, "PasswordAuthentication").and_then(Value::as_bool) == Some(false);
+    if value(s.old, SETTINGS).is_some()
+        && value(s.new, SETTINGS).is_some()
+        && ((!off(s.old) && off(s.new)) || (password_login(s.old) && !password_login(s.new)))
+        && keyless(s.new, login.user)
+    {
         out.push(format!(
-            "the last authorised key of {} is removed",
+            "password login is turned off and {} has no authorised key",
             clip(login.user)
         ));
     }
 }
 
-fn setting<'a>(c: &'a AccessConfig, key: &str) -> Option<&'a Value> {
-    value(c, "services.openssh.settings")?.get(key)
-}
-
-fn password_off_without_keys(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
-    let off = |c| setting(c, "PasswordAuthentication").and_then(Value::as_bool) == Some(false);
-    if setting(s.old, "PasswordAuthentication").is_some()
-        && !off(s.old)
-        && off(s.new)
-        && keys_of(s.new, login.user) == Some(0)
+/// What auspex cannot judge the effect of: it says so, as a lockout.
+fn sshd_rules_changed(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
+    let user = clip(login.user);
+    let off = |c| {
+        setting(c, "PubkeyAuthentication")
+            .is_some_and(|v| v.as_bool() == Some(false) || v.as_str() == Some("no"))
+    };
+    if !off(s.old) && off(s.new) {
+        out.push("public key login is turned off".to_owned());
+    }
+    let methods = |c| setting(c, "AuthenticationMethods").filter(|v| !v.is_null());
+    if value(s.old, SETTINGS).is_some()
+        && value(s.new, SETTINGS).is_some()
+        && methods(s.old) != methods(s.new)
+        && methods(s.new).is_some_and(|v| v.as_str() != Some("any"))
     {
         out.push(format!(
-            "password login is turned off and {} has no authorised key",
-            clip(login.user)
+            "AuthenticationMethods changes: cannot tell whether {user} may still log in"
+        ));
+    }
+    let file = |c| setting(c, "AuthorizedKeysFile");
+    if (value(s.old, SETTINGS).is_some()
+        && value(s.new, SETTINGS).is_some()
+        && file(s.old) != file(s.new))
+        || !differing(
+            s,
+            &[
+                "services.openssh.authorizedKeysFiles",
+                "services.openssh.authorizedKeysInHomedir",
+            ],
+        )
+        .is_empty()
+    {
+        out.push("where sshd looks for authorised keys changes".to_owned());
+    }
+    if !differing(s, &["services.openssh.extraConfig"]).is_empty() {
+        out.push(format!(
+            "sshd's extraConfig changes: cannot tell whether {user} may still log in"
         ));
     }
 }
@@ -674,9 +873,7 @@ fn names(v: Option<&Value>) -> Vec<&str> {
 
 /// sshd's own say on who may log in.
 fn login_refused(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
-    if value(s.old, "services.openssh.settings").is_none()
-        || value(s.new, "services.openssh.settings").is_none()
-    {
+    if value(s.old, SETTINGS).is_none() || value(s.new, SETTINGS).is_none() {
         return;
     }
     let user = clip(login.user);
@@ -686,7 +883,7 @@ fn login_refused(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
         let shut = matches!(now, Some("no" | "forced-commands-only"));
         let keyless = matches!(now, Some("prohibit-password" | "without-password"))
             && was == Some("yes")
-            && keys_of(s.new, login.user) == Some(0);
+            && keyless(s.new, login.user);
         if was != now && (shut || keyless) {
             out.push(format!(
                 "root may no longer log in (PermitRootLogin {})",
@@ -699,7 +896,27 @@ fn login_refused(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
         (allow.is_empty() || allow.contains(&login.user) || allow.contains(&"*"))
             && !names(setting(c, "DenyUsers")).contains(&login.user)
     };
-    if allowed(s.old) && !allowed(s.new) {
+    let pattern = |u: &&str| *u != "*" && u.contains(['*', '?', '@', '!']);
+    let surely = |c| {
+        let allow = names(setting(c, "AllowUsers"));
+        let deny = names(setting(c, "DenyUsers"));
+        (allow.is_empty() || allow.contains(&login.user) || allow.contains(&"*"))
+            && !deny
+                .iter()
+                .any(|d| *d == login.user || *d == "*" || pattern(d))
+    };
+    let lists = ["AllowUsers", "DenyUsers"];
+    let changed = lists
+        .iter()
+        .any(|k| names(setting(s.old, k)) != names(setting(s.new, k)));
+    let patterned = lists.iter().any(|k| {
+        names(setting(s.old, k)).iter().any(pattern) || names(setting(s.new, k)).iter().any(pattern)
+    });
+    if changed && patterned && !surely(s.new) {
+        out.push(format!(
+            "cannot tell whether {user} may still log in (AllowUsers or DenyUsers has a pattern)"
+        ));
+    } else if allowed(s.old) && !allowed(s.new) {
         out.push(format!("AllowUsers or DenyUsers now shuts out {user}"));
     }
     // Which groups the user is in is not read, so any change to these may shut them out.
@@ -738,7 +955,15 @@ fn network_changed(s: &Sides<'_>, out: &mut Vec<String>) {
         ],
     );
     if !changed.is_empty() {
-        out.push(format!("the network changes: {}", changed.join(", ")));
+        // Short names: a small dialog has to fit the sentence.
+        let short: Vec<&str> = changed
+            .iter()
+            .map(|n| {
+                n.trim_start_matches("networking.")
+                    .trim_start_matches("systemd.")
+            })
+            .collect();
+        out.push(format!("the network changes: {}", short.join(", ")));
     }
 }
 
@@ -746,6 +971,17 @@ fn vpn_changed(s: &Sides<'_>, out: &mut Vec<String>) {
     let name = "services.tailscale.enable";
     if flag(s.old, name) == Some(true) && !differing(s, &[name]).is_empty() {
         out.push("tailscale is turned off".to_owned());
+    }
+    let name = "services.zerotierone.enable";
+    if flag(s.old, name) == Some(true) && !differing(s, &[name]).is_empty() {
+        out.push("zerotier is turned off".to_owned());
+    }
+    let name = "services.zerotierone.joinNetworks";
+    if !differing(s, &[name]).is_empty() {
+        let new = names(value(s.new, name));
+        if names(value(s.old, name)).iter().any(|n| !new.contains(n)) {
+            out.push("a zerotier network is left".to_owned());
+        }
     }
     for name in [
         "networking.wireguard.interfaces",
@@ -767,8 +1003,25 @@ fn vpn_changed(s: &Sides<'_>, out: &mut Vec<String>) {
     }
 }
 
-fn rules_changed(s: &Sides<'_>, out: &mut Vec<String>) {
-    let changed = differing(
+/// Whether `new` is `old` with only accept rules added: what an exporter's `openFirewall`
+/// does. Such a change takes no access away.
+fn only_accepts_added(old: Option<&Value>, new: Option<&Value>) -> bool {
+    let (Some(Value::Array(old)), Some(Value::Array(new))) = (old, new) else {
+        return false;
+    };
+    let mut old = old.iter().peekable();
+    for line in new {
+        if old.peek() == Some(&line) {
+            old.next();
+        } else if line.get("accept") != Some(&Value::Bool(true)) {
+            return false;
+        }
+    }
+    old.peek().is_none()
+}
+
+fn rules_changed(s: &Sides<'_>, lockouts: &mut Vec<String>, warnings: &mut Vec<String>) {
+    let mut changed = differing(
         s,
         &[
             "networking.firewall.extraCommands",
@@ -778,10 +1031,29 @@ fn rules_changed(s: &Sides<'_>, out: &mut Vec<String>) {
             "networking.nftables.tables",
         ],
     );
+    let added: Vec<&str> = changed
+        .iter()
+        .copied()
+        .filter(|n| only_accepts_added(value(s.old, n), value(s.new, n)))
+        .collect();
+    changed.retain(|n| !added.contains(n));
+    let short = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| {
+                n.trim_start_matches("networking.")
+                    .trim_start_matches("firewall.")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if !changed.is_empty() {
-        out.push(format!(
-            "hand-written firewall rules change: {}",
-            changed.join(", ")
+        lockouts.push(format!("firewall rules change: {}", short(&changed)));
+    }
+    if !added.is_empty() {
+        warnings.push(format!(
+            "firewall accept rules are added: {}",
+            short(&added)
         ));
     }
 }
@@ -813,7 +1085,7 @@ pub const fn is_lockout(state: State<'_>) -> bool {
 
 fn unreadable_line(diff: &AccessDiff) -> String {
     format!(
-        "cannot compare {}: evaluating it failed",
+        "cannot compare {}: evaluating or reading it failed",
         diff.unreadable.join(", ")
     )
 }
@@ -839,6 +1111,7 @@ pub fn dialog_lines(state: State<'_>) -> Vec<Notice> {
                     lockout: true,
                 })
                 .collect();
+            out.extend(diff.warnings.iter().cloned().map(plain));
             if !diff.unreadable.is_empty() {
                 out.push(plain(unreadable_line(diff)));
             }
@@ -865,6 +1138,7 @@ pub fn view_lines(state: State<'_>) -> Vec<String> {
         .iter()
         .map(|l| format!("lockout risk: {l}"))
         .collect();
+    out.extend(diff.warnings.iter().cloned());
     out.extend(
         diff.changes
             .iter()

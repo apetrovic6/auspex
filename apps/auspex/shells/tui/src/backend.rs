@@ -1350,6 +1350,7 @@ impl Real {
             nix: &self.nix,
             git: &self.git,
             timeout: Duration::from_secs(op.timeout_seconds.max(1)),
+            max_memory_mib: self.max_memory_mib,
         };
         access::access(&params, &flake, &op.machine, &op.commit, cancel).await
     }

@@ -3,11 +3,18 @@
 //!
 //! The deployed commit is read from the local repository: one `git rev-parse` with no way to a
 //! remote says whether it is there, and `nix` is given `git+file:…?rev=` of the same
-//! repository. Nothing is fetched, and `nix` runs with `--offline`, so it substitutes nothing
-//! either. Each side is one `nix eval --json` of [`auspex_domain::access::nix_apply`], which
-//! selects fields by name; both run under one time budget.
+//! repository. Each side is one `nix eval --json` of [`auspex_domain::access::nix_apply`],
+//! which selects fields by name; both run under one time budget.
+//!
+//! # No network
+//!
+//! `--offline` only turns substituters off: a flake input that is not in the store would still
+//! be fetched. So `git` may use the `file` protocol alone and every download of `nix`'s own goes
+//! to a proxy that is not there. `--max-jobs 0` and no builders keep the daemon from building,
+//! and so from fetching, anything for an import-from-derivation.
 
 use std::ffi::OsStr;
+use std::path::Path;
 use std::time::Duration;
 
 use auspex_domain::access::{AccessConfig, nix_apply, parse_config};
@@ -20,7 +27,7 @@ use crate::Cancelled;
 use crate::cache::{GitFailure, GitParams, git_offline};
 use crate::nix::{FlakeRef, STDERR_CAP};
 use crate::process::{End, Limits, OnExit, command, describe_status, run, spawn_error};
-use crate::text::{lossy, reason};
+use crate::text::lossy;
 
 /// The most one side may print.
 pub const STDOUT_CAP: usize = 512 * 1024;
@@ -28,8 +35,13 @@ pub const STDOUT_CAP: usize = 512 * 1024;
 /// The most of a reason that is kept.
 const WHY_CHARS: usize = 300;
 
-/// The deployed side and the pending one, or why they cannot be compared.
-pub type AccessAnswer = Result<(AccessConfig, AccessConfig), String>;
+/// Where no proxy listens (the discard port), for every download `nix` would make.
+const DEAD_PROXY: &str = "http://127.0.0.1:1";
+
+/// The deployed side, the pending one and the tree the pending one is: `HEAD`'s commit when the
+/// tree was clean before and after both evaluations, else `None`. Or why they cannot be
+/// compared.
+pub type AccessAnswer = Result<(AccessConfig, AccessConfig, Option<String>), String>;
 
 /// What the comparison runs with.
 #[derive(Debug, Clone)]
@@ -38,10 +50,52 @@ pub struct AccessParams<'a> {
     pub git: &'a OsStr,
     /// One budget for the commit lookup and both evaluations.
     pub timeout: Duration,
+    /// `eval.max_memory_mb`: each evaluation's address space, where it can be limited (Linux).
+    pub max_memory_mib: u32,
 }
 
 fn clip(text: &str) -> String {
-    sanitize_line(text).chars().take(WHY_CHARS).collect()
+    let line = sanitize_line(text);
+    let mut cut: String = line.chars().take(WHY_CHARS).collect();
+    if cut.len() < line.len() {
+        cut.pop();
+        cut.push('…');
+    }
+    cut
+}
+
+/// What `nix` said went wrong: its `error:` lines alone. The lines around them quote the source,
+/// which can hold a secret, and so can a value quoted in the message.
+fn error_lines(stderr: &str) -> Option<String> {
+    let said: Vec<String> = stderr
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("error:"))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            l.split('"')
+                .enumerate()
+                .map(|(i, part)| if i % 2 == 1 { "…" } else { part })
+                .collect::<Vec<_>>()
+                .join("\"")
+        })
+        .collect();
+    let last = said.get(said.len().saturating_sub(2)..)?;
+    (!last.is_empty()).then(|| last.join("; "))
+}
+
+/// Whether `nix` failed for wanting something from the network.
+fn wanted_the_network(stderr: &str) -> bool {
+    [
+        "unable to download",
+        "Failed to fetch git repository",
+        "transport 'http' not allowed",
+        "transport 'https' not allowed",
+        "transport 'ssh' not allowed",
+        "transport 'git' not allowed",
+    ]
+    .iter()
+    .any(|m| stderr.contains(m))
 }
 
 /// The exact argv (after the program) of one side's evaluation.
@@ -51,6 +105,13 @@ pub fn eval_argv(installable: &str) -> Vec<String> {
         "eval".to_owned(),
         "--json".to_owned(),
         "--offline".to_owned(),
+        // The dead proxy answers at once; do not try it again and again.
+        "--download-attempts".to_owned(),
+        "1".to_owned(),
+        "--max-jobs".to_owned(),
+        "0".to_owned(),
+        "--builders".to_owned(),
+        String::new(),
         "--no-write-lock-file".to_owned(),
         "--apply".to_owned(),
         nix_apply(),
@@ -64,6 +125,33 @@ fn at_commit(flake: &FlakeRef, commit: &DeployedCommit) -> String {
     let reference = flake.shallow_safe();
     let joiner = if reference.contains('?') { '&' } else { '?' };
     format!("{reference}{joiner}rev={}", commit.id())
+}
+
+/// `HEAD`'s commit when no tracked file has changes: then the worktree, which the pending side
+/// is evaluated from, is that commit.
+async fn clean_head(
+    git: &GitParams<'_>,
+    dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, Cancelled> {
+    let status = ["--no-optional-locks", "status", "--porcelain", "-uno"];
+    match git_offline(git, dir, &status, 4096, cancel).await? {
+        Ok(out) if out.is_empty() => {}
+        _ => return Ok(None),
+    }
+    let head = git_offline(git, dir, &["rev-parse", "HEAD"], 4096, cancel).await?;
+    Ok(head.ok().map(|out| lossy(&out).trim_end().to_owned()))
+}
+
+/// The address space one evaluation may have, or this process's own hard limit when that is
+/// lower (it cannot be raised). `None` where no limit can be set.
+fn memory_limit(mib: u32) -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let wanted = u64::from(mib.max(1)) << 20;
+    let hard = rustix::process::getrlimit(rustix::process::Resource::As).maximum;
+    Some(hard.map_or(wanted, |hard| wanted.min(hard)))
 }
 
 fn installable(reference: &str, machine: &str) -> String {
@@ -112,15 +200,25 @@ pub async fn access(
         }
         Err(e) => return Ok(Err(clip(&e.into_message()))),
     }
+    let before = clean_head(&git, &dir, cancel).await?;
     let old = installable(&at_commit(flake, commit), machine);
     let new = installable(flake.as_str(), machine);
     let old = match side(params, "deployed", &old, deadline, cancel).await? {
         Ok(c) => c,
         Err(why) => return Ok(Err(why)),
     };
-    Ok(side(params, "pending", &new, deadline, cancel)
-        .await?
-        .map(|new| (old, new)))
+    let new = match side(params, "pending", &new, deadline, cancel).await? {
+        Ok(c) => c,
+        Err(why) => return Ok(Err(why)),
+    };
+    for (which, config) in [("deployed", &old), ("pending", &new)] {
+        if let Some(why) = config.cannot() {
+            return Ok(Err(format!("the {which} configuration: {why}")));
+        }
+    }
+    let after = clean_head(&git, &dir, cancel).await?;
+    let tree = before.filter(|b| after.as_ref() == Some(b));
+    Ok(Ok((old, new, tree)))
 }
 
 async fn side(
@@ -136,10 +234,16 @@ async fn side(
         Err(e) => return Ok(Err(clip(&spawn_error(&what, params.nix, &e)))),
     };
     cmd.args(eval_argv(installable));
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    for name in ["http_proxy", "https_proxy", "ftp_proxy", "all_proxy"] {
+        cmd.env(name, DEAD_PROXY)
+            .env(name.to_ascii_uppercase(), DEAD_PROXY);
+    }
+    cmd.env_remove("NO_PROXY").env_remove("no_proxy");
     let limits = Limits {
         stdout: STDOUT_CAP,
         stderr: STDERR_CAP,
-        memory: None,
+        memory: memory_limit(params.max_memory_mib),
     };
     let ran = match run(cmd, None, OnExit::KillGroup, limits, deadline, cancel).await {
         Ok(r) => r,
@@ -147,7 +251,13 @@ async fn side(
     };
     let failed = |how: String| {
         let stderr = lossy(&ran.stderr);
-        Err(clip(&reason(&stderr).map_or_else(
+        if wanted_the_network(&stderr) {
+            return Err(format!(
+                "an input of the {which} configuration is no longer in the store, \
+                 and auspex does not fetch"
+            ));
+        }
+        Err(clip(&error_lines(&stderr).map_or_else(
             || format!("{what} {how}"),
             |r| format!("{what} {how}: {r}"),
         )))

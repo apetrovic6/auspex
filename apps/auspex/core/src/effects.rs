@@ -631,7 +631,7 @@ pub struct AccessRequest {
 }
 
 impl Operation for AccessRequest {
-    type Output = Result<(AccessConfig, AccessConfig), String>;
+    type Output = Result<(AccessConfig, AccessConfig, Option<String>), String>;
 }
 
 /// What an action does to a machine.
@@ -1186,8 +1186,9 @@ pub enum Effect {
     Deployed(DeployedNote),
     /// [`VarsRequest`]: a machine's vars generators and their status.
     Vars(VarsRequest),
-    /// [`PreflightRequest`]: the checks before an update.
+    /// [`AccessRequest`]: the option diff of one machine.
     Access(AccessRequest),
+    /// [`PreflightRequest`]: the checks before an update.
     Preflight(PreflightRequest),
     /// [`CancelRequest`].
     Cancel(CancelRequest),

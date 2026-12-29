@@ -13,17 +13,17 @@
 │ ✓    mechanicus-for│update cypramundi to 8jx7iv6h                                               │                    │
 │ ✓    phobos        │nixos-system-cypramundi-25.11.20261101.6a2f1c0? it is marked public: type   │                    │
 │ ↑◆   sol           │cypramundi, then Enter. Esc cancels                                         │                    │
-│ ✓⚠   terra         │                                                                            │EAD; deployed with  │
-│ ✓    titan         │> y▏                                                                        │                    │
+│ ✓⚠   terra         │                                                                            │EAD; 4 touch files  │
+│ ✓    titan         │> y▏                                                                        │h uncommitted       │
 │ ✗    triton        │that is not cypramundi                                                      │                    │
-│ !    vulcan        │                                                                            │GiB free            │
-│                    │Enter confirms the exact name; Esc cancels                                  │                    │
+│ !    vulcan        │                                                                            │                    │
+│                    │Enter confirms the exact name; Esc cancels                                  │GiB free            │
 │                    └────────────────────────────────────────────────────────────────────────────┘                    │
+│                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      not cached: the binary cache does not have the pending│
 │                                                    ││          closure, so there is no preview until it is built and │
 │                                                    ││          pushed                                                │
-│                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna

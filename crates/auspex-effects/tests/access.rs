@@ -6,8 +6,11 @@
 mod common;
 
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use auspex_domain::access::{Login, OPTIONS, State, compare, view_lines};
@@ -19,11 +22,18 @@ use common::{PATIENT, Tools, find_on_path, still_alive_after_wait, tempdir, tool
 
 const ID: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// Every option absent.
+/// Every option absent but the one every NixOS has.
 fn nothing() -> String {
     let entries: Vec<String> = OPTIONS
         .iter()
-        .map(|(n, _)| format!("\"{n}\":{{\"absent\":true}}"))
+        .map(|(n, _)| {
+            let value = if *n == "services.openssh.enable" {
+                "\"v\":true"
+            } else {
+                "\"absent\":true"
+            };
+            format!("\"{n}\":{{{value}}}")
+        })
         .collect();
     format!("{{{}}}", entries.join(","))
 }
@@ -61,7 +71,9 @@ fn fakes(t: &Tools, git_body: &str, nix_body: &str) -> Fakes {
     }
 }
 
-const HAS_IT: &str = "echo 0123456789abcdef0123456789abcdef01234567";
+/// Has [`ID`], which is also `HEAD`, with a clean tree.
+const HAS_IT: &str =
+    "case \"$*\" in *status*) ;; *) echo 0123456789abcdef0123456789abcdef01234567 ;; esac";
 
 async fn ask_with(
     f: &Fakes,
@@ -74,6 +86,7 @@ async fn ask_with(
         nix: f.nix.as_os_str(),
         git: f.git.as_os_str(),
         timeout,
+        max_memory_mib: 4096,
     };
     let commit = DeployedCommit::parse(commit).unwrap();
     access(&params, &f.flake, machine, &commit, cancel).await
@@ -102,7 +115,8 @@ async fn one_offline_eval_per_side_at_the_commit_and_as_the_fleet_is() {
         assert_eq!(argv.lines().filter(|l| *l == flag).count(), 2, "{flag}");
     }
     let git = fs::read_to_string(f.dir.path().join("git-argv")).unwrap();
-    assert_eq!(git.lines().count(), 1, "{git}");
+    // The commit, then the tree before and after the two evaluations.
+    assert_eq!(git.lines().count(), 5, "{git}");
     assert!(git.contains("rev-parse --verify"), "{git}");
     assert!(!git.contains("fetch"), "{git}");
 }
@@ -252,7 +266,7 @@ fn flake(ssh_port: u16) -> String {
           hashedPassword = "{SECRET}"; password = "{SECRET}";
           openssh.authorizedKeys = {{
             keys = [ "ssh-ed25519 AAAA me" "{SECRET}" ];
-            keyFiles = [ (throw "a key file must not be read") ];
+            keyFiles = [ ./key.pub ];
           }};
         }};
         users.users.nobody = {{ }};
@@ -283,18 +297,21 @@ async fn real_nix_selects_by_name_and_reads_the_deployed_commit() {
     let repo = tempdir();
     git(repo.path(), &["init", "-q", "-b", "main"]);
     fs::write(repo.path().join("flake.nix"), flake(22)).unwrap();
-    git(repo.path(), &["add", "flake.nix"]);
+    fs::write(repo.path().join("key.pub"), format!("{SECRET} one\n")).unwrap();
+    git(repo.path(), &["add", "flake.nix", "key.pub"]);
     git(repo.path(), &["commit", "-q", "-m", "deployed"]);
     let deployed = git(repo.path(), &["rev-parse", "HEAD"]);
     fs::write(repo.path().join("flake.nix"), flake(2222)).unwrap();
+    fs::write(repo.path().join("key.pub"), format!("{SECRET} two\n")).unwrap();
     git(repo.path(), &["commit", "-q", "-am", "pending"]);
 
     let params = AccessParams {
         nix: "nix".as_ref(),
         git: "git".as_ref(),
         timeout: Duration::from_secs(600),
+        max_memory_mib: 4096,
     };
-    let (old, new) = access(
+    let (old, new, tree) = access(
         &params,
         &FlakeRef::new(repo.path().to_str().unwrap()).unwrap(),
         "box",
@@ -314,10 +331,222 @@ async fn real_nix_selects_by_name_and_reads_the_deployed_commit() {
     );
     assert_eq!(diff.unreadable, ["services.tailscale.enable"], "{diff:?}");
     assert_eq!(diff.lockouts, ["ssh ports 22 → 2222"], "{diff:?}");
+    // The key file is in the flake, so it was read and digested: its change shows.
+    assert_eq!(diff.warnings, ["1 of root's 3 authorised keys removed"]);
+    assert_eq!(tree.as_deref().map(str::len), Some(40), "a clean tree");
     let everything = format!("{old:?} {new:?} {:?}", view_lines(State::Compared(&diff)));
     assert!(!everything.contains(SECRET), "{everything}");
     assert!(
         everything.contains("unrecognised key entry"),
         "{everything}"
     );
+}
+
+#[tokio::test]
+async fn nix_runs_with_no_way_to_the_network_and_under_the_memory_limit() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let f = fakes(
+        &t,
+        HAS_IT,
+        "export -p > '@dir@/env'; ulimit -v > '@dir@/limit'; @cat@ '@dir@/answer'",
+    );
+    ask(&f, ID).await.unwrap();
+    // `sh` may quote either way.
+    let env = fs::read_to_string(f.dir.path().join("env"))
+        .unwrap()
+        .replace('"', "'");
+    assert!(env.contains("GIT_ALLOW_PROTOCOL='file'"), "{env}");
+    for name in ["http_proxy", "https_proxy", "ftp_proxy", "all_proxy"] {
+        for name in [name.to_owned(), name.to_ascii_uppercase()] {
+            assert!(
+                env.contains(&format!("{name}='http://127.0.0.1:1'")),
+                "{name}: {env}"
+            );
+        }
+    }
+    assert!(!env.to_ascii_lowercase().contains("no_proxy"), "{env}");
+    if cfg!(target_os = "linux") {
+        let limit = fs::read_to_string(f.dir.path().join("limit")).unwrap();
+        assert_eq!(limit.trim(), (4096 * 1024).to_string());
+    }
+    let argv = fs::read_to_string(f.dir.path().join("nix-argv")).unwrap();
+    assert!(argv.contains("--max-jobs\n0\n--builders\n\n"), "{argv}");
+}
+
+/// `nix` quotes the source around an error, and values inside its message.
+#[tokio::test]
+async fn a_reason_is_the_error_lines_alone() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let f = fakes(
+        &t,
+        HAS_IT,
+        "@cat@ >&2 <<'EOF'\nerror:\n       … while evaluating\n            1| key = \"SOURCE-SECRET\";\n       error: expected a set but found a string: \"VALUE-SECRET\"\n            2| SOURCE-SECRET\nEOF\nexit 1",
+    );
+    let why = ask(&f, ID).await.unwrap_err();
+    assert!(!why.contains("SECRET"), "{why}");
+    assert!(
+        why.ends_with("expected a set but found a string: \"…\""),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn an_input_that_would_be_fetched_is_said_to_be_gone() {
+    let Some(t) = tools(&[]) else { return };
+    let f = fakes(
+        &t,
+        HAS_IT,
+        "echo \"error: unable to download 'http://example.invalid/y'\" >&2; exit 1",
+    );
+    let why = ask(&f, ID).await.unwrap_err();
+    assert!(
+        why.contains("an input of the deployed configuration is no longer in the store"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_names_its_tree_only_when_that_was_clean_and_did_not_move() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let tree = async |git: &str| {
+        let f = fakes(&t, git, "@cat@ '@dir@/answer'");
+        ask(&f, ID).await.unwrap().2
+    };
+    assert_eq!(tree(HAS_IT).await.as_deref(), Some(ID));
+    let dirty = format!("case \"$*\" in *status*) echo ' M flake.nix' ;; *) echo {ID} ;; esac");
+    assert_eq!(tree(&dirty).await, None);
+    // `HEAD` is another commit the second time it is read.
+    let moving = format!(
+        "case \"$*\" in *status*) ;; *'rev-parse HEAD'*) \
+         if [ -e '@dir@/seen' ]; then echo moved; else echo {ID}; : > '@dir@/seen'; fi ;; \
+         *) echo {ID} ;; esac"
+    );
+    assert_eq!(tree(&moving).await, None);
+}
+
+#[tokio::test]
+async fn gits_answer_has_to_be_the_commit_asked_about() {
+    let Some(t) = tools(&[]) else { return };
+    let f = fakes(
+        &t,
+        "echo ffffffffffffffffffffffffffffffffffffffff",
+        "exit 0",
+    );
+    let why = ask(&f, ID).await.unwrap_err();
+    assert!(why.contains("not in the local fleet checkout"), "{why}");
+    assert!(!f.dir.path().join("nix-argv").exists());
+}
+
+#[tokio::test]
+async fn both_sides_run_under_one_time_budget() {
+    let Some(t) = tools(&["cat", "sleep"]) else {
+        return;
+    };
+    let f = fakes(&t, HAS_IT, "@sleep@ 4; @cat@ '@dir@/answer'");
+    let why = ask_with(
+        &f,
+        "box",
+        ID,
+        Duration::from_secs(6),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(why.contains("pending configuration timed out"), "{why}");
+}
+
+/// A configuration the option names do not fit is not a configuration with no change.
+#[tokio::test]
+async fn a_side_without_the_ssh_option_cannot_be_compared() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let f = fakes(&t, HAS_IT, "@cat@ '@dir@/answer'");
+    let none = nothing().replace("\"v\":true", "\"absent\":true");
+    fs::write(f.dir.path().join("answer"), none).unwrap();
+    let why = ask(&f, ID).await.unwrap_err();
+    assert!(why.contains("defines no services.openssh.enable"), "{why}");
+}
+
+/// The real `nix`, a flake input that is in no store, and a server on the loopback that counts
+/// who calls: nobody may.
+#[tokio::test]
+async fn real_nix_makes_no_request_for_an_input_that_is_not_in_the_store() {
+    for tool in ["nix", "git"] {
+        if find_on_path(tool).is_none() {
+            eprintln!("SKIPPED: {tool} is not on PATH (as inside the ci-pure sandbox)");
+            return;
+        }
+    }
+    let Ok(server) = TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("SKIPPED: no loopback here");
+        return;
+    };
+    let port = server.local_addr().unwrap().port();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let url = |path: &str| format!("http://127.0.0.1:{port}/{path}");
+    let git_input = url("x.git");
+    let tarball = url("y.tar.gz");
+    let inputs = [
+        (
+            format!("git+{git_input}"),
+            format!(
+                r#""type":"git","url":"{git_input}","ref":"refs/heads/main","rev":"{ID}","revCount":1"#
+            ),
+            format!(r#""type":"git","url":"{git_input}""#),
+        ),
+        (
+            tarball.clone(),
+            format!(r#""type":"tarball","url":"{tarball}""#),
+            format!(r#""type":"tarball","url":"{tarball}""#),
+        ),
+    ];
+    for (input, locked, original) in inputs {
+        let repo = tempdir();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        let flake = format!(
+            r#"{{
+  inputs.dep = {{ url = "{input}"; flake = false; }};
+  outputs = {{ self, dep }}: {{
+    nixosConfigurations.box = {{
+      config.services.openssh.enable = builtins.pathExists "${{dep}}/x";
+      options.services.openssh.enable = 1;
+    }};
+  }};
+}}
+"#
+        );
+        let lock = format!(
+            r#"{{"nodes":{{"dep":{{"flake":false,"locked":{{"lastModified":1,"narHash":"sha256-{port:0>43}=",{locked}}},"original":{{{original}}}}},"root":{{"inputs":{{"dep":"dep"}}}}}},"root":"root","version":7}}"#
+        );
+        fs::write(repo.path().join("flake.nix"), flake).unwrap();
+        fs::write(repo.path().join("flake.lock"), lock).unwrap();
+        git(repo.path(), &["add", "flake.nix", "flake.lock"]);
+        git(repo.path(), &["commit", "-q", "-m", "deployed"]);
+        let deployed = git(repo.path(), &["rev-parse", "HEAD"]);
+        let params = AccessParams {
+            nix: "nix".as_ref(),
+            git: "git".as_ref(),
+            timeout: Duration::from_secs(600),
+            max_memory_mib: 4096,
+        };
+        let why = access(
+            &params,
+            &FlakeRef::new(repo.path().to_str().unwrap()).unwrap(),
+            "box",
+            &DeployedCommit::parse(&deployed).unwrap(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{input}: {why}");
+        assert!(why.contains("no longer in the store"), "{input}: {why}");
+    }
 }

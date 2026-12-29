@@ -291,6 +291,7 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
                 .iter()
                 .map(|n| AccessLine {
                     text: n.text.clone(),
+                    lockout: n.lockout,
                     alarm: n.lockout && public,
                 })
                 .collect()
@@ -913,6 +914,8 @@ fn preflight_answered(
         model.view.notice = Some(note);
         return command;
     }
+    // The look at the tree says which cached comparisons are still about this tree.
+    super::access::seen_tree(model, super::access::identity(&answer.tree));
     let review = review(model, &machine, &answer);
     let typed = (review.refusals.is_empty() && review.typed_confirmation).then(Typed::default);
     // The option diff is asked for as the dialog opens, and shown as being checked until it
@@ -1216,6 +1219,12 @@ pub(super) struct Asked {
     /// they were still out.
     access: Vec<Notice>,
     early: bool,
+}
+
+impl Asked {
+    pub(super) fn machine(&self) -> &str {
+        &self.machine
+    }
 }
 
 /// `s` on the selected machine: the operator's own ssh session, with the terminal.

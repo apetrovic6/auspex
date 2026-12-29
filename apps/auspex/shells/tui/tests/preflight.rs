@@ -697,3 +697,52 @@ async fn with_one_spare_line_the_count_line_is_drawn_without_the_blank() {
     }
     assert!(seen, "some height leaves exactly one spare line");
 }
+
+/// Two lockout risks in a pane too short for both: the first is cut, not dropped, the second
+/// is counted as a lockout, and on a public machine they are red.
+#[tokio::test(start_paused = true)]
+async fn a_lockout_risk_is_never_dropped_for_room_and_is_red_on_a_public_machine() {
+    let shell = settled_demo().await;
+    let lockout = |text: &str| auspex_core::AccessLine {
+        text: text.to_owned(),
+        lockout: true,
+        alarm: true,
+    };
+    let mut confirm = question(ConfirmKind::UpdateTyped, true);
+    confirm.access = vec![
+        lockout(
+            "lockout risk: the network changes: interfaces, defaultGateway, defaultGateway6, \
+             useDHCP, networkmanager.enable, network.networks, network.netdevs",
+        ),
+        lockout("lockout risk: ssh ports 22 → 2222"),
+    ];
+    let view = view_asking(&shell, confirm);
+    for height in [24, 20] {
+        let (frame, whole) = drawn(&view, 40, height).await;
+        assert!(whole, "{frame}");
+        assert!(
+            frame.contains("warning: lockout risk"),
+            "{height}:\n{frame}"
+        );
+        assert!(frame.contains("> cypra"), "{frame}");
+    }
+    // One row left: it counts them, as lockouts.
+    let (frame, _) = drawn(&view, 40, 16).await;
+    assert!(frame.contains("2 lockout risk"), "{frame}");
+
+    let (mut ui, km) = (Ui::default(), Keymap::defaults());
+    let buffer = common::draw(&view, &mut ui, &km, &[], shell.output(), 120, 40);
+    let red = auspex_tui::theme::Theme::Ansi
+        .style(auspex_tui::theme::Role::Error)
+        .fg;
+    let cell = (0..40)
+        .flat_map(|y| (0..110).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            (0..7u16)
+                .map(|i| buffer[(x + i, y)].symbol())
+                .collect::<String>()
+                == "warning"
+        })
+        .expect("the warning is drawn");
+    assert_eq!(Some(buffer[cell].fg), red);
+}

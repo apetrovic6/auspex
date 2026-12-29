@@ -413,6 +413,8 @@ pub struct AccessView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessLine {
     pub text: String,
+    /// It is a lockout-class change.
+    pub lockout: bool,
     /// A lockout-class change on a public machine: shown in red.
     pub alarm: bool,
 }

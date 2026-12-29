@@ -135,33 +135,43 @@ and the checks run again for the new one.
 
 ### Could this update lock you out?
 
-For a NixOS machine auspex compares the option values that matter for getting back in,
-between the commit the machine runs and the fleet as it is now: `services.openssh`, the
-firewall and nftables, the interfaces, gateways and networkd, authorised keys and
-`users.mutableUsers`, tailscale and WireGuard. The list is one constant,
-`auspex_domain::access::OPTIONS`. It is an allow list: only the named fields leave nix, so no
-private, preshared or password value and no key file is read; hand-written firewall rules are
-a length and a digest, an authorised key is its type, comment and short fingerprint.
+For a NixOS machine auspex compares the options that matter for getting back in, between the
+commit the machine runs and the fleet as it is now: sshd, the firewall and nftables, the
+network (interfaces, routes, gateways, networkd), authorised keys, and tailscale, zerotier and
+WireGuard. The list is `auspex_domain::access::OPTIONS`.
 
-The update dialog asks for the comparison as it opens and says `checking` until it is in. A
-**lockout-class** change (ssh off, the port you log in on or another sshd port closed, new
-listen addresses, your login user's last key removed, password login off with no key, the
-login user refused, the firewall turned on without the ssh port, a changed interface or
-gateway, a VPN removed, hand-written rules changed) is named in the dialog, red on a public
-machine, and makes the machine's name necessary where `y` was enough. It never makes anything
-easier. "Cannot compare" (a dirty or unknown deployed commit, one the local repository does
-not have, a failed evaluation, nix-darwin) is a warning, never "no change"; an option that
-throws is named and the rest are still compared. Confirming before the answer is in asks once
-more, and the next confirmation goes ahead without it. `d` shows every changed option under
-`access`. `U` evaluates nothing for this: it leaves a machine already found lockout-class to
-`u`, and says how many machines were not compared.
+Only the named fields leave nix. No private key, preshared key or password is selected.
+Firewall rules and sshd's `extraConfig` leave as lengths and digests. A key file in the store is
+read by nix and leaves as a digest of its contents. No digest is shown.
 
-It costs one `git rev-parse` and two `nix eval --json --offline` runs, under
-`timeouts.diff`, only when the dialog or `d` asks; answers are kept by machine, deployed
-commit and pending system until auspex exits. Nothing is fetched by git. `--json` does not
-carry it. Limits: the login user and port are the target's (else `root` and 22; `~/.ssh/config`
-is not read); firewall reachability is judged from the options, not from custom rules; a
-fleet that uses git submodules is evaluated at the deployed commit without them.
+The dialog asks as it opens and says `checking` until the answer is in. A **lockout-class**
+change makes you type the machine's name, and is red on a public machine:
+
+- ssh off, or an sshd port or your login port closed or narrowed
+- none of your login user's old keys kept, or password login off with no key
+- your user refused, or auspex cannot tell (`extraConfig`, `AuthenticationMethods`, a
+  pattern in `AllowUsers`, where keys are looked for)
+- a changed interface, route or gateway, or a VPN removed
+- firewall rules changed in more than added accept rules
+
+It never makes anything easier. Some keys removed, or accept rules added, are warnings. "Cannot
+compare" is a warning too, never "no change". An option that throws, or a key file that cannot
+be read, is named as not compared. A type error that nix cannot catch fails the whole side.
+
+A `y` before the answer asks once more, and the next one goes ahead without it. `d` shows every
+change under `access`. `U` evaluates nothing: it skips a machine already found lockout-class and
+says how many machines were not compared.
+
+It costs two `nix eval` runs, only when the dialog or `d` asks, under `timeouts.diff` and
+`eval.max_memory_mb`. Answers from a clean tree are reused while the tree is unchanged.
+
+**No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
+not there, and nix may build nothing. An input that is not in the store is "cannot compare".
+
+Limits: the login user and port are the target's, else `root` and 22 (`~/.ssh/config` is not
+read). Firewall reachability is judged from the options, not from custom rules. Submodules are
+left out at the deployed commit. A key moved into or out of a key file counts as removed.
+`--json` does not carry the comparison.
 
 The status bar names the running action and, at the end, how it ended. A deploy that fails at
 ssh says so, and what to change (`nixos-rebuild` strips `SSH_AUTH_SOCK`; an agent with many keys

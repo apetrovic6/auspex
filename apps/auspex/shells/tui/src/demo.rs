@@ -803,25 +803,29 @@ impl Demo {
         Ok(Ok(scripted_vars(&op.machine)))
     }
 
-    /// Scripted entries for the machine with a failed unit (cerberus).
-    /// The option diff: luna's update moves ssh's port, sol's changes a name server, and
-    /// no other machine's commit is here (cypramundi's is dirty, which the core says itself).
+    /// The option diff: sol's update moves ssh's port, luna's changes a name server and the
+    /// others change nothing (cypramundi's deployed commit is dirty, which the core says itself).
     pub(crate) async fn access(
         &self,
         op: &AccessRequest,
         cancel: &CancellationToken,
     ) -> Result<AccessAnswer, Cancelled> {
         after(600, cancel).await?;
-        // sol has the lockout change, luna one that only shows, the rest none. cypramundi
-        // cannot be compared (deployed from a dirty tree) and is never asked for.
         let (port, server) = match op.machine.as_str() {
             "sol" => (2222, "9.9.9.9"),
             "luna" => (22, "1.1.1.1"),
             _ => (22, "9.9.9.9"),
         };
-        Ok(access_config(22, "9.9.9.9").and_then(|old| Ok((old, access_config(port, server)?))))
+        Ok(access_config(22, "9.9.9.9").and_then(|old| {
+            Ok((
+                old,
+                access_config(port, server)?,
+                Some(DEMO_HEAD.to_owned()),
+            ))
+        }))
     }
 
+    /// Scripted entries for the machine with a failed unit (cerberus).
     pub(crate) async fn journal(
         &self,
         op: &JournalRequest,
