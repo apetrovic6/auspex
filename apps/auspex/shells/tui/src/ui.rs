@@ -17,6 +17,7 @@ use auspex_core::{
     JournalView, Mode, Phase, SourceStatus, ViewModel,
 };
 use auspex_domain::alerts::Alert;
+use auspex_domain::behind::{self, DeployedCommit};
 use auspex_domain::fleet::{Lint, TargetSource};
 use auspex_domain::observe::{HealthSource, StorePath};
 use auspex_domain::report::MachineReport;
@@ -423,6 +424,31 @@ pub struct PanelSources {
     pub alerts: bool,
 }
 
+/// How much of a commit id the panel shows; `--json` has all of it.
+const SHORT_COMMIT: usize = 12;
+
+/// The deployed commit and how far behind `HEAD` it is, in one row.
+fn revision_text(m: &MachineReport) -> String {
+    let Some(revision) = m.deployed_revision.as_deref() else {
+        return m
+            .commits_behind_unknown
+            .clone()
+            .unwrap_or_else(|| "not set".to_owned());
+    };
+    let shown = DeployedCommit::parse(revision).map_or_else(
+        || revision.to_owned(),
+        |commit| commit.id()[..SHORT_COMMIT].to_owned(),
+    );
+    match behind::describe(
+        Some(revision),
+        m.commits_behind.as_ref(),
+        m.commits_behind_unknown.as_deref(),
+    ) {
+        Some(text) => format!("{shown} · {text}"),
+        None => shown,
+    }
+}
+
 /// The detail panel's lines for one machine: label, value, and an optional source.
 #[must_use]
 #[expect(
@@ -525,12 +551,6 @@ pub fn detail_lines(
             .as_deref()
             .map_or_else(|| "—".to_owned(), short_path),
     ));
-    out.push((
-        "revision",
-        m.deployed_revision
-            .clone()
-            .unwrap_or_else(|| "not set".to_owned()),
-    ));
     if let Some(state) = &m.system_state {
         out.push(("systemd", state.clone()));
     }
@@ -553,6 +573,8 @@ pub fn detail_lines(
             },
         ));
     }
+    // After what is wrong now: the panel does not scroll, and this row can wrap.
+    out.push(("revision", revision_text(m)));
     let h = &m.health;
     out.push((
         "uptime",
@@ -637,8 +659,8 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
         ))
         .border_style(theme.style(Role::Dim));
     let inner = block.inner(area);
-    frame.render_widget(block, area);
     let Some(m) = m else {
+        frame.render_widget(block, area);
         return;
     };
     let width = usize::from(inner.width);
@@ -657,6 +679,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
     }
     lines.push(Line::from(badges));
     let room = usize::from(inner.height);
+    let mut more = false;
     let diff_key = ctx.keymap.keys_for(Action::Diff).into_iter().next();
     for (label, value) in detail_lines(
         m,
@@ -669,6 +692,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
         value_cells,
     ) {
         if lines.len() >= room {
+            more = true;
             break; // nothing below the panel is drawn, so nothing below it is wrapped
         }
         // Values wrap onto continuation lines under themselves, never under the labels.
@@ -683,6 +707,13 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
             ]));
         }
     }
+    // The panel does not scroll, so it says when a taller window would show more.
+    let block = if more || lines.len() > room {
+        block.title_bottom(Span::styled(" … more ", theme.style(Role::Dim)))
+    } else {
+        block
+    };
+    frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

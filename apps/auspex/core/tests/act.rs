@@ -565,6 +565,43 @@ fn after_an_update_that_machine_is_probed_and_evaluated_again_and_no_other() {
 }
 
 #[test]
+fn after_an_update_the_commits_behind_are_counted_again() {
+    let mut s = settled(config());
+    act_on(&mut s);
+    let revision = |c: char| format!("configuration_revision={}\n", c.to_string().repeat(40));
+    // As if `luna` had been probed with a revision, its count still out.
+    s.send(Event::Refresh);
+    let mut list = s.take_inventory();
+    s.resolve(&mut list, Ok(inventory(THREE)));
+    let mut eval = s.take_eval();
+    for m in ["luna", "sol", "terra"] {
+        s.probe(m, observed(&old(m), &revision('a')));
+        s.eval_item(&mut eval, m, evaluated(m, &new(m)));
+    }
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    for mut r in std::mem::take(&mut s.prometheus) {
+        s.resolve(&mut r, Ok(std::collections::BTreeMap::new()));
+    }
+    for mut r in std::mem::take(&mut s.caches) {
+        s.resolve(&mut r, auspex_domain::status::NarCache::NotCached);
+    }
+    for mut r in std::mem::take(&mut s.resolves) {
+        s.resolve(&mut r, std::collections::BTreeMap::new());
+    }
+    let first = s.behinds.iter().position(|r| r.operation.machine == "luna");
+    let stale = s.behinds.remove(first.unwrap());
+    let mut req = update(&mut s);
+    s.resolve(&mut req, end(ActionResult::Succeeded, Some(0)));
+    assert!(s.cancels.contains(&stale.operation.id), "{:?}", s.cancels);
+    assert_eq!(s.row("luna").commits_behind_unknown, None);
+
+    s.behinds.clear();
+    s.probe("luna", observed(&new("luna"), &revision('b')));
+    assert_eq!(s.behinds.len(), 1);
+    assert_eq!(s.behinds[0].operation.commit.id(), "b".repeat(40));
+}
+
+#[test]
 fn a_failed_update_refreshes_the_machine_too() {
     let mut s = settled(config());
     act_on(&mut s);

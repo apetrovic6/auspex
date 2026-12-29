@@ -17,6 +17,7 @@
 //!
 //! - [`act`]: how an action ended: its short summary and the plain words for an ssh failure.
 //! - [`alerts`]: firing Alertmanager alerts and which machine each is about.
+//! - [`behind`]: how many commits a deployed revision is behind the fleet repository's `HEAD`.
 //! - [`ci`]: the CI badge for the fleet's current commit: the forge's combined status, the
 //!   `origin` remote's repository, and when not to ask.
 //! - [`journal`]: a failed unit's name, the script that reads its journal, and what it printed.
@@ -38,6 +39,7 @@
 
 pub mod act;
 pub mod alerts;
+pub mod behind;
 pub mod ci;
 pub mod closure;
 pub mod diff;

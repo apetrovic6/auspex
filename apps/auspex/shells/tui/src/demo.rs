@@ -16,16 +16,17 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use auspex_core::effects::{
-    AlertsAnswer, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest,
+    AlertsAnswer, BehindRequest, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest,
     InventoryAnswer, JournalAnswer, JournalRequest, PendingClosureRequest, PreflightAnswer,
     ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
 };
 use auspex_core::{AlertmanagerConfig, Config, DiffConfig, FreezeConfig, PrometheusConfig};
 use auspex_domain::alerts::{Alert, FiredAlert};
+use auspex_domain::behind::{BehindAnswer, BehindUnknown, CommitsBehind};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::{EvalFailure, EvalOutcome, EvalSuccess};
 use auspex_domain::fleet::parse_inventory;
@@ -116,6 +117,9 @@ struct Script {
     /// Has a Prometheus sample.
     prometheus: bool,
 }
+
+/// The commit the demo's NixOS machines say they were deployed from.
+const REVISION: &str = "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40";
 
 const fn m(name: &'static str, probe: Probe, probe_ms: u64, eval_ms: u64) -> Script {
     Script {
@@ -301,7 +305,8 @@ fn probe_text(s: &Script) -> ProbeOutcome {
     let revision = if matches!(s.probe, Probe::NotInstalled) {
         String::new()
     } else {
-        "6a2f1c0e9d".to_owned()
+        let dirty = if s.name == "cypramundi" { "-dirty" } else { "" };
+        format!("{REVISION}{dirty}")
     };
     parse_probe(
         &format!(
@@ -477,6 +482,8 @@ pub struct Demo {
     pub end_without_finished: bool,
     /// Alertmanager never answers; set when the request is cancelled.
     pub hang_alerts: Option<Arc<AtomicBool>>,
+    /// Counts of commits behind never answer, as with a hung `git`; counts those started.
+    pub hang_behind: Option<Arc<AtomicUsize>>,
     /// Run `u` and `b` for real, with these adapters (fake `clan` and `nix` programs), over the
     /// scripted fleet. `None`: actions are scripted too and touch nothing.
     pub real_actions: Option<Box<crate::backend::Real>>,
@@ -635,6 +642,35 @@ impl Demo {
         Ok(match script(&op.machine) {
             Some(s) if s.cached => NarCache::Cached,
             _ => NarCache::NotCached,
+        })
+    }
+
+    /// One of each answer the panel can give: up to date for most, a few behind, a diverged
+    /// one and one whose commit this checkout does not have.
+    pub(crate) async fn commits_behind(
+        &self,
+        op: &BehindRequest,
+        cancel: &CancellationToken,
+    ) -> Result<BehindAnswer, Cancelled> {
+        if let Some(started) = &self.hang_behind {
+            started.fetch_add(1, Ordering::SeqCst);
+            cancel.cancelled().await;
+            return Err(Cancelled);
+        }
+        after(100, cancel).await?;
+        let counts = |behind, not_in_head| {
+            Ok(CommitsBehind {
+                behind,
+                not_in_head,
+                dirty: op.commit.dirty(),
+            })
+        };
+        Ok(match op.machine.as_str() {
+            "cypramundi" => counts(12, 0),
+            "luna" => counts(3, 0),
+            "sol" => counts(1, 2),
+            "callisto" => Err(BehindUnknown::NotInCheckout),
+            _ => counts(0, 0),
         })
     }
 

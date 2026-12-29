@@ -10,7 +10,7 @@
 │ ✓    io            │in parallel, at most 2 at a time: luna, sol                                 │                    │
 │ ↑◆   luna          │at most 2 machines updating at once: 2 of the machines in parallel          │                    │
 │ ✗⚠   mars          │skipped cypramundi: marked public: its name has to be typed, so update it   │                    │
-│ ✓    mechanicus-for│  with u                                                                    │                    │
+│ ✓    mechanicus-for│  with u                                                                    │D                   │
 │ ✓    phobos        │each machine is checked at its turn: a refusal skips it, a failure stops    │                    │
 │ ↑◆   sol           │  its rolling group, and a fleet repository that is not as it was at the y  │GiB free            │
 │ ✓⚠   terra         │  (a new warning, another commit, other uncommitted changes) refuses it     │                    │

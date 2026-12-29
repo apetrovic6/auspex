@@ -11,10 +11,10 @@
 │›↑◆   luna                 update pending           ││lints     none                                                  │
 │ ✗⚠   mars                 unreachable              ││current   0357acgi nixos-system-luna-25.11.20261019.b81e2d4     │
 │ ✓    mechanicus-forge-wo… in sync                  ││pending   g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0     │
-│ ✓    phobos               in sync                  ││revision  6a2f1c0e9d                                            │
-│ ↑◆   sol                  update pending           ││systemd   running                                               │
-│ ✓⚠   terra                in sync                  ││failed    none                                                  │
-│ ✓    titan                in sync                  ││alerts    none                                                  │
+│ ✓    phobos               in sync                  ││systemd   running                                               │
+│ ↑◆   sol                  update pending           ││failed    none                                                  │
+│ ✓⚠   terra                in sync                  ││alerts    none                                                  │
+│ ✓    titan                in sync                  ││revision  6a2f1c0e9d8b · 3 commits behind HEAD                  │
 │ ✗    triton               unreachable              ││uptime    14d 0h (prometheus)                                   │
 │ !    vulcan               eval error               ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
 │                                                    ││          (prometheus)                                          │

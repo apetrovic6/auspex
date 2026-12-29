@@ -117,7 +117,7 @@ pub async fn tree_state(
 /// `work` was built with, was cancelled and `work` had killed and reaped its processes).
 /// `outer` is the caller's token: when it fires `work` ends with [`Cancelled`], which is
 /// returned as such.
-async fn within<T>(
+pub(crate) async fn within<T>(
     budget: Duration,
     child: &CancellationToken,
     work: impl std::future::Future<Output = Result<T, Cancelled>>,

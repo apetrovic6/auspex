@@ -11,7 +11,7 @@
 │ ↑◆   luna          │  also resolve to: an update could land on the wrong machine                │                    │
 │ ✗⚠   mars          │warning: the fleet repository has uncommitted changes to 2 tracked files:   │                    │
 │ ✓    mechanicus-for│  the update deploys them, and no commit says what was deployed             │                    │
-│ ✓    phobos        │warning: the fleet repository's HEAD is 1 commit ahead of origin/main:      │                    │
+│ ✓    phobos        │warning: the fleet repository's HEAD is 1 commit ahead of origin/main:      │D                   │
 │ ↑◆   sol           │  what is deployed has not been pushed                                      │                    │
 │ ✓⚠   terra         │                                                                            │GiB free            │
 │ ✓    titan         │europa will not be updated.                                                 │                    │

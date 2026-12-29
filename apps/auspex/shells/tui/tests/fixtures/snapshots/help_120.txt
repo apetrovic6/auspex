@@ -10,7 +10,7 @@
 │ ✓    io                   in s│/             search names                            │                               │
 │ ↑◆   luna                 upda│n             next match                              │                               │
 │ ✗⚠   mars                 unre│N             previous match                          │                               │
-│ ✓    mechanicus-forge-wo… in s│enter tab     machine detail (narrow)                 │                               │
+│ ✓    mechanicus-forge-wo… in s│enter tab     machine detail (narrow)                 │te with HEAD                   │
 │ ✓    phobos               in s│L             log tab: action output (Tab: notes)     │                               │
 │ ↑◆   sol                  upda│d             package diff (q closes)                 │sed, 128.3 GiB free            │
 │ ✓⚠   terra                in s│R             CI runners tab (q closes)               │                               │

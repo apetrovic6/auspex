@@ -12,7 +12,7 @@
 │ ✗⚠   mars          ┌ confirm ───────────────────────────────────────────────────────────────────┐                    │
 │ ✓    mechanicus-for│checking luna before the update… any key cancels                            │                    │
 │ ✓    phobos        │                                                                            │                    │
-│ ↑◆   sol           │any key cancels                                                             │                    │
+│ ↑◆   sol           │any key cancels                                                             │AD                  │
 │ ✓⚠   terra         └────────────────────────────────────────────────────────────────────────────┘                    │
 │ ✓    titan                in sync                  ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
 │ ✗    triton               unreachable              ││          (prometheus)                                          │

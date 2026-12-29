@@ -22,6 +22,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::alerts::Alert;
+use crate::behind::{BehindAnswer, CommitsBehind};
 use crate::ci::FleetCi;
 use crate::diff::{DiffState, PackageDiff};
 use crate::eval::EvalOutcome;
@@ -230,6 +231,15 @@ pub struct MachineReport {
     /// The deployed `system.configurationRevision`, or `null` when the machine does not set
     /// it or was not observed.
     pub deployed_revision: Option<String>,
+    /// Where `deployed_revision` stands against the fleet checkout's `HEAD`: `{"behind",
+    /// "not_in_head", "dirty"}`. Up to date is both counts 0. `null` means unknown, never 0,
+    /// and `commits_behind_unknown` says why (both are `null` for a machine that was not
+    /// observed or is not installed). Added to version 1; a report without it reads as `null`.
+    #[serde(default)]
+    pub commits_behind: Option<CommitsBehind>,
+    /// Why `commits_behind` is `null`, for people: programs must not parse it.
+    #[serde(default)]
+    pub commits_behind_unknown: Option<String>,
     /// `systemctl is-system-running`: one of `"initializing"`, `"starting"`, `"running"`,
     /// `"degraded"`, `"maintenance"`, `"stopping"`, `"offline"`, `"unknown"`; or `null`
     /// (darwin, not observed, or the probe printed anything else).
@@ -354,6 +364,23 @@ impl MachineReport {
         self.package_diff = Some(diff);
         self
     }
+
+    /// Attaches the count of commits behind, or why there is none. Status, badges and reason
+    /// never depend on it.
+    #[must_use]
+    pub fn with_commits_behind(mut self, answer: &BehindAnswer) -> Self {
+        match answer {
+            Ok(counts) => {
+                self.commits_behind = Some(*counts);
+                self.commits_behind_unknown = None;
+            }
+            Err(why) => {
+                self.commits_behind = None;
+                self.commits_behind_unknown = Some(sanitize_line(&why.to_string()));
+            }
+        }
+        self
+    }
 }
 
 /// Builds one machine's entry.
@@ -424,6 +451,8 @@ pub fn machine_report(
         },
         package_diff: None,
         deployed_revision: observation.and_then(|o| o.configuration_revision.clone()),
+        commits_behind: None,
+        commits_behind_unknown: None,
         system_state: observation.and_then(|o| o.system_state.clone()),
         failed_units: observation.and_then(|o| o.failed_units.clone()),
         alerts: facts.alerts.map(<[Alert]>::to_vec),

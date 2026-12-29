@@ -29,6 +29,9 @@
 //!    carries it. Any other cache answer, or no cache, makes the preview `not_cached` without
 //!    asking anything. A failure of either query makes it `failed` (and cancels the other);
 //!    it never changes the machine's status, and never fails the scan.
+//! 6. As a machine's probe lands with a deployed commit id, the core asks how far behind `HEAD`
+//!    of the fleet checkout it is ([`BehindRequest`]). No revision, or text that is not a commit
+//!    id, is answered by the core itself. The answer never changes a status.
 //!
 //! # Settling
 //!
@@ -59,13 +62,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use auspex_domain::alerts::{Assigned, assign};
+use auspex_domain::behind::{BehindUnknown, DeployedCommit};
 use auspex_domain::ci::{FleetCi, Plan, plan};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::diff::{DiffState, PackageDiff, diff_closures};
 use auspex_domain::eval::{EvalFailure, EvalOutcome};
 use auspex_domain::fleet::{Machine, ResolveError, ResolvedTarget, resolve_target, shared_ips};
 use auspex_domain::observe::{Health, ProbeOutcome, PromSample, StorePath, merge_health};
-use auspex_domain::report::{FleetError, FleetErrorKind, FleetFacts, fleet_report, machine_report};
+use auspex_domain::report::{
+    FleetError, FleetErrorKind, FleetFacts, MachineReport, fleet_report, machine_report,
+};
 use auspex_domain::runners::{ForgeAnswer, ForgeSlot, MachineFacts as RunnerMachine};
 use auspex_domain::status::{Badge, MachineFacts, NarCache, Outstanding, machine_status};
 use crux_core::render::render;
@@ -74,10 +80,10 @@ pub use journal::JOURNAL_TIMEOUT_SECONDS;
 
 use crate::config::{Config, SavedFreezes};
 use crate::effects::{
-    ActionEnd, AlertsAnswer, AlertsRequest, AwaitAnswer, CacheRequest, CancelRequest,
-    ClosureAnswer, DeployedClosureRequest, Effect, EvalAnswer, EvalMachine, EvalRequest,
-    ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, Generation,
-    InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer, LoadFreezesAnswer,
+    ActionEnd, AlertsAnswer, AlertsRequest, AwaitAnswer, BehindAnswer, BehindRequest, CacheRequest,
+    CancelRequest, ClosureAnswer, DeployedClosureRequest, Effect, EvalAnswer, EvalMachine,
+    EvalRequest, ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest,
+    Generation, InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer, LoadFreezesAnswer,
     PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest,
     RequestId, ResolveRequest, RunnersRequest, SaveFreezeAnswer, ShellEnd,
 };
@@ -102,6 +108,8 @@ pub const PREVIEW_NO_SLOT: &str =
 /// The reason a package preview still out at the backstop deadline is `failed` with.
 pub const PREVIEW_TIMED_OUT: &str =
     "timed out: the package preview did not finish before timeouts.settle + timeouts.diff";
+/// The reason of a commit count still out at the global deadline.
+pub const BEHIND_TIMED_OUT: &str = "no answer before the global deadline";
 /// The CI badge's `reason` while its request is out.
 pub const CI_CHECKING: &str = "still being checked";
 /// The CI badge's `reason` when the deadline passed first.
@@ -213,6 +221,15 @@ pub enum Event {
         id: RequestId,
         /// What it answered.
         answer: ForgeHeadAnswer,
+    },
+    /// [`BehindRequest`] answered.
+    BehindAnswered {
+        /// The request's generation.
+        generation: Generation,
+        /// The request.
+        id: RequestId,
+        /// What it answered.
+        answer: BehindAnswer,
     },
     /// [`ForgeStatusRequest`] answered.
     ForgeStatusAnswered {
@@ -445,6 +462,8 @@ enum Pending {
     Runners(usize),
     /// The cache lookup for this machine.
     Cache(String),
+    /// How far behind `HEAD` this machine's deployed commit is.
+    Behind(String),
     /// Address resolution for exactly these machines: its answer may update no others, so
     /// an adapter answering for a name it was not asked about can neither invent a
     /// collision nor overwrite an IP-literal target's known address.
@@ -531,6 +550,8 @@ struct Row {
     eval: Option<EvalOutcome>,
     cache: NarCache,
     diff: DiffSlot,
+    /// Commits behind `HEAD`; `None` until a probe says the machine is installed.
+    behind: Option<BehindAnswer>,
     /// The machine's own closure (what the package preview fetched), kept when it is consistent
     /// with what the probe saw: the disk check counts only the pending paths not in it.
     deployed_paths: Option<BTreeSet<StorePath>>,
@@ -550,6 +571,16 @@ impl Row {
             alerts: None,
             outstanding,
             target_error: None, // machine_report derives it from `target`
+        }
+    }
+
+    /// `report` with the count of commits behind: like the preview it never changes the status,
+    /// only whether the row is settled.
+    fn with_behind(&self, mut report: MachineReport) -> MachineReport {
+        report.settled &= self.behind != Some(Err(BehindUnknown::Checking));
+        match &self.behind {
+            Some(behind) => report.with_commits_behind(behind),
+            None => report,
         }
     }
 
@@ -863,6 +894,11 @@ impl App for Auspex {
                 id,
                 answer,
             } => forge_head_answered(model, generation, id, answer),
+            Event::BehindAnswered {
+                generation,
+                id,
+                answer,
+            } => behind_answered(model, generation, id, answer),
             Event::ForgeStatusAnswered {
                 generation,
                 id,
@@ -990,6 +1026,7 @@ impl App for Auspex {
                 // succeeded; it only holds the machine unsettled while its closures are
                 // being queried, so `--json` is not printed with the field still to come.
                 report.settled &= !matches!(r.diff, DiffSlot::Collecting { .. });
+                let report = r.with_behind(report);
                 match model.package_diff(r, report.status == Badge::UpdatePending) {
                     Some(diff) => report.with_package_diff(diff),
                     None => report,
@@ -1173,6 +1210,7 @@ fn inventory_answered(model: &mut Model, answer: InventoryAnswer) -> Command<Eff
                 eval: None,
                 cache: NarCache::NotApplicable,
                 diff: DiffSlot::Idle,
+                behind: None,
                 deployed_paths: None,
             }
         })
@@ -1490,7 +1528,73 @@ fn probe_answered(model: &mut Model, name: &str, outcome: ProbeOutcome) -> Comma
     if let Some(row) = model.row_mut(name) {
         row.probe = Some(outcome);
     }
-    Command::all([ask_cache(model, name), render()])
+    Command::all([ask_cache(model, name), ask_behind(model, name), render()])
+}
+
+/// How far behind `HEAD` what `name` says it runs is, asked as its probe lands.
+///
+/// A machine that was not observed, or has no system installed, has no answer at all. One with
+/// no revision, or with text that is not a commit id, is answered here and nothing is asked.
+fn ask_behind(model: &mut Model, name: &str) -> Command<Effect, Event> {
+    let Some(row) = model.row_mut(name) else {
+        return Command::done();
+    };
+    let Some(ProbeOutcome::Observed(observed)) = &row.probe else {
+        return Command::done();
+    };
+    if observed.current_system.is_none() {
+        return Command::done();
+    }
+    let commit = observed
+        .configuration_revision
+        .as_deref()
+        .map_or(Err(BehindUnknown::NoRevision), |text| {
+            DeployedCommit::parse(text).ok_or(BehindUnknown::NotACommit)
+        });
+    let commit = match commit {
+        Ok(commit) => commit,
+        Err(why) => {
+            row.behind = Some(Err(why));
+            return Command::done();
+        }
+    };
+    row.behind = Some(Err(BehindUnknown::Checking));
+    let flake = model
+        .config
+        .as_ref()
+        .map(|c| c.flake.clone())
+        .unwrap_or_default();
+    let generation = model.generation;
+    let id = model.issue(Pending::Behind(name.to_owned()));
+    Command::request_from_shell(BehindRequest {
+        id,
+        generation,
+        machine: name.to_owned(),
+        flake,
+        commit,
+    })
+    .then_send(move |answer| Event::BehindAnswered {
+        generation,
+        id,
+        answer,
+    })
+}
+
+fn behind_answered(
+    model: &mut Model,
+    generation: Generation,
+    id: RequestId,
+    answer: BehindAnswer,
+) -> Command<Effect, Event> {
+    match model.accept(generation, id, |p| matches!(p, Pending::Behind(_))) {
+        Some(Pending::Behind(name)) => {
+            if let Some(row) = model.row_mut(&name) {
+                row.behind = Some(answer);
+            }
+            render()
+        }
+        _ => Command::done(),
+    }
 }
 
 fn eval_answered(
@@ -1865,7 +1969,11 @@ fn deadline(model: &mut Model, generation: Generation) -> Command<Effect, Event>
         .map(|(id, p)| (*id, p.clone()))
         .collect();
     let mut commands = model.cancel_where(|p| !p.is_closure());
-    model.timed_out = !outstanding.is_empty();
+    // A count of commits behind is information beside the scan: one still out is unknown for
+    // its machine, and does not make the refresh a timed-out one.
+    model.timed_out = outstanding
+        .values()
+        .any(|p| !matches!(p, Pending::Behind(_)));
     for pending in outstanding.into_values() {
         match pending {
             Pending::Inventory => {
@@ -1906,6 +2014,11 @@ fn deadline(model: &mut Model, generation: Generation) -> Command<Effect, Event>
             Pending::Cache(name) => {
                 if let Some(row) = model.row_mut(&name) {
                     row.cache = NarCache::Failed;
+                }
+            }
+            Pending::Behind(name) => {
+                if let Some(row) = model.row_mut(&name) {
+                    row.behind = Some(Err(BehindUnknown::Git(BEHIND_TIMED_OUT.to_owned())));
                 }
             }
             // An unresolved hostname simply cannot collide. Rows are marked below, whatever
@@ -1970,6 +2083,7 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::AlertsAnswered { .. }
         | Event::ForgeHeadAnswered { .. }
         | Event::ForgeStatusAnswered { .. }
+        | Event::BehindAnswered { .. }
         | Event::RunnersAnswered { .. }
         | Event::CacheAnswered { .. }
         | Event::DeployedClosureAnswered { .. }

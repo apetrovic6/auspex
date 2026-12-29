@@ -13,16 +13,16 @@
 │ ✓    mechanicus-for│nixos-system-cypramundi-25.11.20261101.6a2f1c0? it is marked public: type   │                    │
 │ ✓    phobos        │cypramundi, then Enter. Esc cancels                                         │                    │
 │ ↑◆   sol           │                                                                            │                    │
-│ ✓⚠   terra         │> y▏                                                                        │                    │
+│ ✓⚠   terra         │> y▏                                                                        │EAD; deployed with  │
 │ ✓    titan         │that is not cypramundi                                                      │                    │
-│ ✗    triton        │                                                                            │GiB free            │
-│ !    vulcan        │Enter confirms the exact name; Esc cancels                                  │                    │
+│ ✗    triton        │                                                                            │                    │
+│ !    vulcan        │Enter confirms the exact name; Esc cancels                                  │GiB free            │
 │                    └────────────────────────────────────────────────────────────────────────────┘                    │
+│                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      not cached: the binary cache does not have the pending│
 │                                                    ││          closure, so there is no preview until it is built and │
 │                                                    ││          pushed                                                │
-│                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘

@@ -10,11 +10,11 @@
 use std::collections::BTreeMap;
 
 use auspex_core::effects::{
-    ActionRequest, AlertsRequest, AwaitRequest, CacheRequest, DeployedClosureRequest, EvalAnswer,
-    EvalRequest, FleetLockRequest, ForgeHeadRequest, ForgeStatusRequest, InventoryRequest,
-    JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, PendingClosureRequest,
-    PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest,
-    SaveFreezeRequest, ShellRequest, TreeRequest,
+    ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
+    DeployedClosureRequest, EvalAnswer, EvalRequest, FleetLockRequest, ForgeHeadRequest,
+    ForgeStatusRequest, InventoryRequest, JournalRequest, KubeRequest, LoadFreezesRequest,
+    LogRequest, PendingClosureRequest, PreflightRequest, ProbeRequest, PrometheusRequest,
+    ResolveRequest, RunnersRequest, SaveFreezeRequest, ShellRequest, TreeRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -160,6 +160,8 @@ pub struct Shell {
     /// The CI badge's reads of `HEAD`, and its questions to the forge.
     pub forge_heads: Vec<Request<ForgeHeadRequest>>,
     pub forge_statuses: Vec<Request<ForgeStatusRequest>>,
+    /// The counts of commits behind, which the test answers as the shell would.
+    pub behinds: Vec<Request<BehindRequest>>,
     /// The runners view's questions to the forges, one per `[[runners.forge]]` entry.
     pub runner_requests: Vec<Request<RunnersRequest>>,
     pub caches: Vec<Request<CacheRequest>>,
@@ -223,6 +225,7 @@ impl Shell {
             alerts: Vec::new(),
             forge_heads: Vec::new(),
             forge_statuses: Vec::new(),
+            behinds: Vec::new(),
             runner_requests: Vec::new(),
             caches: Vec::new(),
             resolves: Vec::new(),
@@ -297,6 +300,10 @@ impl Shell {
                 Effect::ForgeStatus(r) => {
                     self.issued.push(r.operation.id);
                     self.forge_statuses.push(r);
+                }
+                Effect::Behind(r) => {
+                    self.issued.push(r.operation.id);
+                    self.behinds.push(r);
                 }
                 Effect::Runners(r) => {
                     self.issued.push(r.operation.id);
@@ -529,6 +536,17 @@ impl Shell {
     pub fn probe(&mut self, machine: &str, outcome: ProbeOutcome) {
         let mut r = self.take_probe(machine);
         self.resolve(&mut r, outcome);
+    }
+
+    /// Answers `machine`'s count of commits behind.
+    pub fn resolve_behind(&mut self, machine: &str, answer: auspex_core::BehindAnswer) {
+        let i = self
+            .behinds
+            .iter()
+            .position(|r| r.operation.machine == machine)
+            .unwrap_or_else(|| panic!("no count asked for {machine}"));
+        let mut r = self.behinds.remove(i);
+        self.resolve(&mut r, answer);
     }
 
     /// Sends one item of the evaluation stream (which stays outstanding).

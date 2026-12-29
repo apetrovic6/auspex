@@ -9,10 +9,10 @@
 │ ✓    genetor              in sync                  ││lints     none                                                  │
 │ ✓    io                   in sync                  ││current   0357acgi nixos-system-luna-25.11.20261019.b81e2d4     │
 │›↑◆   luna                 update pending           ││pending   g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0     │
-│ ✗⚠   mars                 unreachable              ││revision  6a2f1c0e9d                                            │
-│ ✓    mechanicus-forge-wo… in sync                  ││systemd   running                                               │
-│ ✓    phobos               in sync                  ││failed    none                                                  │
-│ ↑◆   sol                  update pending           ││alerts    none                                                  │
+│ ✗⚠   mars                 unreachable              ││systemd   running                                               │
+│ ✓    mechanicus-forge-wo… in sync                  ││failed    none                                                  │
+│ ✓    phobos               in sync                  ││alerts    none                                                  │
+│ ↑◆   sol                  update pending           ││revision  6a2f1c0e9d8b · 3 commits behind HEAD                  │
 │ ✓⚠   terra                in sync                  ││uptime    14d 0h (prometheus)                                   │
 │ ✓    titan                in sync                  ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
 │ ✗    triton               unreachable              ││          (prometheus)                                          │

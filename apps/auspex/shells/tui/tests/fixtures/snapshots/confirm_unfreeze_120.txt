@@ -13,7 +13,7 @@
 │ ✓    mechanicus-for│unfreeze luna? updates to it will be possible again. y/N                    │                    │
 │ ✓    phobos        │                                                                            │                    │
 │ ↑◆   sol           │y confirms; any other key cancels                                           │                    │
-│ ✓⚠   terra         └────────────────────────────────────────────────────────────────────────────┘                    │
+│ ✓⚠   terra         └────────────────────────────────────────────────────────────────────────────┘AD                  │
 │ ✓    titan                in sync                  ││uptime    14d 0h (prometheus)                                   │
 │ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
 │ !    vulcan               eval error               ││          (prometheus)                                          │

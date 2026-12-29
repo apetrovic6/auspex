@@ -21,6 +21,8 @@
       "pending_system": null,
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": null,
@@ -55,6 +57,8 @@
       "pending_system": "/nix/store/3123456789abcdfghijklmnpqrsvwxyz-nixos-system-cerberus",
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [
@@ -106,6 +110,8 @@
       "pending_system": "/nix/store/2123456789abcdfghijklmnpqrsvwxyz-darwin-system-25.05",
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": null,
@@ -156,6 +162,8 @@
       "pending_system": null,
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": null,
@@ -188,6 +196,8 @@
       "pending_system": null,
       "package_diff": null,
       "deployed_revision": null,
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": null,
@@ -378,6 +388,8 @@
         }
       },
       "deployed_revision": "c68e00a",
+      "commits_behind": null,
+      "commits_behind_unknown": null,
       "system_state": "degraded",
       "failed_units": [
         "k3s.service"

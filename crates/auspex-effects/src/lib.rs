@@ -24,6 +24,7 @@
 //! - [`narinfo`]: the "already cached" badge.
 //! - [`closure`]: the two closure queries behind the package preview: a machine's
 //!   `/run/current-system` over ssh, and the pending toplevel from the local store or the cache.
+//! - [`behind`]: how many commits a deployed revision is behind `HEAD` of the fleet checkout.
 //! - [`journal`]: a failed unit's journal, read over ssh.
 //! - [`preflight`]: what the checks before an update look up: `git status` of the fleet repository
 //!   and the pending closure's size.
@@ -117,6 +118,7 @@
 
 pub mod act;
 pub mod alertmanager;
+pub mod behind;
 pub mod cache;
 pub mod clan;
 pub mod closure;

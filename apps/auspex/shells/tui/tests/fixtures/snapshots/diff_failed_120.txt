@@ -9,17 +9,17 @@
 │ ✓    genetor              in sync                  ││lints     none                                                  │
 │ ✓    io                   in sync                  ││current   8kx7jw7i nixos-system-sol-25.11.20261019.b81e2d4      │
 │ ↑◆   luna                 update pending           ││pending   mc4vj91q nixos-system-sol-25.11.20261101.6a2f1c0      │
-│ ✗⚠   mars                 unreachable              ││revision  6a2f1c0e9d                                            │
-│ ✓    mechanicus-forge-wo… in sync                  ││systemd   running                                               │
-│ ✓    phobos               in sync                  ││failed    none                                                  │
-│›↑◆   sol                  update pending           ││alerts    none                                                  │
-│ ✓⚠   terra                in sync                  ││uptime    14d 0h (prometheus)                                   │
-│ ✓    titan                in sync                  ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
-│ ✗    triton               unreachable              ││          (prometheus)                                          │
-│ !    vulcan               eval error               ││load      0.40 0.35 0.30 (prometheus)                           │
+│ ✗⚠   mars                 unreachable              ││systemd   running                                               │
+│ ✓    mechanicus-forge-wo… in sync                  ││failed    none                                                  │
+│ ✓    phobos               in sync                  ││alerts    none                                                  │
+│›↑◆   sol                  update pending           ││revision  6a2f1c0e9d8b · diverged: 1 commit behind HEAD, 2 not  │
+│ ✓⚠   terra                in sync                  ││          in HEAD                                               │
+│ ✓    titan                in sync                  ││uptime    14d 0h (prometheus)                                   │
+│ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│ !    vulcan               eval error               ││          (prometheus)                                          │
+│                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      failed: deployed closure query timed out after 120s   │
-│                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │

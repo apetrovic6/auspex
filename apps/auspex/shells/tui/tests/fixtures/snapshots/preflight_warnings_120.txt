@@ -12,7 +12,7 @@
 │ ✗⚠   mars          │warning: the fleet repository has uncommitted changes to 2 tracked files:   │                    │
 │ ✓    mechanicus-for│  the update deploys them, and no commit says what was deployed             │                    │
 │ ✓    phobos        │warning: the fleet repository's HEAD is 1 commit ahead of origin/main:      │                    │
-│ ↑◆   sol           │  what is deployed has not been pushed                                      │                    │
+│ ↑◆   sol           │  what is deployed has not been pushed                                      │AD                  │
 │ ✓⚠   terra         │                                                                            │                    │
 │ ✓    titan         │update luna to g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0? y/N       │GiB free            │
 │ ✗    triton        │                                                                            │                    │

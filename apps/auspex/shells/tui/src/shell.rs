@@ -80,6 +80,10 @@ pub const MAX_CONCURRENT: usize = 32;
 /// loses its `cached` badge) and time the whole scan out.
 pub const MAX_PREVIEW_QUERIES: usize = 8;
 
+/// How many counts of commits behind run at once. A pool of their own, never a probe's: a `git`
+/// that hangs (a dead network mount) must not keep a machine from being probed.
+pub const MAX_BEHIND_LOOKUPS: usize = 4;
+
 /// How long the note waits for the fleet to be counted: 500 ms.
 ///
 /// It is sent after the first host starts waiting for the ssh agent, and says how many do.
@@ -129,6 +133,8 @@ pub struct Shell {
     limit: Arc<Semaphore>,
     /// Permits for package-preview queries ([`MAX_PREVIEW_QUERIES`]), never taken from `limit`.
     previews: Arc<Semaphore>,
+    /// Permits for counts of commits behind ([`MAX_BEHIND_LOOKUPS`]).
+    behinds: Arc<Semaphore>,
     approvals: AtomicUsize,
     approval_noted: AtomicBool,
     /// What the Log tab draws: the output of the current and last action.
@@ -198,6 +204,7 @@ impl Shell {
             configured: Mutex::new((BTreeSet::new(), false)),
             limit: Arc::new(Semaphore::new(MAX_CONCURRENT)),
             previews: Arc::new(Semaphore::new(MAX_PREVIEW_QUERIES)),
+            behinds: Arc::new(Semaphore::new(MAX_BEHIND_LOOKUPS)),
             approvals: AtomicUsize::new(0),
             approval_noted: AtomicBool::new(false),
             output: Output::default(),
@@ -554,6 +561,16 @@ impl Shell {
                 let shell = Arc::clone(self);
                 self.one_shot(op.id, request, async move {
                     shell.backend.forge_head(&op, &token).await
+                });
+            }
+            Effect::Behind(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                let gate = self.behind_gate(&token);
+                self.one_shot(op.id, request, async move {
+                    let _permit = gate.await?;
+                    shell.backend.commits_behind(&op, &token).await
                 });
             }
             Effect::ForgeStatus(request) => {
@@ -1675,6 +1692,14 @@ impl Shell {
         Self::acquire(Arc::clone(&self.previews), token)
     }
 
+    /// [`Self::gate`] for a count of commits behind: its own pool.
+    fn behind_gate(
+        &self,
+        token: &CancellationToken,
+    ) -> impl Future<Output = Result<OwnedSemaphorePermit, Cancelled>> + Send + 'static {
+        Self::acquire(Arc::clone(&self.behinds), token)
+    }
+
     fn acquire(
         limit: Arc<Semaphore>,
         token: &CancellationToken,
@@ -1693,6 +1718,12 @@ impl Shell {
     #[must_use]
     pub fn running_per_machine(&self) -> usize {
         MAX_CONCURRENT - self.limit.available_permits()
+    }
+
+    /// Counts of commits behind holding a permit now, for tests.
+    #[must_use]
+    pub fn running_behinds(&self) -> usize {
+        MAX_BEHIND_LOOKUPS - self.behinds.available_permits()
     }
 
     /// Preview queries holding a permit now, for tests.

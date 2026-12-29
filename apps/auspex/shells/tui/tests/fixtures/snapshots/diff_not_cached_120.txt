@@ -10,19 +10,19 @@
 │ ✓    io                   in sync                  ││          nixos-system-cypramundi-25.11.20261019.b81e2d4        │
 │ ↑◆   luna                 update pending           ││pending   8jx7iv6h                                              │
 │ ✗⚠   mars                 unreachable              ││          nixos-system-cypramundi-25.11.20261101.6a2f1c0        │
-│ ✓    mechanicus-forge-wo… in sync                  ││revision  6a2f1c0e9d                                            │
-│ ✓    phobos               in sync                  ││systemd   running                                               │
-│ ↑◆   sol                  update pending           ││failed    none                                                  │
-│ ✓⚠   terra                in sync                  ││alerts    none                                                  │
-│ ✓    titan                in sync                  ││uptime    14d 0h (prometheus)                                   │
-│ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
-│ !    vulcan               eval error               ││          (prometheus)                                          │
+│ ✓    mechanicus-forge-wo… in sync                  ││systemd   running                                               │
+│ ✓    phobos               in sync                  ││failed    none                                                  │
+│ ↑◆   sol                  update pending           ││alerts    none                                                  │
+│ ✓⚠   terra                in sync                  ││revision  6a2f1c0e9d8b · 12 commits behind HEAD; deployed with  │
+│ ✓    titan                in sync                  ││          uncommitted changes                                   │
+│ ✗    triton               unreachable              ││uptime    14d 0h (prometheus)                                   │
+│ !    vulcan               eval error               ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│                                                    ││          (prometheus)                                          │
 │                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      not cached: the binary cache does not have the pending│
 │                                                    ││          closure, so there is no preview until it is built and │
 │                                                    ││          pushed                                                │
-│                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
