@@ -518,7 +518,7 @@ pub fn nix_eval_jobs() -> OsString {
 /// the end-to-end and signal tests (a fake `ssh`, `nix` or `nix-eval-jobs`); they are not
 /// configuration, and the program must be an absolute path or a bare name either way
 /// (`auspex-effects` refuses a relative one).
-fn program(variable: &str, default: OsString) -> OsString {
+pub(crate) fn program(variable: &str, default: OsString) -> OsString {
     std::env::var_os(variable)
         .filter(|v| !v.is_empty())
         .unwrap_or(default)

@@ -972,6 +972,21 @@ impl Operation for TreeRequest {
     type Output = Result<TreeState, String>;
 }
 
+/// Tell the operator, who may not be looking (fire and forget). The core decides what happened;
+/// the shell has the channels, the terminal's focus and the clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyRequest {
+    /// What to say.
+    pub message: auspex_domain::notify::Message,
+    /// What the duration is counted from: the id of the [`ActionRequest`], or the run of the
+    /// [`LogRequest`] that began an update of all. `None`: nothing was started.
+    pub since: Option<RequestId>,
+}
+
+impl Operation for NotifyRequest {
+    type Output = ();
+}
+
 /// Stop request `id`: kill its process and drop its `Request`. Fire and forget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CancelRequest {
@@ -1028,6 +1043,8 @@ pub enum Effect {
     Preflight(PreflightRequest),
     /// [`CancelRequest`].
     Cancel(CancelRequest),
+    /// [`NotifyRequest`]: tell the operator something ended or broke.
+    Notify(NotifyRequest),
     /// [`ActionRequest`]: an update, a build or a reboot, with its output streamed to the shell's log.
     RunAction(ActionRequest),
     /// [`ShellRequest`]: the operator's own ssh session, with the terminal.

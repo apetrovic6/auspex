@@ -51,7 +51,7 @@ const MESSAGE_BOUND: usize = 240;
 pub trait Terminal: Send + Sync + 'static {
     /// Raw mode off, the alternate screen left (what `ratatui::restore` does).
     fn restore(&self);
-    /// Bracketed paste off.
+    /// Bracketed paste and focus reporting off.
     fn paste_off(&self);
     /// One line from the hook (the last resort's report, a task panic that came first): stderr.
     fn say(&self, line: &str) {
@@ -69,7 +69,11 @@ impl Terminal for Real {
     }
 
     fn paste_off(&self) {
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::DisableBracketedPaste,
+            crossterm::event::DisableFocusChange
+        );
     }
 }
 

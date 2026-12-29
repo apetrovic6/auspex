@@ -61,6 +61,7 @@ mod act;
 mod files;
 mod freeze;
 mod journal;
+mod notify;
 mod roll;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -692,6 +693,9 @@ pub struct Model {
     /// Which machines are frozen: the config's and the saved ones (`app/freeze.rs`). Set by
     /// [`Event::Start`]; kept across refreshes.
     freeze: freeze::Freezes,
+    /// Which machines answered, for the "unreachable" notification (`app/notify.rs`). Kept
+    /// across refreshes.
+    watch: notify::State,
 }
 
 impl Model {
@@ -881,6 +885,8 @@ impl App for Auspex {
         // After every event: whether to ask for, or give up, a count of the commits touching
         // a machine's files depends on all of the state, not on one answer.
         let mut commands = files::schedule(model);
+        // And any event may be the one that settles the refresh.
+        commands.extend(notify::after(model));
         if commands.is_empty() {
             return command;
         }
@@ -1011,7 +1017,7 @@ impl App for Auspex {
     }
 }
 
-/// What one event does.
+/// The routing table: one event to what it changes and asks for.
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per event, in the order the events are declared; split, it stops reading as the routing table"
@@ -1019,6 +1025,7 @@ impl App for Auspex {
 fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
     match event {
         Event::Start(config) => {
+            model.watch = notify::State::default();
             model.freeze = freeze::Freezes::new(&config.freeze);
             model.config = Some(config);
             refresh(model)

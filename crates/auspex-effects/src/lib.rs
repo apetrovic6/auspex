@@ -22,6 +22,7 @@
 //! - [`prometheus`]: the fleet-wide health query.
 //! - [`alertmanager`]: the alerts firing now.
 //! - [`narinfo`]: the "already cached" badge.
+//! - [`ntfy`] and [`desktop`]: telling the operator that something ended or broke.
 //! - [`closure`]: the two closure queries behind the package preview: a machine's
 //!   `/run/current-system` over ssh, and the pending toplevel from the local store or the cache.
 //! - [`behind`]: how many commits a deployed revision is behind `HEAD` of the fleet checkout.
@@ -126,6 +127,7 @@ pub mod cache;
 pub mod clan;
 pub mod closure;
 pub mod deploylog;
+pub mod desktop;
 pub mod dns;
 pub mod files;
 pub mod fleetlock;
@@ -136,6 +138,7 @@ pub mod journal;
 pub mod kube;
 pub mod narinfo;
 pub mod nix;
+pub mod ntfy;
 pub mod preflight;
 pub mod prometheus;
 pub mod reboot;

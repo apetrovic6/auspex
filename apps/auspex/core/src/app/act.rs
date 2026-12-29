@@ -1419,16 +1419,19 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
     };
     let (kind, machine, quitting) = (action.kind, action.machine.clone(), action.quit_when_ended);
     let lock = action.lock.take();
+    let result = end.result;
     action.phase = Phase::Ended(end);
     let mut commands: Vec<Command<Effect, Event>> = lock
         .map(|id| Command::notify_shell(FleetUnlockRequest { id }).into())
         .into_iter()
         .collect();
+    // The operator chose to quit and stop it: that is not news.
     if quitting {
         model.view.quit = true;
         commands.push(render());
         return Command::all(commands);
     }
+    commands.extend(super::notify::ended(kind, &machine, result, id));
     // A build changes nothing on the machine; an update or a reboot may have, however it ended.
     if kind != ActionKind::Build {
         commands.extend(refresh_machine(model, &machine));

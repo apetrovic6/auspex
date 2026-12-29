@@ -49,6 +49,20 @@ fn the_home_manager_contract_fixture_loads_whole() {
     );
     assert_eq!(s.cache_url.as_deref(), Some("https://ncps.example"));
     assert_eq!(
+        s.ntfy,
+        Some(config::NtfySettings {
+            target: auspex_effects::ntfy::Target::new(
+                "https://ntfy.example.org",
+                "fleet-example",
+                true,
+            )
+            .unwrap(),
+            token_file: Some("/home/me/.config/auspex/ntfy-token".into()),
+        })
+    );
+    // `false`, the opposite of the default.
+    assert!(!s.notify.desktop);
+    assert_eq!(
         s.alertmanager_url.as_deref(),
         Some("http://alertmanager.example:9093")
     );

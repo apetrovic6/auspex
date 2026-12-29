@@ -139,6 +139,18 @@ impl Token {
         false
     }
 
+    /// The `Authorization` header value, `Bearer <the token>`, marked sensitive (ntfy's form).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::header`].
+    pub fn bearer(&self) -> Result<HeaderValue, String> {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", self.0))
+            .map_err(|_| "the token holds a character a header cannot carry".to_owned())?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
     /// The `Authorization` header value, `token <the token>`, marked sensitive.
     ///
     /// # Errors
@@ -174,27 +186,31 @@ impl Token {
 ///
 /// One line: the path (which is not a secret) and what is wrong.
 pub fn read_token_file(path: &Path) -> Result<Token, String> {
+    read_secret_file("forge token file", path)
+}
+
+/// [`read_token_file`] for another token: `what` is how the reasons call the file.
+///
+/// # Errors
+///
+/// As [`read_token_file`].
+pub(crate) fn read_secret_file(what: &str, path: &Path) -> Result<Token, String> {
     let shown = path.display();
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )
-    .map_err(|e| {
-        format!(
-            "forge token file {shown}: cannot open it: {}",
-            errno_words(e)
-        )
-    })?;
+    .map_err(|e| format!("{what} {shown}: cannot open it: {}", errno_words(e)))?;
     let mut file = std::fs::File::from(fd);
     let meta = file
         .metadata()
-        .map_err(|e| format!("forge token file {shown}: cannot stat it: {e}"))?;
+        .map_err(|e| format!("{what} {shown}: cannot stat it: {e}"))?;
     if !meta.is_file() {
-        return Err(format!("forge token file {shown}: is not a regular file"));
+        return Err(format!("{what} {shown}: is not a regular file"));
     }
     check_owner_and_mode(
-        &shown.to_string(),
+        &format!("{what} {shown}"),
         meta.uid(),
         meta.mode(),
         rustix::process::geteuid().as_raw(),
@@ -208,10 +224,10 @@ pub fn read_token_file(path: &Path) -> Result<Token, String> {
                 .saturating_add(1),
         )
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("forge token file {shown}: cannot read it: {e}"))?;
+        .map_err(|e| format!("{what} {shown}: cannot read it: {e}"))?;
     if bytes.len() > MAX_TOKEN_FILE {
         return Err(format!(
-            "forge token file {shown}: is larger than {MAX_TOKEN_FILE} bytes, so it is not a token"
+            "{what} {shown}: is larger than {MAX_TOKEN_FILE} bytes, so it is not a token"
         ));
     }
     // One trailing newline, as `echo` and an editor leave it; nothing else is trimmed, so a
@@ -221,11 +237,11 @@ pub fn read_token_file(path: &Path) -> Result<Token, String> {
         .or_else(|| bytes.strip_suffix(b"\n"))
         .unwrap_or(&bytes);
     if token.is_empty() {
-        return Err(format!("forge token file {shown}: is empty"));
+        return Err(format!("{what} {shown}: is empty"));
     }
     if !token.iter().all(u8::is_ascii_graphic) {
         return Err(format!(
-            "forge token file {shown}: holds a space, a control character or a non-ASCII byte \
+            "{what} {shown}: holds a space, a control character or a non-ASCII byte \
              besides one trailing newline, so it is not a token"
         ));
     }
@@ -238,14 +254,14 @@ pub fn read_token_file(path: &Path) -> Result<Token, String> {
 fn check_owner_and_mode(shown: &str, uid: u32, mode: u32, me: u32) -> Result<(), String> {
     if uid != me {
         return Err(format!(
-            "forge token file {shown}: is owned by uid {uid}, not by you (uid {me}); a file another \
+            "{shown}: is owned by uid {uid}, not by you (uid {me}); a file another \
              user owns can be read or replaced by them"
         ));
     }
     let mode = mode & 0o777;
     if mode & 0o077 != 0 {
         return Err(format!(
-            "forge token file {shown}: is accessible to group or others (mode {mode:04o}); a \
+            "{shown}: is accessible to group or others (mode {mode:04o}); a \
              token others can read is not a secret: chmod 600 it"
         ));
     }

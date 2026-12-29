@@ -39,6 +39,10 @@ pub struct Settings {
     pub prometheus: Option<PrometheusSettings>,
     /// `alertmanager.url`, or `None` (then no alerts are asked for or shown).
     pub alertmanager_url: Option<String>,
+    /// `[ntfy]`, or `None` (then no request is ever made).
+    pub ntfy: Option<NtfySettings>,
+    /// `[notify]`.
+    pub notify: NotifySettings,
     /// `[cache] url`: the binary cache for the "cached" badge, or `None` for no badge.
     pub cache_url: Option<String>,
     /// `[forge]`, or `None` when there is no `url` (then the CI badge is off and nothing is read
@@ -61,6 +65,31 @@ pub struct Settings {
     /// `kubernetes.kubeconfig`, `~/` already expanded: the kubeconfig `U` reads node state and
     /// drains with. `None`: `$KUBECONFIG`, then `~/.kube/config` ([`resolve_kubeconfig`]).
     pub kubeconfig: Option<String>,
+}
+
+/// `[notify]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotifySettings {
+    /// `notify.desktop`: whether to run `notify-send`. Default `true`.
+    pub desktop: bool,
+}
+
+impl Default for NotifySettings {
+    fn default() -> Self {
+        Self { desktop: true }
+    }
+}
+
+/// `[ntfy]`.
+///
+/// Debug-printing it shows neither the URL nor the topic ([`auspex_effects::ntfy::Target`]),
+/// and it holds the *path* of the token, never the token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NtfySettings {
+    /// `ntfy.url` and `ntfy.topic`, checked.
+    pub target: auspex_effects::ntfy::Target,
+    /// `ntfy.token_file`, `~/` expanded and absolute, read at each message.
+    pub token_file: Option<PathBuf>,
 }
 
 /// `[update]`: how `U` runs.
@@ -476,6 +505,43 @@ pub fn parse(text: &str) -> Result<(Settings, Vec<String>), String> {
                     let name = format!("alertmanager.{k}");
                     match k.as_str() {
                         "url" => s.alertmanager_url = Some(w.string(v, &name)?),
+                        _ => w.unknown(&name),
+                    }
+                }
+            }
+            "ntfy" => {
+                let t = w.table(value, "ntfy")?;
+                let (mut url, mut topic, mut token_file) = (None, None, None);
+                for (k, v) in t {
+                    let name = format!("ntfy.{k}");
+                    match k.as_str() {
+                        "url" => url = Some(w.string(v, &name)?),
+                        "topic" => topic = Some(w.string(v, &name)?),
+                        "token_file" => token_file = Some(token_path(&w, v, &name)?),
+                        _ => w.unknown(&name),
+                    }
+                }
+                match (url, topic) {
+                    (Some(url), Some(topic)) => {
+                        let target =
+                            auspex_effects::ntfy::Target::new(&url, &topic, token_file.is_some())?;
+                        s.ntfy = Some(NtfySettings { target, token_file });
+                    }
+                    (None, None) if t.is_empty() => {}
+                    (None, None) => w.warnings.push(
+                        "`[ntfy]` has settings but no `ntfy.url` and `ntfy.topic`, so ntfy is off \
+                         and they are ignored"
+                            .to_owned(),
+                    ),
+                    (Some(_), None) => return Err("`ntfy.url` needs `ntfy.topic`".to_owned()),
+                    (None, Some(_)) => return Err("`ntfy.topic` needs `ntfy.url`".to_owned()),
+                }
+            }
+            "notify" => {
+                for (k, v) in w.table(value, "notify")? {
+                    let name = format!("notify.{k}");
+                    match k.as_str() {
+                        "desktop" => s.notify.desktop = w.boolean(v, &name)?,
                         _ => w.unknown(&name),
                     }
                 }

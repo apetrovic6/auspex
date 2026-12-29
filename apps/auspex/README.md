@@ -541,6 +541,14 @@ enabled = true      # false: never query a closure; package_diff stays null
 [behind]
 files = true        # false: no count of the commits that touch a machine's files (see Commits behind)
 
+[ntfy]              # messages to your phone (see Notifications); url and topic together, or neither
+url = "https://ntfy.example.org"
+topic = "fleet-4f9c2e"              # 1 to 64 of A-Z a-z 0-9 _ -; anyone who knows it can read it
+token_file = "~/.config/auspex/ntfy-token"    # optional; only if the server needs one
+
+[notify]
+desktop = true      # notify-send when auspex's window is not focused (default true)
+
 [machines.alfrost]
 public = true       # updating it asks for its name to be typed, not y (default false)
 [machines.luna]
@@ -820,6 +828,46 @@ sanitiser removes control and format characters, so a token with one inserted is
 once sanitised), checked whole, and only then cut to 100 characters (a token that straddles the cut
 would be shown but for its last character), and a text that held it is not shown at all. A refused token makes that entry
 a `forge error` row and sends nothing to it.
+
+## Notifications
+
+auspex says when something ends or breaks while you are not looking, from the TUI only: `--plain`
+and `--json` never send anything, and `--demo` only writes in the Log tab what it would have sent.
+
+| What | ntfy | desktop |
+|---|---|---|
+| an update succeeded, failed or timed out | yes | yes |
+| a reboot succeeded, failed or was not confirmed | yes | yes |
+| an update of all ended (one message, with its counts) | yes | yes |
+| a build succeeded, failed or timed out | no | yes |
+| machines that answered before are unreachable (one message for all of them) | yes | yes |
+
+Nothing is said about an action you stopped, or one refused before it started (a roll in which
+every machine was refused or skipped included). A reboot that failed or was not confirmed is
+told even when nothing was asked of the machine: you pressed the key and may have left. "Not
+confirmed" means no new boot was seen in time, and the request may or may not have arrived.
+
+**Unreachable** compares two refreshes, so it needs a second one (`r`): the first has nothing to
+compare with. auspex only looks when it is refreshed: nothing is watched in between. Any ssh
+failure counts as unreachable, so a locked ssh agent or a changed host key can report machines
+that are up. A refresh that ran into `timeouts.settle` is not compared, a machine auspex updated or
+rebooted during the refresh is left out, and a machine is told once until it has been seen reachable.
+
+**ntfy** is one `POST` to `ntfy.url`, the server's address with no path (JSON publishing: the topic is in the body, never in a URL or
+a header), 5 seconds, no retry, no redirect. `token_file` holds an access token, sent as `Bearer`:
+read at each message, refused if group or others can reach it or you do not own it, and then the
+URL must be `https` (or this machine). A failure is one line in the Log tab and changes nothing
+else. Quitting waits at most 2.5 seconds for messages still being sent.
+
+**Desktop** runs `notify-send` (from `PATH`) when the terminal says auspex's window is not focused.
+Until it has said anything, and again after `s`, the focus is unknown: then only ends of actions are
+shown. A terminal that reports no focus at all stays unknown; inside tmux it needs
+`set -g focus-events on`. macOS has no `notify-send`: one line in the log, once.
+
+The text holds the machine's name, the action, the result and how long it took. No command output,
+journal, alert, address or store path: **anyone who knows a topic's name can read it**, so pick one
+that cannot be guessed, or use a server with access control. The topic is in `config.toml`, so
+with home-manager it is in the Nix store too.
 
 ## A failed unit's journal: `J`
 
