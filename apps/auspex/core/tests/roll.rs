@@ -14,15 +14,15 @@ use auspex_core::effects::{
     KubeRequest, LogOp, PreflightAnswer, PreflightRequest,
 };
 use auspex_core::{
-    Config, ConfirmKind, Event, FreezeConfig, Mode, Phase, RollState, RollStatus, RollingConfig,
-    SavedFreezes,
+    AlertmanagerConfig, Config, ConfirmKind, Event, FreezeConfig, Mode, Phase, RollState,
+    RollStatus, RollingConfig, SavedFreezes,
 };
 use auspex_domain::notify::{Counts, Message};
 use auspex_domain::preflight::{Edits, TreeState};
 use auspex_domain::roll::{ClusterId, EtcdPod, Node, RollRule};
 use auspex_domain::status::Badge;
 use crux_core::Request;
-use support::{Shell, clean_preflight, evaluated, observed, path};
+use support::{Shell, clean_preflight, evaluated, inventory, observed, path, unreachable};
 
 const FLEET: &str = r#"{
   "alfrost":  {"deploy": {"targetHost": "root@192.168.1.1"}},
@@ -2298,4 +2298,55 @@ fn a_roll_the_operator_stopped_is_not_told() {
     }
     assert!(s.view().quit, "the roll is over");
     assert!(told(&s).is_empty(), "{:?}", told(&s));
+}
+
+#[test]
+fn a_machine_of_a_roll_is_not_reported_lost_by_the_refresh_it_started_in() {
+    let mut s = Shell::new();
+    let config = Config {
+        alertmanager: Some(AlertmanagerConfig::default()),
+        ..config_with(k8s(), 2)
+    };
+    s.start_with(config, FLEET);
+    let mut eval = s.take_eval();
+    for m in ALL {
+        s.eval_item(&mut eval, m, evaluated(m, &new(m)));
+    }
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    for m in ALL {
+        s.probe(m, observed(&old(m), ""));
+    }
+    let mut alerts = s.alerts.remove(0);
+    s.resolve(&mut alerts, Ok(Vec::new()));
+    assert!(s.view().refresh.settled, "seen up once");
+    s.send(Event::ToggleAct);
+    s.send(Event::ConfirmAnswer(true));
+
+    // A new refresh, everything answered but the alerts: not settled when `U` is pressed.
+    s.send(Event::Refresh);
+    let mut list = s.take_inventory();
+    s.resolve(&mut list, Ok(inventory(FLEET)));
+    let mut eval = s.take_eval();
+    for m in ALL {
+        s.eval_item(&mut eval, m, evaluated(m, &new(m)));
+    }
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    for m in ALL {
+        s.probe(m, observed(&old(m), ""));
+    }
+    assert!(!s.view().refresh.settled);
+    start(&mut s, healthy_cluster());
+    pass_checks(&mut s, "luna");
+    let mut a = take_action(&mut s, "luna");
+    s.resolve(&mut a, ended(ActionResult::Failed));
+    s.probe("luna", unreachable("no route to host"));
+    // The failed update evaluates the machine again.
+    let mut eval = s.take_eval();
+    s.eval_item(&mut eval, "luna", evaluated("luna", &new("luna")));
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    let mut alerts = s.alerts.remove(0);
+    s.resolve(&mut alerts, Ok(Vec::new()));
+    assert!(s.view().refresh.settled);
+    let unreachable_message = |m: &Message| matches!(m, Message::Unreachable { .. });
+    assert!(!told(&s).iter().any(unreachable_message), "{:?}", told(&s));
 }

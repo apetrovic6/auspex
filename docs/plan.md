@@ -250,7 +250,7 @@ failed"), not a bare `✗`.
     home-manager module's `stylix` switch writes it from `config.lib.stylix.colors`.
   - **Reading omatheme's active theme** is a low-priority polish item (only enginseer uses
     nixarchy).
-- **Notifications** (built, AUS-14): ntfy (a server and topic in the config) for deploy results and
+- **Notifications** (built, AUS-14): ntfy (a server and topic in the config) for deploy and reboot results and
   machines that go unreachable. Also `notify-send` when auspex's window is not focused.
 
 ## Packaging and configuration
@@ -345,7 +345,7 @@ Acceptance:
   - apply the duplicate-IP refusal.
 - **A local SQLite log** of everything auspex does: deploy, reboot, rollback, freeze, with
   machine, commit, start, end, result and who.
-- **ntfy and desktop notifications** (built; there is no reboot action to report yet).
+- **ntfy and desktop notifications** (built).
 
 Acceptance:
 - [x] Updating one machine streams output live and records a row in SQLite.

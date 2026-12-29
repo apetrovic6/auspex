@@ -25,9 +25,12 @@ pub enum Failure {
     Failed(String),
 }
 
-/// The body is Pango markup to most notification daemons.
+/// The body is Pango markup to most notification daemons, and `notify-send` undoes backslash
+/// escapes in it first (`g_strcompress`), which would turn `\074` back into `<`. The title it
+/// takes as it is.
 fn escaped(text: &str) -> String {
-    text.replace('&', "&amp;")
+    text.replace('\\', "\\\\")
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }

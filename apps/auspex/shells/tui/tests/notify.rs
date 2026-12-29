@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use auspex_core::effects::NotifyRequest;
+use auspex_core::view::ConfirmKind;
 use auspex_core::{Event, RequestId};
 use auspex_domain::notify::{Action, Message, Outcome};
 use auspex_tui::config::{self, Settings};
@@ -139,6 +140,10 @@ fn ntfy_needs_both_url_and_topic_and_quotes_neither() {
         (
             "[ntfy]\nurl = \"https://n.example\"\ntopic = \"hunter2/../x\"",
             "ntfy.topic",
+        ),
+        (
+            "[ntfy]\nurl = \"https://n.example/hunter2\"\ntopic = \"t\"",
+            "nothing after the host",
         ),
         (
             "[ntfy]\nurl = \"https://n.example\"\ntopic = \"\"",
@@ -296,12 +301,12 @@ async fn notify_send_gets_an_argv_with_the_text_after_two_dashes_and_escaped() {
     };
     let (n, log) = notifier("", &program);
     n.set_focus(Some(false));
-    let hostile = "-u <b>&$(touch x)";
+    let hostile = "-u <b>&$(touch x)\\074";
     n.tell(&ended(Action::Update, hostile), &log);
     n.drain().await;
     assert_eq!(
         read(&dir.path().join("calls")),
-        "--app-name=auspex\n--\nauspex\nupdate of -u &lt;b&gt;&amp;$(touch x) failed\nEND\n"
+        "--app-name=auspex\n--\nauspex\nupdate of -u &lt;b&gt;&amp;$(touch x)\\\\074 failed\nEND\n"
     );
     assert!(log.lines().is_empty(), "{:?}", log.lines());
 }
@@ -413,4 +418,77 @@ fn an_unset_clock_is_left_out() {
         log.lines(),
         ["demo, not sent (ntfy and desktop): update of terra failed"]
     );
+}
+
+#[tokio::test]
+async fn a_failing_notify_send_is_said_once_until_it_works_again() {
+    let dir = common::tempdir();
+    let Some(t) = common::tools(&[]) else {
+        return;
+    };
+    let program = t.script(
+        dir.path(),
+        "notify-send",
+        "if [ -e '@dir@/broken' ]; then exit 3; fi",
+    );
+    let (n, log) = notifier("", &program);
+    let broken = dir.path().join("broken");
+    for works in [false, false, true, false, false] {
+        if works {
+            std::fs::remove_file(&broken).unwrap();
+        } else {
+            std::fs::write(&broken, "").unwrap();
+        }
+        n.tell(&ended(Action::Update, "terra"), &log);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    n.drain().await;
+    assert_eq!(log.lines().len(), 2, "{:?}", log.lines());
+}
+
+#[tokio::test]
+async fn quitting_delivers_what_an_action_that_just_ended_had_to_say() {
+    let dir = common::tempdir();
+    let Some(t) = common::tools(&["sleep"]) else {
+        return;
+    };
+    let program = t.script(
+        dir.path(),
+        "notify-send",
+        "echo > '@dir@/begun'\n@sleep@ 1\necho > '@dir@/done'",
+    );
+    let shell = common::settled_demo().await;
+    shell.set_notifier(Sink::real(&settings(""), program.into()));
+    shell.send(Event::BuildSelected);
+    let start = Instant::now();
+    while !dir.path().join("begun").exists() {
+        assert!(start.elapsed() < common::PATIENT, "the build never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shell.shutdown().await;
+    assert!(dir.path().join("done").exists(), "leaving did not wait");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_of_all_says_how_long_it_took() {
+    let shell = common::settled_demo().await;
+    shell.set_notifier(Sink::Demo);
+    shell.send(Event::ToggleAct);
+    shell.send(Event::ConfirmAnswer(true));
+    shell.send(Event::UpdateAll);
+    while shell
+        .view()
+        .confirm
+        .is_none_or(|c| c.kind != ConfirmKind::UpdateAll)
+    {
+        shell.changed().await;
+    }
+    shell.send(Event::ConfirmAnswer(true));
+    let told = |l: &String| l.starts_with("demo, not sent") && l.contains("update of all");
+    while !shell.log.lines().iter().any(told) {
+        shell.changed().await;
+    }
+    let lines = shell.log.lines();
+    let line = lines.iter().find(|l| told(l)).unwrap();
+    assert!(line.contains(" after "), "{line}");
 }

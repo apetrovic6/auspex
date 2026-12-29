@@ -42,7 +42,8 @@ fn store(name: &str) -> String {
 fn eval_ok(t: &Tools, dir: &Path) -> PathBuf {
     let line = |m: &str| {
         format!(
-            r#"{{"attr":"{m}","attrPath":["{m}"],"drvPath":"{}.drv","outputs":{{"out":"{}"}}}}"#,
+            r#"{{"attr":"{m}","attrPath":["{m}"],"system":"{}-linux","drvPath":"{}.drv","outputs":{{"out":"{}"}}}}"#,
+            std::env::consts::ARCH,
             store(&format!("nixos-system-{m}")),
             store(&format!("nixos-system-{m}"))
         )
@@ -917,4 +918,107 @@ fn a_long_burst_of_typeahead_behind_s_is_not_replayed_when_auspex_is_back() {
         "keys from the burst were replayed after ssh:\n{}",
         run.pty.text()
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Focus (AUS-14): what the terminal says decides what reaches the desktop
+// ---------------------------------------------------------------------------------------
+
+const FOCUSED: &[u8] = b"\x1b[I";
+const UNFOCUSED: &[u8] = b"\x1b[O";
+
+/// Waits for `file` to have `n` lines.
+fn lines(run: &Run, file: &str, n: usize) {
+    run.pty.wait_until(&format!("{n} lines in {file}"), |_| {
+        run.read(file).lines().count() >= n
+    });
+}
+
+/// A `notify-send` (where `common::auspex` points the program) that records the text of each
+/// notification, and, for a real run, a `nix` that records each build.
+fn record(run: &Run, inventory: Option<&str>) -> Option<()> {
+    let t = tools(&[])?;
+    t.script(
+        run.dir.path(),
+        "no-notify-send",
+        "for last; do :; done\nprintf '%s\\n' \"$last\" >> '@dir@/told'",
+    );
+    if let Some(inventory) = inventory {
+        t.script(
+            run.dir.path(),
+            "nix",
+            &format!(
+                "case \" $* \" in *' build '*) echo built >> '@dir@/built';; \
+                 *) printf '%s\\n' '{inventory}';; esac"
+            ),
+        );
+    }
+    Some(())
+}
+
+/// `b`, and time for its end to have been told, if it is going to be.
+fn build(run: &mut Run, nth: usize) {
+    run.pty.send(b"b");
+    lines(run, "built", nth);
+    std::thread::sleep(Duration::from_secs(2));
+}
+
+#[test]
+fn the_terminals_focus_events_decide_and_the_handoff_forgets_them() {
+    let Some(mut run) = Run::start("", INVENTORY, &exits_with(0)) else {
+        return;
+    };
+    if record(&run, Some(INVENTORY)).is_none() {
+        return;
+    }
+    run.act();
+    run.pty.send(FOCUSED);
+    build(&mut run, 1);
+    assert_eq!(run.read("told"), "", "focused: nothing");
+    run.pty.send(UNFOCUSED);
+    build(&mut run, 2);
+    lines(&run, "told", 1);
+    run.pty.send(FOCUSED);
+    run.pty.send(b"s");
+    run.wait_for_login();
+    run.pty.send(b"exit\n");
+    run.pty.wait_for_text("ssh to luna exited (code 0)");
+    // What was true before ssh had the terminal is not known to be true now.
+    build(&mut run, 3);
+    lines(&run, "told", 2);
+    run.pty.send(b"q");
+    assert_eq!(run.pty.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn the_demo_never_runs_notify_send() {
+    let Some(t) = tools(&["setsid"]) else {
+        return;
+    };
+    let dir = tempdir();
+    let mut cmd = auspex(dir.path());
+    cmd.arg("--demo").env("TERM", "xterm-256color");
+    let mut run = Run {
+        pty: spawn(&cmd, t.get("setsid")),
+        dir,
+    };
+    if record(&run, None).is_none() {
+        return;
+    }
+    run.pty.wait_for_text("terra");
+    // Unfocused, so a real sender would certainly be called.
+    run.pty.send(UNFOCUSED);
+    // The demo's build is over in a few seconds; the Log tab says what it did not send.
+    std::thread::sleep(Duration::from_secs(5));
+    run.pty.send(b"b");
+    run.pty.send(b"L");
+    // The build is over, and the Log tab says what the demo did not send.
+    run.pty.wait_for_text("demo, not sent");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(run.read("told"), "");
+    // The first `q` closes the Log tab, the second quits.
+    run.pty.send(b"q");
+    std::thread::sleep(Duration::from_millis(500));
+    run.pty.send(b"q");
+    assert_eq!(run.pty.wait_exit().code(), Some(0));
 }

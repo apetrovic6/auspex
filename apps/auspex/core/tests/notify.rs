@@ -243,3 +243,53 @@ fn an_update_that_ends_before_the_refresh_settles_still_excuses_its_machine() {
     scan(&mut s, [down(), up(), up()]);
     assert_eq!(told(&mut s), lost(&["luna"]));
 }
+
+/// `X`, luna's name, Enter.
+fn reboot(s: &mut Shell) -> crux_core::Request<auspex_core::effects::ActionRequest> {
+    s.send(Event::ToggleAct);
+    s.send(Event::ConfirmAnswer(true));
+    s.send(Event::RebootSelected);
+    for c in "luna".chars() {
+        s.send(Event::ConfirmChar(c));
+    }
+    s.send(Event::ConfirmSubmit);
+    s.take_action()
+}
+
+#[test]
+fn how_a_reboot_ends_is_told() {
+    for (result, outcome) in [
+        (ActionResult::Succeeded, Some(Outcome::Succeeded)),
+        // Asked for and refused by the machine, or never asked for: both are `Failed`.
+        (ActionResult::Failed, Some(Outcome::Failed)),
+        (ActionResult::TimedOut, Some(Outcome::TimedOut)),
+        (ActionResult::Cancelled, None),
+        (ActionResult::Refused, None),
+    ] {
+        let mut s = started(up());
+        let mut action = reboot(&mut s);
+        s.resolve(&mut action, end(result));
+        let expected = outcome.map(|outcome| Message::Ended {
+            action: Action::Reboot,
+            machine: "luna".to_owned(),
+            outcome,
+        });
+        assert_eq!(told(&mut s), Vec::from_iter(expected), "{result:?}");
+    }
+}
+
+#[test]
+fn a_machine_being_rebooted_is_not_reported_lost() {
+    let mut s = started(up());
+    let mut action = reboot(&mut s);
+    scan(&mut s, [down(), down(), up()]);
+    assert_eq!(told(&mut s), lost(&["sol"]), "luna is rebooting");
+    s.resolve(&mut action, end(ActionResult::TimedOut));
+    s.notifications.clear();
+    scan(&mut s, [down(), down(), up()]);
+    assert_eq!(
+        told(&mut s),
+        lost(&["luna"]),
+        "still down once auspex let go"
+    );
+}

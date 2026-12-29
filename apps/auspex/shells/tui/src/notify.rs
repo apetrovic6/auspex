@@ -84,8 +84,8 @@ pub struct Notifier {
     started: Mutex<HashMap<RequestId, Instant>>,
     tasks: TaskTracker,
     cancel: CancellationToken,
-    /// "No desktop notifications here" is said once.
-    unavailable_said: Arc<AtomicBool>,
+    /// That the desktop does not work is said once, until it works again.
+    desktop_said: Arc<AtomicBool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -106,6 +106,11 @@ impl Notifier {
     /// Starts the clock for `id`.
     pub fn started(&self, id: RequestId) {
         lock(&self.started).insert(id, Instant::now());
+    }
+
+    /// Stops the clock for `id`: it ended in a way nobody is told about.
+    pub fn forget(&self, id: RequestId) {
+        lock(&self.started).remove(&id);
     }
 
     /// Sends `request` wherever it belongs, without waiting.
@@ -171,7 +176,7 @@ impl Notifier {
     }
 
     fn show(&self, program: OsString, body: String, log: Arc<Log>) {
-        let said = Arc::clone(&self.unavailable_said);
+        let said = Arc::clone(&self.desktop_said);
         if cfg!(target_os = "macos") {
             if !said.swap(true, Ordering::SeqCst) {
                 log.line("desktop notifications are not supported on macOS");
@@ -182,14 +187,17 @@ impl Notifier {
         self.tasks.spawn(async move {
             let shown = desktop::notify(&program, TITLE, &body, desktop::TIMEOUT, &cancel).await;
             match shown {
-                Ok(Ok(())) | Err(_) => {}
+                Ok(Ok(())) => said.store(false, Ordering::SeqCst),
+                Err(_) => {}
                 Ok(Err(desktop::Failure::Missing)) => {
                     if !said.swap(true, Ordering::SeqCst) {
                         log.line("no desktop notifications: notify-send is not installed");
                     }
                 }
                 Ok(Err(desktop::Failure::Failed(why))) => {
-                    log.line(&format!("notification not sent: {why}"));
+                    if !said.swap(true, Ordering::SeqCst) {
+                        log.line(&format!("notification not sent: {why}"));
+                    }
                 }
             }
         });

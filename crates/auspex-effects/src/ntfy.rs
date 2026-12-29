@@ -46,6 +46,19 @@ impl Target {
     /// Which of the two is wrong, naming its key and quoting neither value.
     pub fn new(url: &str, topic: &str, with_token: bool) -> Result<Self, String> {
         let url = base_url(url).map_err(|e| format!("`ntfy.url`: {e}"))?;
+        // ntfy takes JSON at its root only: posted to `/<topic>`, the JSON itself would be
+        // published as the message, and answered with 200.
+        if url.path() != "/" {
+            return Err(
+                "`ntfy.url` is the server's address with nothing after the host, such as \
+                 https://ntfy.example.org; the topic goes in `ntfy.topic`"
+                    .to_owned(),
+            );
+        }
+        // Refused here, where nothing is quoted: the client's own error names the whole URL.
+        if url.as_str().parse::<http::Uri>().is_err() {
+            return Err("`ntfy.url`: not an address that can be requested".to_owned());
+        }
         if with_token && url.scheme() != "https" && !forge::is_loopback(&url) {
             return Err(
                 "`ntfy.url`: must be https: the token is sent with every message".to_owned(),
@@ -63,7 +76,7 @@ impl Target {
 }
 
 /// Publishes `message` under `title`. `token_file` is read now, and refused if others can reach
-/// it; its token is sent as `Authorization: Bearer`.
+/// it; its token is sent as `Authorization: Bearer`. `timeout` covers the read and the request.
 ///
 /// # Errors
 ///
@@ -77,19 +90,46 @@ pub async fn publish(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Result<(), String>, Cancelled> {
-    let token = match token_file {
-        None => None,
-        Some(path) => {
-            let path = path.to_path_buf();
-            let read = tokio::task::spawn_blocking(move || {
-                forge::read_secret_file("ntfy token file", &path)
-            });
-            match read.await {
-                Ok(Ok(token)) => Some(token),
-                Ok(Err(why)) => return Ok(Err(why)),
-                Err(e) => return Ok(Err(format!("ntfy token file: cannot read it: {e}"))),
-            }
+    let path = token_file.map(Path::to_path_buf);
+    let token = async move {
+        let Some(path) = path else { return Ok(None) };
+        let read =
+            tokio::task::spawn_blocking(move || forge::read_secret_file("ntfy token file", &path));
+        match read.await {
+            Ok(token) => token.map(Some),
+            Err(e) => Err(format!("ntfy token file: cannot read it: {e}")),
         }
+    };
+    within(
+        timeout,
+        send(client, target, token, title, message, timeout, cancel),
+    )
+    .await
+}
+
+/// `send`, given up after `timeout`.
+async fn within(
+    timeout: Duration,
+    send: impl Future<Output = Result<Result<(), String>, Cancelled>>,
+) -> Result<Result<(), String>, Cancelled> {
+    tokio::time::timeout(timeout, send)
+        .await
+        .unwrap_or_else(|_| Ok(Err("ntfy: no answer in time".to_owned())))
+}
+
+/// [`publish`] once there is a way to get the token.
+async fn send(
+    client: &HttpClient,
+    target: &Target,
+    token: impl Future<Output = Result<Option<Token>, String>>,
+    title: &str,
+    message: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Result<(), String>, Cancelled> {
+    let token = match token.await {
+        Ok(token) => token,
+        Err(why) => return Ok(Err(why)),
     };
     let authorization = match token.as_ref().map(Token::bearer).transpose() {
         Ok(a) => a,
@@ -125,4 +165,40 @@ pub async fn publish(
             format!("ntfy: {why}"),
         ))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_that_never_comes_is_given_up_after_five_seconds() {
+        let client = HttpClient::new().unwrap();
+        let target = Target::new("http://127.0.0.1:1", "t", true).unwrap();
+        let cancel = CancellationToken::new();
+        let before = tokio::time::Instant::now();
+        let send = send(
+            &client,
+            &target,
+            std::future::pending(),
+            "t",
+            "m",
+            TIMEOUT,
+            &cancel,
+        );
+        let out = tokio::time::timeout(Duration::from_secs(60), within(TIMEOUT, send))
+            .await
+            .expect("bounded");
+        assert_eq!(out.unwrap(), Err("ntfy: no answer in time".to_owned()));
+        assert!(before.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn an_address_hyper_refuses_is_refused_without_being_quoted() {
+        // `url` takes a host of any length; `http::Uri` does not.
+        let url = format!("http://{}example", "secret.".repeat(12_000));
+        let why = Target::new(&url, "t", false).unwrap_err();
+        assert!(why.contains("ntfy.url"), "{why}");
+        assert!(!why.contains("secret"), "{why}");
+    }
 }

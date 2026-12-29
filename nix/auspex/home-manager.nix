@@ -103,6 +103,8 @@ let
   # `https` without credentials, whitespace or a character a host cannot hold; what only the
   # parser can see (a port out of range, an unmatched bracket) is refused by auspex at start.
   httpsUrl = types.strMatching "https://[^@/?#<>^|%\\[:space:][:cntrl:]]+([/?#][^[:space:][:cntrl:]]*)?";
+  # Where a token may be sent, as auspex has it: https, or this machine.
+  tokenSafeUrl = "(https://.*|http://(localhost|127\\.[0-9]+\\.[0-9]+\\.[0-9]+|\\[::1])(:[0-9]+)?/?)";
   expandHome =
     path:
     if lib.hasPrefix "~/" path then
@@ -182,7 +184,7 @@ in
           url = optional types.str "Alertmanager URL; its firing alerts are shown on each machine. Omit it and nothing is asked or shown.";
         };
         ntfy = section {
-          url = optional types.str "ntfy server URL (http or https, no credentials). With `ntfy.topic`, a message is published when an update or an update of all ends and when a machine stops answering. Set both or neither; without them nothing is ever sent.";
+          url = optional types.str "ntfy server URL (http or https, no credentials): the server's address with nothing after the host, not the topic's page. With `ntfy.topic`, a message is published when an update or an update of all ends and when a machine stops answering. Set both or neither; without them nothing is ever sent.";
           topic = optional (types.strMatching "[A-Za-z0-9_-]{1,64}") "The ntfy topic, 1 to 64 of letters, digits, `_` and `-`. Anyone who knows it can read the messages (machine names and results), and it is written to config.toml and so to the Nix store.";
           token_file = optional (types.either types.str types.path) "A file holding an ntfy access token, sent as `Authorization: Bearer …`, read at each message (mode 0600, yours; a leading ~/ is your home directory; never the token itself; refused in the Nix store). The URL must then be https or this machine.";
         };
@@ -299,6 +301,11 @@ in
           {
             assertion = !hasNtfyTokenFile || !lib.hasPrefix "${builtins.storeDir}/" ntfyTokenFilePath;
             message = "programs.auspex.settings.ntfy.token_file is a ${builtins.storeDir} path, which is world-readable. Use a path outside the store that only you can read, such as \"~/.config/auspex/ntfy-token\".";
+          }
+          {
+            assertion =
+              !(hasNtfyTokenFile && pruned.ntfy ? url) || builtins.match tokenSafeUrl pruned.ntfy.url != null;
+            message = "programs.auspex.settings.ntfy.url must be https (or this machine) when ntfy.token_file is set: the token is sent with every message, and auspex refuses the file.";
           }
           {
             assertion = builtins.all (p: !lib.hasPrefix "${builtins.storeDir}/" p) runnerTokenFiles;

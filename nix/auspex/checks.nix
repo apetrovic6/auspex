@@ -512,8 +512,23 @@ let
     topic = "fleet-example";
   };
   tildeNtfy = withNtfy (ntfyPair // { token_file = "~/.config/auspex/ntfy-token"; });
+  # A token over plain http only to this machine.
+  tokenTo =
+    url:
+    withNtfy (
+      ntfyPair
+      // {
+        inherit url;
+        token_file = "~/t";
+      }
+    );
   ntfyOK =
     assertionsHold tildeNtfy
+    && !assertionsHold (tokenTo "http://ntfy.example.org")
+    && !assertionsHold (tokenTo "http://localhost.example.org")
+    && assertionsHold (tokenTo "http://127.0.0.1:8080")
+    && assertionsHold (tokenTo "http://[::1]/")
+    && assertionsHold (withNtfy (ntfyPair // { url = "http://ntfy.example.org"; }))
     && assertionsHold (withNtfy ntfyPair)
     && !assertionsHold (withNtfy (removeAttrs ntfyPair [ "topic" ]))
     && !assertionsHold (withNtfy (removeAttrs ntfyPair [ "url" ]))

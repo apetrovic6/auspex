@@ -1608,6 +1608,9 @@ impl Shell {
                     detail: (!end.summary.is_empty()).then(|| end.summary.join(" | ")),
                 });
             }
+            if matches!(end.result, ActionResult::Cancelled | ActionResult::Refused) {
+                shell.notifier.forget(op.id);
+            }
             answer(&shell, end);
         });
     }

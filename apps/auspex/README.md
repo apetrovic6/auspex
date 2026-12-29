@@ -837,18 +837,23 @@ and `--json` never send anything, and `--demo` only writes in the Log tab what i
 | What | ntfy | desktop |
 |---|---|---|
 | an update succeeded, failed or timed out | yes | yes |
+| a reboot succeeded, failed or was not confirmed | yes | yes |
 | an update of all ended (one message, with its counts) | yes | yes |
 | a build succeeded, failed or timed out | no | yes |
 | machines that answered before are unreachable (one message for all of them) | yes | yes |
 
 Nothing is said about an action you stopped, or one refused before it started (a roll in which
-every machine was refused or skipped included).
+every machine was refused or skipped included). A reboot that failed or was not confirmed is
+told even when nothing was asked of the machine: you pressed the key and may have left. "Not
+confirmed" means no new boot was seen in time, and the request may or may not have arrived.
 
 **Unreachable** compares two refreshes, so it needs a second one (`r`): the first has nothing to
-compare with. A refresh that ran into `timeouts.settle` is not compared, a machine auspex updated
-during the refresh is left out, and a machine is told once until it has been seen reachable.
+compare with. auspex only looks when it is refreshed: nothing is watched in between. Any ssh
+failure counts as unreachable, so a locked ssh agent or a changed host key can report machines
+that are up. A refresh that ran into `timeouts.settle` is not compared, a machine auspex updated or
+rebooted during the refresh is left out, and a machine is told once until it has been seen reachable.
 
-**ntfy** is one `POST` to `ntfy.url` (JSON publishing: the topic is in the body, never in a URL or
+**ntfy** is one `POST` to `ntfy.url`, the server's address with no path (JSON publishing: the topic is in the body, never in a URL or
 a header), 5 seconds, no retry, no redirect. `token_file` holds an access token, sent as `Bearer`:
 read at each message, refused if group or others can reach it or you do not own it, and then the
 URL must be `https` (or this machine). A failure is one line in the Log tab and changes nothing
