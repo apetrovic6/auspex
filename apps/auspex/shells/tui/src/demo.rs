@@ -483,6 +483,21 @@ pub enum Fault {
     Reboot,
 }
 
+/// How many vars fetches run, and the most that ever did at once.
+#[derive(Debug, Default)]
+pub struct VarsRuns {
+    running: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl VarsRuns {
+    /// The most that ran at once.
+    #[must_use]
+    pub fn most(&self) -> usize {
+        self.most.load(Ordering::SeqCst)
+    }
+}
+
 /// The script. `Demo::default()` is what `--demo` runs; the fields exist for the shell's
 /// own tests, to make the evaluator or Alertmanager misbehave in ways the shell must not hide.
 #[derive(Debug, Default)]
@@ -497,6 +512,9 @@ pub struct Demo {
     pub hang_behind: Option<Arc<AtomicUsize>>,
     /// The listings of a machine's files never answer and ignore their cancel.
     pub hang_files: bool,
+    /// The vars fetches take a while to stop when cancelled, as a process takes to be reaped;
+    /// counts how many ran at once.
+    pub slow_vars: Option<Arc<VarsRuns>>,
     /// Run `u` and `b` for real, with these adapters (fake `clan` and `nix` programs), over the
     /// scripted fleet. `None`: actions are scripted too and touch nothing.
     pub real_actions: Option<Box<crate::backend::Real>>,
@@ -747,7 +765,18 @@ impl Demo {
         if let Some(real) = &self.real_actions {
             return real.vars(op, cancel).await;
         }
-        after(300, cancel).await?;
+        if let Some(runs) = &self.slow_vars {
+            let running = runs.running.fetch_add(1, Ordering::SeqCst) + 1;
+            runs.most.fetch_max(running, Ordering::SeqCst);
+            let answer = after(300, cancel).await;
+            if answer.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            runs.running.fetch_sub(1, Ordering::SeqCst);
+            answer?;
+        } else {
+            after(300, cancel).await?;
+        }
         Ok(Ok(scripted_vars(&op.machine)))
     }
 
@@ -995,6 +1024,7 @@ impl Demo {
             },
             lines_dropped: 0,
             long_lines: 0,
+            unread: false,
         }))
     }
 }

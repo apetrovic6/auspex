@@ -86,6 +86,17 @@ fn screen(w: &World, width: u16) -> String {
     render(&w.shell.view(), &mut ui, &km, &[], width, 60)
 }
 
+/// The tab's own lines: the status bar behind it says `prom: ok` once that answer is in, so
+/// nothing about a status is asserted on the screen.
+fn tab(w: &World) -> String {
+    let view = w.shell.view().vars.expect("the tab is open");
+    auspex_tui::vars::lines(&view)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Everything a value could have leaked into.
 fn everywhere(w: &World) -> String {
     let view = w.shell.view();
@@ -176,15 +187,14 @@ echo \"$pid $pgrp\" > '@dir@/group'
         "{nix_argv:?}"
     );
 
-    let got = screen(&w, 120);
+    let got = tab(&w);
     for want in [
-        "vars: alfrost",
-        "1 missing, 1 needs regeneration, 1 needs re-encryption, 1 ok",
+        "1 missing, 1 needs regeneration, 1 needs re-encryption, 1 unknown",
         "wg: missing",
-        "no value: k",
         "gone: needs regeneration [only in clan's check]",
         "root-password: needs re-encryption [shared]",
-        "openssh: ok",
+        "openssh: unknown",
+        "  no value: k",
         "run: clan vars generate alfrost",
         "run: clan vars fix alfrost",
     ] {
@@ -199,7 +209,7 @@ async fn all_ok_and_no_vars_are_said() {
     let Some(t) = tools(&[]) else { return };
     let w = world(&t, &check(ALL_VALID, 0), NAMES, Duration::from_secs(60));
     fetched(&w).await;
-    assert!(screen(&w, 120).contains("all 3 ok"), "{}", screen(&w, 120));
+    assert!(tab(&w).contains("all 3 ok"), "{}", tab(&w));
     w.shell.shutdown().await;
 
     let w = world(
@@ -209,7 +219,7 @@ async fn all_ok_and_no_vars_are_said() {
         Duration::from_secs(60),
     );
     fetched(&w).await;
-    assert!(screen(&w, 120).contains("no vars"), "{}", screen(&w, 120));
+    assert!(tab(&w).contains("no vars"), "{}", tab(&w));
     w.shell.shutdown().await;
 }
 
@@ -231,7 +241,7 @@ async fn a_check_that_fails_or_prints_something_else_makes_nothing_ok() {
     ] {
         let w = world(&t, &clan, NAMES, Duration::from_secs(60));
         fetched(&w).await;
-        let got = screen(&w, 120);
+        let got = tab(&w);
         assert!(got.contains(want), "{want}: {got}");
         assert!(got.contains("openssh: unknown"), "{got}");
         assert!(!got.contains(": ok"), "{got}");
@@ -253,7 +263,7 @@ async fn a_failed_listing_leaves_the_problems_and_says_so() {
     ] {
         let w = world(&t, &clan, &nix, Duration::from_secs(60));
         fetched(&w).await;
-        let got = screen(&w, 120);
+        let got = tab(&w);
         for want in [want, "wg: missing", "without the full list"] {
             assert!(got.contains(want), "{want}: {got}");
         }
@@ -269,14 +279,14 @@ async fn a_failed_listing_leaves_the_problems_and_says_so() {
 #[tokio::test]
 async fn hostile_names_reach_the_screen_harmless() {
     let Some(t) = tools(&[]) else { return };
-    let nix = r#"echo '{"a\u001b[2J\u202eb":{"share":false,"files":[]}}'"#;
+    let nix = r#"echo '{"a\u001b[2J\u202eb":{"share":false,"files":[]},"cd":{"share":false,"files":["e"]}}'"#;
     let clan = check(
         "echo 'Missing secret vars:' >&2\nprintf '  - c\\033[31md/e\\n' >&2",
         1,
     );
     let w = world(&t, &clan, nix, Duration::from_secs(60));
     fetched(&w).await;
-    let got = screen(&w, 120);
+    let got = tab(&w);
     assert!(
         got.contains("ab: ok") && got.contains("cd: missing"),
         "{got}"
@@ -322,9 +332,9 @@ async fn all_dead(w: &World) {
 #[tokio::test]
 async fn a_hang_ends_at_the_deadline() {
     let Some(t) = tools(&["sleep"]) else { return };
-    let w = world(&t, HANG, NAMES, Duration::from_secs(2));
+    let w = world(&t, HANG, NAMES, Duration::from_secs(20));
     fetched(&w).await;
-    let got = screen(&w, 120);
+    let got = tab(&w);
     assert!(got.contains("timed out"), "{got}");
     assert!(got.contains("openssh: unknown"), "{got}");
     all_dead(&w).await;
@@ -349,5 +359,104 @@ async fn closing_asking_again_and_moving_kill_it_and_never_two_run() {
     assert_eq!(w.shell.view().vars, None);
     all_dead(&w).await;
     assert_eq!(read(w.dir.path(), "overlap"), "");
+    w.shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn names_with_slashes_and_spaces_are_told_against_nixs_list() {
+    let Some(t) = tools(&[]) else { return };
+    let nix = r#"echo '{"wifi.a/b":{"share":false,"files":["password"]},"wg":{"share":true,"files":["my key","k"]}}'"#;
+    let clan = check(
+        "echo 'Missing secret vars:' >&2
+echo '  - wifi.a/b/password' >&2
+echo '  - wg/my key' >&2
+echo 'Invalid generators (outdated invalidation hash):' >&2
+echo '  - wg' >&2",
+        1,
+    );
+    let w = world(&t, &clan, nix, Duration::from_secs(60));
+    fetched(&w).await;
+    assert_eq!(
+        tab(&w),
+        "2 missing
+wg: missing [shared]
+  missing or no access: my key
+  also needs regeneration
+wifi.a/b: missing
+  no value: password
+run: clan vars generate alfrost"
+    );
+    // The indent that tells a file from a generator survives the wrapping.
+    for width in [40, 120] {
+        let got = screen(&w, width);
+        assert!(got.contains("│  no value: password"), "{got}");
+        assert!(got.contains("│  missing or no access:"), "{got}");
+    }
+    w.shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_listing_never_says_no_vars() {
+    let Some(t) = tools(&[]) else { return };
+    let w = world(&t, &check(ALL_VALID, 0), "exit 1", Duration::from_secs(60));
+    fetched(&w).await;
+    let got = tab(&w);
+    assert!(got.contains("clan found nothing wrong"), "{got}");
+    assert!(!got.contains("no vars"), "{got}");
+    w.shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cut_list_is_not_a_full_verdict_nor_a_failed_one() {
+    let Some(t) = tools(&[]) else { return };
+    let many: Vec<String> = (0..=500)
+        .map(|i| format!(r#""g{i}":{{"share":true,"files":[]}}"#))
+        .collect();
+    let nix = format!("echo '{{{}}}'", many.join(","));
+    let w = world(&t, &check(ALL_VALID, 0), &nix, Duration::from_secs(60));
+    fetched(&w).await;
+    let got = tab(&w);
+    for want in [
+        "only the first 500 generators are listed",
+        "the 500 shown are ok",
+        "g0: ok [shared]",
+    ] {
+        assert!(got.contains(want), "{want}: {got}");
+    }
+    assert!(
+        !got.contains("without the full list") && !got.contains("all 500"),
+        "{got}"
+    );
+    w.shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn output_still_held_open_after_clan_exits_leaves_nothing_ok() {
+    let Some(t) = tools(&["setsid", "sleep", "sh"]) else {
+        return;
+    };
+    // A process outside clan's group keeps stderr, past the grace given to read it.
+    let body = "echo 'Missing secret vars:' >&2
+echo '  - wg/k' >&2
+@setsid@ @sh@ -c 'echo $$ >> \"@dir@/held\"; exec @sleep@ 3' &
+while [ ! -s '@dir@/held' ]; do @sleep@ 0.02; done";
+    let w = world(&t, &check(body, 1), NAMES, Duration::from_secs(60));
+    fetched(&w).await;
+    let got = tab(&w);
+    assert!(got.contains("wg: missing"), "{got}");
+    assert!(got.contains("openssh: unknown"), "{got}");
+    assert!(got.contains("does not know"), "{got}");
+    w.shell.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_names_eval_has_the_evaluations_memory_limit() {
+    let Some(t) = tools(&[]) else { return };
+    let nix = format!("ulimit -v > '@dir@/limit'\n{NAMES}");
+    let w = world(&t, &check(ALL_VALID, 0), &nix, Duration::from_secs(60));
+    fetched(&w).await;
+    // `Real::for_actions` is given 1024 MiB; `ulimit -v` counts KiB.
+    assert_eq!(read(w.dir.path(), "limit").trim(), "1048576");
     w.shell.shutdown().await;
 }

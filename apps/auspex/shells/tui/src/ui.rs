@@ -1052,7 +1052,15 @@ pub fn help_lines(keymap: &Keymap) -> Vec<(String, String)> {
             } else {
                 keys.join(" ")
             };
-            (keys, a.description().to_owned())
+            let what = match a {
+                // Its key inside the tab is whatever scans.
+                Action::Vars => keymap.keys_for(Action::Refresh).first().map_or_else(
+                    || "vars tab".to_owned(),
+                    |k| format!("vars tab ({k} there: ask again)"),
+                ),
+                _ => a.description().to_owned(),
+            };
+            (keys, what)
         })
         .collect();
     // One row for both: every row of the overlay costs a short pane a badge of the legend.
@@ -1879,6 +1887,17 @@ fn draw_runners(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ct
 }
 
 /// The vars tab (`v`): over the list, wrapped, scrolled by the same keys. Read-only.
+/// [`wrap`] that keeps a line's leading spaces, on every row it takes: a file's line is told
+/// from a generator's by its indent.
+fn indented(text: &str, width: usize) -> Vec<String> {
+    let body = text.trim_start_matches(' ');
+    let pad = &text[..(text.len() - body.len()).min(width.saturating_sub(1))];
+    wrap(body, width - pad.len())
+        .into_iter()
+        .map(|row| format!("{pad}{row}"))
+        .collect()
+}
+
 fn draw_vars(frame: &mut Frame, area: Rect, vars: &VarsView, ui: &mut Ui, ctx: &Context<'_>) {
     use crate::vars::{self, Kind as VKind};
     let theme = ctx.theme;
@@ -1892,7 +1911,7 @@ fn draw_vars(frame: &mut Frame, area: Rect, vars: &VarsView, ui: &mut Ui, ctx: &
     let width = usize::from(rect.width.saturating_sub(2)).max(1);
     let rows: Vec<(VKind, String)> = vars::lines(vars)
         .into_iter()
-        .flat_map(|(kind, text)| wrap(&text, width).into_iter().map(move |r| (kind, r)))
+        .flat_map(|(kind, text)| indented(&text, width).into_iter().map(move |r| (kind, r)))
         .collect();
     let inner_height = usize::from(rect.height.saturating_sub(2));
     let last_start = rows.len().saturating_sub(inner_height.max(1));

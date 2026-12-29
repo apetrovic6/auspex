@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use auspex_core::{JournalState, JournalView, ViewModel};
+use auspex_core::{JournalState, JournalView, VarsState, VarsView, ViewModel};
 use auspex_domain::journal::Journal;
+use auspex_domain::vars::{VarRow, VarStatus, VarsReport, Wrong};
 use auspex_tui::input::Prompt;
 use auspex_tui::keymap::Keymap;
 use auspex_tui::ui::{Ui, wrap};
@@ -157,9 +158,11 @@ enum State {
     Journal,
     JournalScrolled,
     JournalSentence,
+    Vars,
+    VarsScrolled,
 }
 
-const STATES: [State; 10] = [
+const STATES: [State; 12] = [
     State::List,
     State::Detail,
     State::Help,
@@ -170,6 +173,8 @@ const STATES: [State; 10] = [
     State::Journal,
     State::JournalScrolled,
     State::JournalSentence,
+    State::Vars,
+    State::VarsScrolled,
 ];
 
 /// Escape sequences and control characters, as a journal could carry them.
@@ -206,12 +211,47 @@ fn journal(state: State) -> Option<JournalView> {
     })
 }
 
+/// The vars tab over names that no sanitiser has seen.
+fn vars(state: State) -> Option<VarsView> {
+    if !matches!(state, State::Vars | State::VarsScrolled) {
+        return None;
+    }
+    let names: Vec<String> = NASTY
+        .iter()
+        .map(|n| format!("{n} {}", long_word()))
+        .chain([CONTROLS.to_owned()])
+        .collect();
+    let rows = names
+        .iter()
+        .map(|name| VarRow {
+            generator: name.clone(),
+            status: VarStatus::Missing,
+            shared: Some(true),
+            wrong: Wrong {
+                missing_secret: names.iter().cloned().collect(),
+                invalid: true,
+                ..Wrong::default()
+            },
+            only_in_check: true,
+        })
+        .collect();
+    Some(VarsView {
+        machine: format!("{}{CONTROLS}", NASTY[0]),
+        state: VarsState::Read(VarsReport {
+            rows,
+            check_note: Some(CONTROLS.to_owned()),
+            list_note: Some(long_word()),
+            list_cut: false,
+        }),
+    })
+}
+
 fn ui_for(state: State) -> (Ui, bool) {
     let mut ui = Ui::default();
     let text = format!("{} {}", NASTY.join(""), long_word());
     let mut help = false;
     match state {
-        State::List | State::Journal | State::JournalSentence => {}
+        State::List | State::Journal | State::JournalSentence | State::Vars => {}
         State::Detail => ui.input.detail_open = true,
         State::Help => help = true,
         State::Search => {
@@ -224,6 +264,7 @@ fn ui_for(state: State) -> (Ui, bool) {
         State::Log => ui.input.log_open = true,
         State::Message => ui.input.message = Some(text),
         State::JournalScrolled => ui.input.journal_back = usize::MAX,
+        State::VarsScrolled => ui.input.vars_scroll = usize::MAX,
     }
     (ui, help)
 }
@@ -278,6 +319,7 @@ async fn every_view_at_every_size_draws_and_returns() {
                 let mut v = view.clone();
                 v.help_open = help;
                 v.journal = journal(state);
+                v.vars = vars(state);
                 // A spinner frame other than 0, so the pending glyphs are drawn too.
                 ui.frame = u64::from(w) * 3;
                 let _ = render(&v, &mut ui, &km, &log, w, h);

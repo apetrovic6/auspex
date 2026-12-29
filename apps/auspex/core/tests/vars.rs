@@ -3,7 +3,7 @@
 
 mod support;
 
-use auspex_core::effects::EvalAnswer;
+use auspex_core::effects::{ActionEnd, ActionResult, EvalAnswer};
 use auspex_core::{Config, Event, RequestId, VarsState, VarsView};
 use auspex_domain::vars::{Findings, Listing, VarsReport, join};
 use support::*;
@@ -129,4 +129,31 @@ fn an_update_takes_clan_from_it() {
     shell.send(Event::Vars);
     assert_eq!(tab(&shell).state, VarsState::Busy);
     assert!(shell.vars.is_empty());
+}
+
+#[test]
+fn only_a_running_update_holds_clan() {
+    let mut shell = ready_to_update();
+    shell.send(Event::BuildSelected);
+    assert_eq!(shell.actions.len(), 1, "a build is running");
+    shell.send(Event::Vars);
+    assert_eq!(tab(&shell).state, VarsState::Loading);
+
+    let mut shell = ready_to_update();
+    shell.send(Event::UpdateSelected);
+    let mut checks = shell.take_preflight();
+    shell.resolve(&mut checks, clean_preflight());
+    shell.send(Event::ConfirmAnswer(true));
+    let mut update = shell.take_action();
+    shell.resolve(
+        &mut update,
+        ActionEnd {
+            result: ActionResult::Failed,
+            exit_code: Some(1),
+            summary: Vec::new(),
+            explanation: None,
+        },
+    );
+    shell.send(Event::Vars);
+    assert_eq!(tab(&shell).state, VarsState::Loading);
 }

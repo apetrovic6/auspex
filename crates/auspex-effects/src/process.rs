@@ -569,6 +569,17 @@ impl<R: AsyncRead + Unpin> Lines<R> {
     }
 }
 
+/// The address space an evaluation may have: `mib`, or this process's own hard limit when that
+/// is lower (it cannot be raised). `None` where no limit can be set.
+pub fn address_space_limit(mib: u32) -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let wanted = u64::from(mib.max(1)) << 20;
+    let hard = rustix::process::getrlimit(rustix::process::Resource::As).maximum;
+    Some(hard.map_or(wanted, |hard| wanted.min(hard)))
+}
+
 /// How a [`run`] ended.
 #[derive(Debug)]
 pub enum End {

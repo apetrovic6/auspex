@@ -38,7 +38,15 @@ fn row(r: &VarRow) -> Vec<(Kind, String)> {
         line.push_str(" [only in clan's check]");
     }
     let mut out = vec![(kind, line)];
-    out.extend(files("no value", &r.wrong.missing));
+    // clan lists a shared secret this machine has no access to as missing, like one with no
+    // value: which it is cannot be told from its record.
+    let secret = if r.shared == Some(false) {
+        "no value"
+    } else {
+        "missing or no access"
+    };
+    out.extend(files(secret, &r.wrong.missing_secret));
+    out.extend(files("no value", &r.wrong.missing_public));
     out.extend(files("re-encrypt", &r.wrong.unfixed));
     if r.wrong.invalid && r.status != VarStatus::Regenerate {
         out.push((Kind::Note, "  also needs regeneration".to_owned()));
@@ -55,7 +63,12 @@ fn summary(report: &VarsReport) -> Option<(Kind, String)> {
     let count = |s: VarStatus| report.rows.iter().filter(|r| r.status == s).count();
     if count(VarStatus::Ok) == total {
         // Without the list the rows are only what clan named, and it names what is wrong.
-        return Some((Kind::Summary, format!("all {total} ok")));
+        let what = if report.list_cut {
+            format!("the {total} shown are ok")
+        } else {
+            format!("all {total} ok")
+        };
+        return Some((Kind::Summary, what));
     }
     let parts: Vec<String> = [
         VarStatus::Missing,
@@ -68,7 +81,12 @@ fn summary(report: &VarsReport) -> Option<(Kind, String)> {
     .filter(|s| count(*s) > 0)
     .map(|s| format!("{} {}", count(s), s.word()))
     .collect();
-    Some((Kind::Summary, parts.join(", ")))
+    let of = if report.list_cut {
+        format!("of the {total} shown: ")
+    } else {
+        String::new()
+    };
+    Some((Kind::Summary, format!("{of}{}", parts.join(", "))))
 }
 
 fn report_lines(machine: &str, report: &VarsReport) -> Vec<(Kind, String)> {
@@ -76,8 +94,11 @@ fn report_lines(machine: &str, report: &VarsReport) -> Vec<(Kind, String)> {
     if let Some(why) = &report.check_note {
         out.push((Kind::Trouble, why.clone()));
     }
+    let unlisted = report.list_note.is_some() && !report.list_cut;
     if let Some(why) = &report.list_note {
         out.push((Kind::Trouble, why.clone()));
+    }
+    if unlisted {
         out.push((
             Kind::Note,
             "without the full list, only the generators clan named are shown, and none is \
@@ -86,13 +107,13 @@ fn report_lines(machine: &str, report: &VarsReport) -> Vec<(Kind, String)> {
         ));
     }
     // Without the list, "no problems" is all that is known: not how many there are.
-    if report.list_note.is_some() && report.check_note.is_none() && report.rows.is_empty() {
+    if unlisted && report.check_note.is_none() && report.rows.is_empty() {
         out.push((Kind::Summary, "clan found nothing wrong".to_owned()));
     }
     out.extend(summary(report));
     out.extend(report.rows.iter().flat_map(row));
     let any = |s: fn(&VarRow) -> bool| report.rows.iter().any(s);
-    if any(|r| !r.wrong.missing.is_empty() || r.wrong.invalid) {
+    if any(|r| r.wrong.is_missing() || r.wrong.invalid) {
         out.push((Kind::Note, format!("run: clan vars generate {machine}")));
     }
     if any(|r| !r.wrong.unfixed.is_empty()) {

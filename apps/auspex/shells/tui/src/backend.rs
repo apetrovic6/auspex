@@ -892,6 +892,7 @@ impl Real {
             &op.machine,
             op.class,
             self.eval_timeout,
+            self.max_memory_mib,
             cancel,
         )
         .await?;
@@ -1700,6 +1701,7 @@ fn run_outcome(
                 },
                 lines_dropped: 0,
                 long_lines: 0,
+                unread: false,
             })
         }
         other => other.map_err(|e| e.to_string()),

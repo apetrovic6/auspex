@@ -22,7 +22,9 @@ use tokio_util::sync::CancellationToken;
 use crate::Cancelled;
 use crate::clan::{self, ClanLine, RunEnd, RunParams, Stream};
 use crate::nix::{FlakeRef, STDERR_CAP};
-use crate::process::{End, Limits, OnExit, command, describe_status, run, spawn_error};
+use crate::process::{
+    End, Limits, OnExit, address_space_limit, command, describe_status, run, spawn_error,
+};
 use crate::text::lossy;
 
 /// The longest line of clan's output looked at.
@@ -57,6 +59,19 @@ pub fn names_argv(flake: &FlakeRef, machine: &str, class: MachineClass) -> Vec<S
             flake.as_str()
         ),
     ]
+}
+
+/// `nix` for the names: the argv and, as for `clan`, no prompts.
+fn names_command(
+    nix: &OsStr,
+    flake: &FlakeRef,
+    machine: &str,
+    class: MachineClass,
+) -> std::io::Result<tokio::process::Command> {
+    let mut cmd = command(nix)?;
+    cmd.args(names_argv(flake, machine, class));
+    clan::apply_run_environment(&mut cmd);
+    Ok(cmd)
 }
 
 /// Runs `clan vars check <machine>` and reads its record.
@@ -104,7 +119,7 @@ pub async fn check(
         Ok(r) => r,
         Err(e) => return Ok(Err(e.to_string())),
     };
-    if ran.lines_dropped > 0 {
+    if ran.lines_dropped > 0 || ran.unread {
         parser.lost();
     }
     Ok(match ran.end {
@@ -127,24 +142,22 @@ pub async fn names(
     machine: &str,
     class: MachineClass,
     timeout: Duration,
+    max_memory_mib: u32,
     cancel: &CancellationToken,
 ) -> Result<Result<Listing, String>, Cancelled> {
     if !is_plain_name(machine) {
         return Ok(Err("refused: not a machine name".to_owned()));
     }
     let what = "cannot list the generators";
-    let mut cmd = match command(nix) {
+    let cmd = match names_command(nix, flake, machine, class) {
         Ok(c) => c,
         Err(e) => return Ok(Err(spawn_error(what, nix, &e))),
     };
-    cmd.args(names_argv(flake, machine, class))
-        .env_remove("SSH_ASKPASS")
-        .env_remove("GIT_ASKPASS")
-        .env("SSH_ASKPASS_REQUIRE", "never");
+    let memory = address_space_limit(max_memory_mib);
     let limits = Limits {
         stdout: NAMES_STDOUT_CAP,
         stderr: STDERR_CAP,
-        memory: None,
+        memory,
     };
     let deadline = Instant::now() + timeout;
     let ran = match run(cmd, None, OnExit::KillGroup, limits, deadline, cancel).await {
@@ -156,7 +169,14 @@ pub async fn names(
         End::TimedOut => Err(format!("{what}: nix eval timed out after {timeout:?}")),
         End::Overflow => Err(format!("{what}: nix eval printed too much")),
         End::Exited(s) if !s.success() => {
-            Err(format!("{what}: nix eval {}", describe_status(Some(s))))
+            let status = describe_status(Some(s));
+            let limit = memory.map_or_else(String::new, |bytes| {
+                format!(
+                    " (memory limited to {} MiB: eval.max_memory_mb)",
+                    bytes >> 20
+                )
+            });
+            Err(format!("{what}: nix eval {status}{limit}"))
         }
         End::Exited(_) => ran.whole_stdout().map_or_else(
             |_| Err(format!("{what}: its output was not read to the end")),
@@ -182,6 +202,7 @@ mod tests {
                 name,
                 MachineClass::Nixos,
                 Duration::from_secs(1),
+                64,
                 &cancel,
             )
             .await;
@@ -189,6 +210,20 @@ mod tests {
             assert_eq!(checked, Ok(Err(refused.clone())), "{name:?}");
             assert_eq!(listed, Ok(Err(refused)), "{name:?}");
         }
+    }
+
+    #[test]
+    fn the_names_eval_is_given_no_way_to_prompt() {
+        let flake = FlakeRef::new("/nonexistent-fleet").expect("a reference");
+        let cmd = names_command("/nix".as_ref(), &flake, "m", MachineClass::Nixos).expect("cmd");
+        let env: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+        for name in ["SSH_ASKPASS", "GIT_ASKPASS", "SUDO_ASKPASS"] {
+            assert_eq!(env.get(OsStr::new(name)), Some(&None), "{name}");
+        }
+        assert_eq!(
+            env.get(OsStr::new("SSH_ASKPASS_REQUIRE")),
+            Some(&Some(OsStr::new("never")))
+        );
     }
 
     #[test]

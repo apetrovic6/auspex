@@ -1138,6 +1138,9 @@ pub struct ClanRun {
     pub lines_dropped: u64,
     /// Lines longer than [`RunParams::line_cap`], replaced by a note.
     pub long_lines: u64,
+    /// A stream was not read to its end (something still held it open when reading stopped,
+    /// or it could not be read): what was sent is then only the start of what was printed.
+    pub unread: bool,
 }
 
 fn run_end(status: ExitStatus) -> RunEnd {
@@ -1311,7 +1314,9 @@ pub(crate) async fn stream(
         Some(s) if !timed_out => run_end(s),
         _ => RunEnd::TimedOut,
     };
+    let unread = !(out.as_ref().is_none_or(|l| l.eof) && err.as_ref().is_none_or(|l| l.eof));
     Ok(Ok(ClanRun {
+        unread,
         end,
         lines_dropped: sink.dropped,
         long_lines: sink.long,

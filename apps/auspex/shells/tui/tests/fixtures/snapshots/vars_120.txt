@@ -2,10 +2,10 @@
 │┌ vars: alfrost ─────────────────────────────────────────────────────────────────────────────────────────────────────┐│
 ││1 missing, 1 needs regeneration, 1 needs re-encryption, 2 ok                                                        ││
 ││zerotier: missing                                                                                                   ││
-││no value: identity-secret                                                                                           ││
+││  no value: identity-secret                                                                                         ││
 ││wireguard: needs regeneration                                                                                       ││
 ││root-password: needs re-encryption [shared]                                                                         ││
-││re-encrypt: password-hash                                                                                           ││
+││  re-encrypt: password-hash                                                                                         ││
 ││openssh: ok                                                                                                         ││
 ││state-version: ok                                                                                                   ││
 ││run: clan vars generate alfrost                                                                                     ││

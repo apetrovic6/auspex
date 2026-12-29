@@ -10,14 +10,27 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use auspex_core::{Mode, VarsState, ViewModel};
-use auspex_tui::keymap::Keymap;
+use auspex_core::{Event, Mode, VarsState, ViewModel};
+use auspex_tui::backend::Backend;
+use auspex_tui::demo::{Demo, VarsRuns};
+use auspex_tui::keymap::{Key, Keymap};
+use auspex_tui::log::Log;
 use auspex_tui::shell::Shell;
 use auspex_tui::ui::Ui;
-use common::{expect_file, render, settled_demo, type_keys};
+use common::{expect_file, press, render, settled_demo, type_keys};
 
 fn frame(view: &ViewModel, ui: &mut Ui, km: &Keymap, width: u16, height: u16) -> String {
     render(view, ui, km, &[], width, height)
+}
+
+/// The tab's own lines: the status bar behind it has its own "ok"s.
+fn tab(shell: &Shell) -> String {
+    let view = shell.view().vars.expect("the tab is open");
+    auspex_tui::vars::lines(&view)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Selects `machine`, opens the tab and lets the demo answer (time is paused).
@@ -50,8 +63,9 @@ async fn the_demo_has_a_machine_of_each_state() {
         ("terra", &["without the full list", "zerotier: missing"][..]),
     ] {
         open(&shell, &mut ui, &km, machine).await;
-        let got = frame(&shell.view(), &mut ui, &km, 120, 40);
-        assert!(got.contains(&format!("vars: {machine}")), "{got}");
+        let drawn = frame(&shell.view(), &mut ui, &km, 120, 40);
+        assert!(drawn.contains(&format!("vars: {machine}")), "{drawn}");
+        let got = tab(&shell);
         for want in wants {
             assert!(got.contains(want), "{machine} {want}: {got}");
         }
@@ -119,4 +133,51 @@ async fn the_key_can_be_remapped() {
     assert!(shell.view().vars.is_some());
     type_keys(&shell, &mut ui, &km, "V");
     assert_eq!(shell.view().vars, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn half_a_page_scrolls_and_ctrl_c_still_quits() {
+    let shell = settled_demo().await;
+    let (mut ui, km) = (Ui::default(), Keymap::defaults());
+    open(&shell, &mut ui, &km, "alfrost").await;
+    let top = frame(&shell.view(), &mut ui, &km, 40, 14);
+    press(&shell, &mut ui, &km, Key::ctrl('d'));
+    assert_ne!(frame(&shell.view(), &mut ui, &km, 40, 14), top);
+    press(&shell, &mut ui, &km, Key::ctrl('u'));
+    assert_eq!(frame(&shell.view(), &mut ui, &km, 40, 14), top);
+    press(&shell, &mut ui, &km, Key::ctrl('c'));
+    assert!(shell.view().quit);
+}
+
+#[test]
+fn the_help_names_the_key_that_asks_again() {
+    let overrides = BTreeMap::from([("refresh".to_owned(), vec!["z".to_owned()])]);
+    let km = Keymap::with_overrides(&overrides, &mut Vec::new());
+    let km = km.expect("a keymap");
+    let help = auspex_tui::ui::help_lines(&km);
+    assert!(
+        help.iter()
+            .any(|(_, what)| what == "vars tab (z there: ask again)"),
+        "{help:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn asking_again_waits_for_the_fetch_before_to_stop() {
+    let runs = Arc::new(VarsRuns::default());
+    let backend = Backend::Demo(Demo {
+        slow_vars: Some(Arc::clone(&runs)),
+        ..Demo::default()
+    });
+    let shell = Shell::new(backend, Log::memory(), Duration::from_secs(120));
+    shell.send(Event::Start(auspex_tui::demo::config()));
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let (mut ui, km) = (Ui::default(), Keymap::defaults());
+    type_keys(&shell, &mut ui, &km, "v");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    type_keys(&shell, &mut ui, &km, "r");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let state = shell.view().vars.map(|v| v.state);
+    assert!(matches!(state, Some(VarsState::Read(_))), "{state:?}");
+    assert_eq!(runs.most(), 1);
 }

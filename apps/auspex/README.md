@@ -887,7 +887,15 @@ Two reads, made only when the tab opens or on `r`, never by a scan, `--plain` or
    know". A failure before the header (an evaluation error exits 1 too) is reported by exit code
    only: run the command yourself to see why. 10 minutes at most.
 2. `nix eval` of `config.clan.core.vars.generators`, mapped to `{ share, files = attrNames files }`,
-   within `timeouts.eval`. If it fails, the problems are shown without the full list and marks.
+   within `timeouts.eval` and `eval.max_memory_mb`. If it fails, the problems are shown without the
+   full list and marks. `clan vars check` starts its own nix, which has no memory limit.
+
+clan prints an id as `<generator>/<file>`, and either part may hold a `/`, so ids are split against
+nix's generator names. An id that reads two ways, or fits no generator of a complete list, leaves
+every other generator `unknown`. A file name with a space is shown only if nix lists it. A secret
+file of a shared generator reads "missing or no access": clan's record does not say whether it has
+no value or this machine cannot read the one it has. Of more than 500 generators the first 500 are
+listed.
 
 `check` only reads: it evaluates the fleet (which builds small derivations in the store and fills
 clan's evaluation cache) and looks at files; it does not decrypt, prompt, write to the fleet or
