@@ -39,7 +39,11 @@ fn fake_reading(t: &Tools, dir: &Path, read: &str, reboot: &str, poll: &str) -> 
 esac
 case $kind in
   connect) echo 'Permission denied (publickey).' >&2; printf x >> "@dir@/count.$kind"; exit 255 ;;
-  exit) printf '%s\n' "$@" >> "@dir@/argv.$kind"; printf x >> "@dir@/count.$kind"; exit 0 ;;
+  exit)
+    printf '%s\n' "$@" >> "@dir@/argv.$kind"; printf x >> "@dir@/count.$kind"
+    printf '%s|%s\n' "${{SSH_ASKPASS_REQUIRE-unset}}" "${{SSH_ASKPASS-unset}}" >> "@dir@/env"
+    [ -e '@dir@/hang' ] && exec @sleep@ 150
+    exit 0 ;;
 esac
 @cat@ > "@dir@/in.$$"
 if [ $kind = stdin ]; then
@@ -262,8 +266,7 @@ async fn a_machine_that_does_not_come_back_in_time_is_not_back() {
     let down = "echo 'No route to host' >&2; exit 255";
     for (ending, poll, last) in [
         ("exit 0", OLD, "still on the old boot"),
-        ("exit 255", down, "No route to host"),
-        ("exit 143", down, "No route to host"),
+        ("exit 0", down, "No route to host"),
     ] {
         let Some(run) = run(Plan {
             reboot: &format!("{OLD}; {ending}"),
@@ -332,18 +335,21 @@ async fn an_unclear_end_is_waited_out_and_claims_nothing() {
     }
 }
 
-/// ssh ended without success and the old boot still answers: `sudo` may have said no and the
-/// status been lost, so it is not "asked for".
+/// ssh ended without success: the network may have gone before `systemctl` ran, or `sudo` said
+/// no and the status was lost. Whether the old boot answers or nothing does, it is not "asked for".
 #[tokio::test]
-async fn the_old_boot_answering_after_a_lost_status_claims_nothing() {
-    // The last answer counts, also when the tries after it get none.
-    let once = "if [ ! -e '@dir@/first' ]; then : > '@dir@/first'; printf '\\nauspex_boot_id=00000000-0000-4000-8000-000000000001\\n'
-else echo 'No route to host' >&2; exit 255; fi";
-    for (ending, poll) in [("exit 255", OLD), ("exit 143", OLD), ("exit 255", once)] {
+async fn only_success_says_the_reboot_was_asked_for() {
+    let down = "echo 'No route to host' >&2; exit 255";
+    for (ending, poll) in [
+        ("exit 255", OLD),
+        ("exit 143", OLD),
+        ("exit 255", down),
+        ("exit 143", down),
+    ] {
         let Some(run) = run(Plan {
             reboot: &format!("{OLD}; {ending}"),
             poll,
-            wait: Duration::from_secs(6),
+            wait: Duration::from_secs(3),
             ..Plan::default()
         })
         .await
@@ -355,10 +361,62 @@ else echo 'No route to host' >&2; exit 255; fi";
             "{ending}: {:?}",
             run.end
         );
+        assert_eq!(run.count("exit"), 2, "{ending}: closed after the wait too");
     }
 }
 
-/// The marker can arrive after ssh's exit is seen: it is read all the same.
+/// A wait no longer than the pause between tries still asks once.
+#[tokio::test]
+async fn a_short_wait_still_tries_once() {
+    for (wait, poll) in [(1, 5), (1, 1)] {
+        let Some(t) = tools(&["cat", "sleep"]) else {
+            return;
+        };
+        let dir = tempdir();
+        let program = fake(&t, dir.path(), &format!("{OLD}; exit 0"), NEW);
+        let cd = ControlDir::prepare(&dir.path().join("c")).unwrap();
+        let mut params = ProbeParams::new(&cd);
+        params.ssh_program = program.as_os_str();
+        params.deadline = PATIENT;
+        let end = reboot(
+            &target(),
+            &params,
+            RebootWait {
+                timeout: Duration::from_secs(wait),
+                poll: Duration::from_secs(poll),
+            },
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .await;
+        assert_eq!(end, RebootEnd::Rebooted, "{wait} {poll}");
+    }
+}
+
+/// `ssh -O exit` that hangs holds up a quit only briefly.
+#[tokio::test]
+async fn a_master_that_will_not_close_does_not_hold_up_a_cancel() {
+    let Some(t) = tools(&["cat", "sleep"]) else {
+        return;
+    };
+    let dir = tempdir();
+    fs::write(dir.path().join("hang"), "").unwrap();
+    let program = fake(&t, dir.path(), &format!("{OLD}; exec @sleep@ 150"), NEW);
+    let start = std::time::Instant::now();
+    let plan = Plan {
+        cancel_on: Some("it may go ahead"),
+        ..Plan::default()
+    };
+    let run = run_in(dir, &program, plan, CancellationToken::new()).await;
+    assert_eq!(run.end, RebootEnd::Cancelled(Asked::Unknown));
+    assert_eq!(run.count("exit"), 1);
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn a_marker_that_arrives_after_the_exit_still_counts() {
     // The marker has to arrive within the grace the pipes get after the exit, which a loaded
@@ -366,7 +424,7 @@ async fn a_marker_that_arrives_after_the_exit_still_counts() {
     let mut end = None;
     for _ in 0..5 {
         let Some(run) = run(Plan {
-            reboot: &format!("(@sleep@ 0.05; {OLD}) & exit 143"),
+            reboot: &format!("(@sleep@ 0.05; {OLD}) & exit 0"),
             poll: "echo 'No route to host' >&2; exit 255",
             wait: Duration::from_secs(2),
             ..Plan::default()
@@ -480,7 +538,8 @@ async fn an_error_or_no_program_is_not_waited_for() {
         );
         assert_eq!(
             (run.count("reboot"), run.count("poll"), run.count("exit")),
-            (1, 0, 0)
+            // An error may still be a machine going down, so its master is closed.
+            (1, 0, usize::from(ran))
         );
     }
 }
@@ -490,7 +549,7 @@ async fn an_error_or_no_program_is_not_waited_for() {
 async fn a_poll_does_not_outlive_the_wait() {
     let start = std::time::Instant::now();
     let Some(run) = run(Plan {
-        reboot: &format!("{OLD}; exit 255"),
+        reboot: &format!("{OLD}; exit 0"),
         poll: "exec @sleep@ 150",
         wait: Duration::from_secs(2),
         ..Plan::default()
@@ -566,8 +625,8 @@ async fn no_ssh_of_a_reboot_can_prompt_inner() {
     assert_eq!(run.end, RebootEnd::Rebooted);
     assert_eq!(
         run.read("env"),
-        "never|unset\n".repeat(3),
-        "read, reboot, poll"
+        "never|unset\n".repeat(5),
+        "read, reboot, close, poll, close"
     );
 }
 
@@ -671,5 +730,8 @@ async fn a_cancel_after_the_marker_claims_only_what_ssh_said() {
         };
         assert_eq!(run.end, RebootEnd::Cancelled(asked), "{reboot}");
         assert_eq!(run.count("reboot"), 1, "{reboot}");
+        // Closed once while ssh was still up, and before and after the wait otherwise.
+        let closes = if on == "waiting up to" { 2 } else { 1 };
+        assert_eq!(run.count("exit"), closes, "{reboot}");
     }
 }

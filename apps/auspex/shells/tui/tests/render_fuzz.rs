@@ -426,3 +426,23 @@ async fn the_help_legend_cuts_no_label_at_40_columns() {
         assert!(help.contains(label), "{label}: {help}");
     }
 }
+
+/// Narrow and short at once: the pairs that do not fit take two rows, and what no longer fits
+/// falls off inside the frame.
+#[tokio::test(start_paused = true)]
+async fn the_help_keeps_its_border_at_30_by_35() {
+    let shell = settled_demo().await;
+    let mut ui = Ui::default();
+    let km = Keymap::defaults();
+    let mut view = shell.view();
+    view.help_open = true;
+    let help = render(&view, &mut ui, &km, &[], 30, 35);
+    // The status bar is below the pane, so the frame's bottom is not the screen's last row.
+    assert!(
+        help.lines().any(|l| l.starts_with('└') && l.ends_with('┘')),
+        "{help}"
+    );
+    for label in ["checking", "update pending", "failed units / alerts"] {
+        assert!(help.contains(label), "{label}: {help}");
+    }
+}

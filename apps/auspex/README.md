@@ -182,8 +182,8 @@ in one of:
 | End | Log row says | What it means |
 |---|---|---|
 | succeeded | `rebooted` | it answers with a new boot id |
-| timed out | `asked for, and it is not back` | ssh ended with success, or as it does when a machine goes down and the old boot never answered again; no new boot id was seen in time: look at the machine |
-| timed out | `may or may not have been asked for` | ssh did not say whether the machine was asked (the answer was lost, ssh was cut off, or it ended without success and the old boot still answered), and no new boot id was seen in time: look at the machine |
+| timed out | `asked for, and it is not back` | `ssh` ended with success after the boot id came back, and no new one was seen in time: look at the machine |
+| timed out | `may or may not have been asked for` | any other end of `ssh` (it lost the connection, was killed or was cut off), and no new boot id was seen in time: look at the machine |
 | failed | `reported an error` | `sudo` or `systemctl` said no (a password wanted, an inhibitor). They say the same when a shutdown is already under way, so the machine may still reboot: check it. auspex does not wait |
 | failed | `could not be run` | the machine has no `sudo` or `systemctl` to run (exit 126 or 127): nothing was asked |
 | failed | `not asked for` | the connection or the first read failed, or the script stopped before asking: nothing was asked |

@@ -12,7 +12,7 @@
 │ ✗⚠   mars          │reboot luna? Nothing is cordoned or drained. Type luna, then Enter. Esc     │                    │
 │ ✓    mechanicus-for│cancels                                                                     │                    │
 │ ✓    phobos        │                                                                            │                    │
-│ ↑◆   sol           │> lu▏                                                                       │                    │
+│ ↑◆   sol           │> lu▏                                                                       │AD                  │
 │ ✓⚠   terra         │                                                                            │                    │
 │ ✓    titan         │Enter confirms the exact name; Esc cancels                                  │GiB free            │
 │ ✗    triton        └────────────────────────────────────────────────────────────────────────────┘                    │

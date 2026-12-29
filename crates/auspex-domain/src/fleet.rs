@@ -1342,7 +1342,11 @@ mod tests {
 
     #[test]
     fn ssh_control_operations_have_exact_argv() {
-        for operation in [SshOperation::Check, SshOperation::Connect] {
+        for operation in [
+            SshOperation::Check,
+            SshOperation::Connect,
+            SshOperation::Exit,
+        ] {
             let mut options = SshOptions::new(DIR);
             options.connect_timeout = ConnectTimeout::new(7).unwrap();
             options.control_persist = 1200;
@@ -1364,6 +1368,9 @@ mod tests {
             ];
             if operation == SshOperation::Check {
                 expected.extend(["-O", "check"]);
+            }
+            if operation == SshOperation::Exit {
+                expected.extend(["-O", "exit"]);
             }
             expected.extend(["-o", "Compression=yes", "-p", "2222", "--", "root@fd00::1"]);
             if operation == SshOperation::Connect {

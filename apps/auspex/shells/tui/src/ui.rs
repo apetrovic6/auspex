@@ -1064,40 +1064,13 @@ const LEGEND: [Badge; 11] = [
     Badge::Frozen,
 ];
 
-fn draw_help(frame: &mut Frame, area: Rect, ctx: &Context<'_>) {
-    let theme = ctx.theme;
-    let entries = help_lines(ctx.keymap);
-    let keys_cells = entries
-        .iter()
-        .map(|(k, _)| k.width())
-        .max()
-        .unwrap_or(0)
-        .min(20);
-    let mut lines: Vec<Line> = entries
-        .iter()
-        .map(|(k, d)| {
-            Line::from(vec![
-                Span::styled(fit(k, keys_cells), theme.style(Role::Title)),
-                Span::raw("  "),
-                Span::styled(d.clone(), theme.style(Role::Text)),
-            ])
-        })
-        .collect();
-    // The blank line between the keys and the legend is the first thing to go when the keys
-    // have grown past what the pane holds, and then the legend takes two badges a row: a help
-    // that loses its last badge or its bottom border looks broken.
-    if lines.len() + LEGEND.len() + 4 <= usize::from(area.height) {
-        lines.push(Line::default());
-    }
-    let per_row = if lines.len() + LEGEND.len() + 2 <= usize::from(area.height) {
-        1
-    } else {
-        2
-    };
+/// The badges' lines in a help overlay over `area`, `per_row` of them to a row where they fit.
+fn legend_lines(area: Rect, theme: &Theme, per_row: usize) -> Vec<Line<'static>> {
     // Two a row also needs the width for it. In a narrow pane each takes what its label needs,
     // and a pair too long for one row takes two: no label is cut in the middle.
     let inner_cells = usize::from(centred(area, HELP_CELLS, 3).width.saturating_sub(2));
     let wide = inner_cells >= 2 * (2 + LEGEND_CELLS);
+    let mut lines = Vec::new();
     for pair in LEGEND.chunks(per_row) {
         // A glyph, a space and the label each, and two cells between them.
         let needed: usize = pair.iter().map(|b| 2 + b.label().width()).sum::<usize>() + 2;
@@ -1123,6 +1096,44 @@ fn draw_help(frame: &mut Frame, area: Rect, ctx: &Context<'_>) {
             lines.push(Line::from(spans));
         }
     }
+    lines
+}
+
+fn draw_help(frame: &mut Frame, area: Rect, ctx: &Context<'_>) {
+    let theme = ctx.theme;
+    let entries = help_lines(ctx.keymap);
+    let keys_cells = entries
+        .iter()
+        .map(|(k, _)| k.width())
+        .max()
+        .unwrap_or(0)
+        .min(20);
+    let mut lines: Vec<Line> = entries
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::styled(fit(k, keys_cells), theme.style(Role::Title)),
+                Span::raw("  "),
+                Span::styled(d.clone(), theme.style(Role::Text)),
+            ])
+        })
+        .collect();
+    // The blank line between the keys and the legend is the first thing to go when the keys
+    // have grown past what the pane holds, and then the legend takes two badges a row: a help
+    // that loses its last badge looks broken. Counted as drawn: a narrow pane splits pairs.
+    let one_a_row = legend_lines(area, theme, 1);
+    let height = usize::from(area.height);
+    let room = lines.len() + one_a_row.len();
+    if room + 4 <= height {
+        lines.push(Line::default());
+    }
+    if lines.len() + one_a_row.len() + 2 <= height {
+        lines.extend(one_a_row);
+    } else {
+        lines.extend(legend_lines(area, theme, 2));
+    }
+    // Where even that is too tall, `centred` keeps the overlay in the pane: the last badges go
+    // and the frame stays.
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
     let rect = centred(area, HELP_CELLS, height);
     frame.render_widget(Clear, rect);

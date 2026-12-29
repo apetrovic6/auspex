@@ -3,13 +3,14 @@
 //! First the machine's boot id is read, on its own. Then the reboot is asked for **once**: one
 //! ssh with [`REBOOT_SCRIPT`] on its stdin, and nothing here runs it again, whatever happens. From
 //! the moment that ssh is spawned, "not asked" is said only when the script's own exit status says
-//! so. Unless `sudo` or `systemctl` reported an error, or could not be run, the end is waited out: a different boot id is a reboot, whatever was
-//! or was not heard before.
+//! so. Unless `sudo` or `systemctl` reported an error, or could not be run, the end is waited out:
+//! a different boot id is a reboot, whatever was or was not heard before.
 //!
 //! The wait asks for the boot id over a **new** connection each time (`ControlPath=none`): the
 //! control master the reboot went through dies with the machine, and a probe through it would hang
-//! or answer for a boot that is over. That master is told to exit first, and again once the
-//! machine is back, so the refresh that follows does not reuse one of the old boot.
+//! or answer for a boot that is over. That master is told to exit before the wait, and again on
+//! every end after which the machine may have gone down, so nothing that follows reuses a master
+//! of the old boot.
 
 use std::ffi::OsString;
 use std::io;
@@ -38,6 +39,9 @@ const STDOUT_CAP: usize = 64 * 1024;
 /// How much of stderr's tail is kept.
 const STDERR_CAP: usize = 16 * 1024;
 
+/// How long `ssh -O exit` may take. It only talks to the local control socket.
+const CLOSE_LIMIT: Duration = Duration::from_secs(2);
+
 /// How long the machine is waited for, and how often it is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RebootWait {
@@ -64,7 +68,7 @@ pub enum Asked {
 pub enum RebootEnd {
     /// The machine answered with a different boot id.
     Rebooted,
-    /// Asked for, and no new boot id was seen in time.
+    /// ssh ended with success after the marker, and no new boot id was seen in time.
     NotBack(String),
     /// The script was sent, it is not known whether it asked, and no new boot id was seen in
     /// time.
@@ -129,6 +133,25 @@ pub async fn reboot(
         Ok(sent) => sent,
         Err(why) => return RebootEnd::NotAsked(why),
     };
+    let end = follow(target, params, sent, &old, wait, cancel, say).await;
+    // Only these two say nothing was asked. Anything else may leave a machine going down. A token
+    // of its own: a cancel must still close it, and `CLOSE_LIMIT` bounds what that costs a quit.
+    if !matches!(end, RebootEnd::NotAsked(_) | RebootEnd::Refused { .. }) {
+        close_master(target, params, &CancellationToken::new()).await;
+    }
+    end
+}
+
+/// What follows the one reboot ssh: what it said, and then the wait.
+async fn follow(
+    target: &Target,
+    params: &ProbeParams<'_>,
+    sent: Sent,
+    old: &str,
+    wait: RebootWait,
+    cancel: &CancellationToken,
+    say: &(dyn Fn(&str) + Sync),
+) -> RebootEnd {
     let code = sent.status.and_then(|s| s.code());
     let stderr = reason(&sent.stderr);
     match code {
@@ -161,7 +184,6 @@ pub async fn reboot(
         _ => {}
     }
     let accepted = sent.marker && code == Some(0);
-    let went_down = sent.marker && code.is_some_and(|c| c == 0 || c >= 128);
     let stopped = RebootEnd::Cancelled(if accepted { Asked::Yes } else { Asked::Unknown });
     if cancel.is_cancelled() {
         return stopped;
@@ -174,19 +196,13 @@ pub async fn reboot(
         "waiting up to {} s for it to come back, on a new ssh connection each try",
         wait.timeout.as_secs()
     ));
-    match await_new_boot(target, params, &old, wait, cancel).await {
-        Waited::Back => {
-            // A refresh while it went down may have made a master to the old boot.
-            close_master(target, params, cancel).await;
-            RebootEnd::Rebooted
-        }
+    match await_new_boot(target, params, old, wait, cancel).await {
+        Waited::Back => RebootEnd::Rebooted,
         Waited::Cancelled => stopped,
-        // The old boot still answering after anything but success leaves open that `sudo` said
-        // no and only its status was lost.
-        Waited::TimedOut { why, saw_old } if went_down && (accepted || !saw_old) => {
-            RebootEnd::NotBack(why)
-        }
-        Waited::TimedOut { why, .. } => {
+        // Only success says `systemctl` took it: a network gone before it ran looks the same as
+        // one gone with the machine.
+        Waited::TimedOut(why) if accepted => RebootEnd::NotBack(why),
+        Waited::TimedOut(why) => {
             let ended = sent.status.map_or_else(
                 || "ssh was cut off".to_owned(),
                 |status| format!("ssh {}", describe_status(Some(status))),
@@ -207,8 +223,8 @@ struct Sent {
 }
 
 /// Runs [`REBOOT_SCRIPT`] once. Not [`run`]: the marker has to be seen as it arrives, so that the
-/// log says at once that the reboot may go ahead, and what ssh had already received is read even when the run
-/// is cancelled, so a cancel does not claim less than happened.
+/// log says at once that the reboot may go ahead, and what ssh had already received is read even
+/// when the run is cancelled, so a cancel does not claim less than happened.
 ///
 /// # Errors
 ///
@@ -299,7 +315,7 @@ async fn step_out(out: &mut Head, pipe: &mut Option<ChildStdout>) {
     }
 }
 
-/// `ssh -O exit`: the master is of a boot that is ending or over. Its failure changes nothing
+/// `ssh -O exit`, for at most [`CLOSE_LIMIT`]: the master is of a boot that is ending or over. Its failure changes nothing
 /// (there may be no master), and ssh's own keepalive ends it anyway.
 async fn close_master(target: &Target, params: &ProbeParams<'_>, cancel: &CancellationToken) {
     let mut options = SshOptions::new(params.control_dir.as_str());
@@ -313,7 +329,9 @@ async fn close_master(target: &Target, params: &ProbeParams<'_>, cancel: &Cancel
         return;
     };
     cmd.args(args);
-    let deadline = Instant::now() + Duration::from_secs(params.connect_timeout.seconds());
+    cmd.env_remove("SSH_ASKPASS")
+        .env("SSH_ASKPASS_REQUIRE", "never");
+    let deadline = Instant::now() + CLOSE_LIMIT;
     let _ = run(cmd, None, OnExit::LeaveGroup, limits(), deadline, cancel).await;
 }
 
@@ -329,17 +347,14 @@ const fn limits() -> Limits {
 enum Waited {
     /// A different boot id.
     Back,
-    /// The time ran out.
-    TimedOut {
-        /// What the last try saw.
-        why: String,
-        /// The last try that was answered saw the old boot id.
-        saw_old: bool,
-    },
+    /// The time ran out; what the last try saw.
+    TimedOut(String),
     Cancelled,
 }
 
 /// Asks for the boot id every `wait.poll` until it differs from `old` or `wait.timeout` is over.
+///
+/// At least once: a wait no longer than the pause still gets one try, with a probe's time for it.
 async fn await_new_boot(
     target: &Target,
     params: &ProbeParams<'_>,
@@ -350,30 +365,32 @@ async fn await_new_boot(
     let deadline = Instant::now() + wait.timeout;
     let mut last = "no try was made".to_owned();
     let mut heard = false;
-    let mut saw_old = false;
+    let mut tried = false;
     loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Waited::Cancelled,
             () = sleep(wait.poll.min(deadline.saturating_duration_since(Instant::now()))) => {}
         }
-        if Instant::now() >= deadline {
-            return Waited::TimedOut {
-                why: format!(
-                    "no new boot id within {} s; last try: {last}",
-                    wait.timeout.as_secs()
-                ),
-                saw_old,
-            };
+        let now = Instant::now();
+        if tried && now >= deadline {
+            return Waited::TimedOut(format!(
+                "no new boot id within {} s; last try: {last}",
+                wait.timeout.as_secs()
+            ));
         }
+        tried = true;
         // A try may wait for the agent's approval, and is never longer than what is left.
-        let until = deadline.min(Instant::now() + params.approval_deadline);
+        let until = if now >= deadline {
+            now + params.deadline
+        } else {
+            deadline.min(now + params.approval_deadline)
+        };
         match boot_id(target, params, Via::Own, until, cancel).await {
             Ok(Some(id)) if id != old => return Waited::Back,
             Ok(Some(_)) => {
                 "it answers, still on the old boot".clone_into(&mut last);
                 heard = true;
-                saw_old = true;
             }
             Ok(None) => return Waited::Cancelled,
             // A try cut off by the end of the wait says less than the one before it.

@@ -318,7 +318,10 @@ async fn the_gate_before_ssh_refuses_a_frozen_machine() {
             let _ = tx.send(end);
         },
     );
-    let end = rx.await.unwrap();
+    let end = tokio::time::timeout(common::PATIENT, rx)
+        .await
+        .expect("the gate to answer")
+        .unwrap();
     assert_eq!(end.result, ActionResult::Refused, "{end:?}");
     assert!(end.summary[0].contains("not rebooting it"), "{end:?}");
     assert!(!w.dir.path().join("asked").exists(), "ssh was not run");
