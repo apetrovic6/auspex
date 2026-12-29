@@ -34,7 +34,7 @@
           buildPhaseCargoCommand = ''
             RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace \
               ${pkgs.lib.concatMapStringsSep " " (member: "--exclude ${member.name}") discovery.hostExcluded} \
-              --no-deps --document-private-items --features i18n/format,i18n/detect,auspex-core/fault-injection,telemetry/server
+              --no-deps --document-private-items --features ${import ./doc-features.nix}
           '';
           installPhaseCommand = ''echo "doc passed" > $out'';
           doInstallCargoArtifacts = false;

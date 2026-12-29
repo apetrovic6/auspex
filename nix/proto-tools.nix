@@ -124,6 +124,16 @@ let
   });
 in
 {
+  # False only on aarch64-linux while nixpkgs marks swiftc, which the two Swift plugins need,
+  # broken there. A swiftc marked broken anywhere else is not excused: it still stops the
+  # evaluation, rather than dropping the proto check with nothing said. Asked of swiftc itself:
+  # the plugins' own `meta` lists aarch64-linux and says nothing about it.
+  available =
+    let
+      inherit (pkgs.stdenv.hostPlatform) isLinux isAarch64;
+    in
+    !(isLinux && isAarch64 && (pkgs.swiftPackages.swiftc.meta.broken or false));
+
   packages = [
     pkgs.buf
     protobuf
