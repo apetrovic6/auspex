@@ -124,6 +124,15 @@ let
   });
 in
 {
+  # Whether `packages` can be built here. The two Swift plugins need swiftc, which nixpkgs marks
+  # broken on aarch64-linux and refuses to evaluate. Asked of swiftc itself: the plugins' own
+  # `meta` lists that platform and says nothing about it.
+  available =
+    let
+      inherit (pkgs.swiftPackages) swiftc;
+    in
+    pkgs.lib.meta.availableOn pkgs.stdenv.hostPlatform swiftc && !(swiftc.meta.broken or false);
+
   packages = [
     pkgs.buf
     protobuf

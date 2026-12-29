@@ -2256,6 +2256,8 @@ let
 
   # --- stage: enabled-ness -----------------------------------------------------
 
+  protoToolchain = import ../proto-tools.nix { inherit pkgs inputs; };
+
   # A stage is enabled by default when the tree has what it needs.
   autoEnabled = {
     "ci-fmt" = true;
@@ -2264,7 +2266,9 @@ let
     "ci-test" = true;
     "ci-typos" = true;
     "ci-xtask-check" = true;
-    "ci-proto-check" = lib.pathExists (r + "/proto/buf.yaml");
+    # Off where the tools cannot be built (nix/proto-tools.nix says why): `buf generate` cannot run
+    # its template without all of them (AUS-54).
+    "ci-proto-check" = lib.pathExists (r + "/proto/buf.yaml") && protoToolchain.available;
     "ci-i18n-data" = lib.pathExists (r + "/crates/i18n");
     "ci-trunk-build" = disc.trunkCrates != [ ];
     "ci-android-generated" = disc.androidApps != [ ];
@@ -2285,7 +2289,7 @@ let
       null
     else
       let
-        protoTools = (import ../proto-tools.nix { inherit pkgs inputs; }).packages;
+        protoTools = protoToolchain.packages;
         protoSrc = stageSource (
           lib.fileset.unions (
             map maybe [
