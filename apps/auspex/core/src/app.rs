@@ -719,7 +719,7 @@ pub struct Model {
     /// The history view, while it is open (`app/history.rs`).
     history: Option<history::Open>,
     /// Machines whose update succeeded and have not been probed since (`app/history.rs`).
-    deployed: BTreeSet<String>,
+    deployed: BTreeMap<String, history::Awaited>,
     /// Which machines are frozen: the config's and the saved ones (`app/freeze.rs`). Set by
     /// [`Event::Start`]; kept across refreshes.
     freeze: freeze::Freezes,

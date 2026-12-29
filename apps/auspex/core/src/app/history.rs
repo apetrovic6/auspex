@@ -6,13 +6,14 @@
 //! the machine, the machine is probed again on its own, a refresh starts or auspex quits. An
 //! answer is accepted only for the request the view is waiting for.
 //!
-//! **What a deploy made** is what the machine says afterwards, never what was evaluated before
-//! it: the first probe that answers after a successful update is passed to the shell
-//! ([`DeployedNote`]) to be written on the deploy's row. A probe
-//! that says nothing, or a refresh before it answers, leaves the row without it.
+//! **What a deploy made** is recorded only when what was confirmed for it and what the machine
+//! says afterwards agree: the first probe after the update shows the confirmed path, and it is
+//! passed to the shell ([`DeployedNote`]) to be written on the deploy's row. An update that
+//! failed or timed out is recorded too when the machine ran something else before it. Any other
+//! answer, no answer, or a refresh first leaves the row without it.
 
 use auspex_domain::fleet::MachineClass;
-use auspex_domain::observe::ProbeOutcome;
+use auspex_domain::observe::{ProbeOutcome, StorePath};
 use crux_core::Command;
 use crux_core::render::render;
 
@@ -28,6 +29,26 @@ pub const GENERATIONS_TIMEOUT_SECONDS: u64 = 60;
 
 /// How long reading the log may take.
 pub const TIMELINE_TIMEOUT_SECONDS: u64 = 10;
+
+/// An update that has ended and whose machine has not been probed since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Awaited {
+    /// The system the update was confirmed for.
+    pub(super) confirmed: StorePath,
+    /// What the machine ran when the update began, when it had said.
+    pub(super) before: Option<StorePath>,
+    /// The update failed or timed out.
+    pub(super) failed: bool,
+}
+
+/// What `name`'s last probe says it runs.
+pub(super) fn running(model: &Model, name: &str) -> Option<StorePath> {
+    let row = model.rows.iter().find(|r| r.machine.name == name)?;
+    match &row.probe {
+        Some(ProbeOutcome::Observed(observed)) => observed.current_system.clone(),
+        _ => None,
+    }
+}
 
 /// The open history view.
 #[derive(Debug)]
@@ -197,11 +218,12 @@ pub(super) fn generations_answered(
     render()
 }
 
-/// Tells the shell what `name` runs, if this is the first probe since a successful update.
+/// Tells the shell what `name` runs, if this is the first probe since an update and it shows
+/// what that update was to deploy.
 pub(super) fn probed(model: &mut Model, name: &str) -> Command<Effect, Event> {
-    if !model.deployed.remove(name) {
+    let Some(awaited) = model.deployed.remove(name) else {
         return Command::done();
-    }
+    };
     let Some(ProbeOutcome::Observed(observed)) = model
         .rows
         .iter()
@@ -213,6 +235,18 @@ pub(super) fn probed(model: &mut Model, name: &str) -> Command<Effect, Event> {
     let Some(system) = observed.current_system.clone() else {
         return Command::done();
     };
+    if system != awaited.confirmed {
+        return Command::done();
+    }
+    // A failed update of a machine that ran this already may have done nothing at all.
+    if awaited.failed
+        && awaited
+            .before
+            .as_ref()
+            .is_none_or(|before| *before == system)
+    {
+        return Command::done();
+    }
     Command::notify_shell(DeployedNote {
         machine: name.to_owned(),
         system,

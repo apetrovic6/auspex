@@ -155,6 +155,9 @@ pub(super) struct Action {
     quit_when_ended: bool,
     /// The fleet lock this action holds (a `u`), let go when it ends.
     lock: Option<RequestId>,
+    /// For a `u`: the system it was confirmed for, and what the machine ran then.
+    confirmed: Option<StorePath>,
+    before: Option<StorePath>,
 }
 
 impl Action {
@@ -960,7 +963,18 @@ fn launch_with(
             return Command::all(release.into_iter().chain([model.notice(why)]));
         }
     };
+    let confirmed = model
+        .rows
+        .iter()
+        .find(|r| r.machine.name == machine)
+        .and_then(|r| match &r.eval {
+            Some(EvalOutcome::Success(eval)) => Some(eval.out_path.clone()),
+            _ => None,
+        });
+    let before = super::history::running(model, &machine);
     model.action = Some(Action {
+        confirmed,
+        before,
         id,
         kind,
         machine,
@@ -1420,7 +1434,14 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
     let (kind, machine, quitting) = (action.kind, action.machine.clone(), action.quit_when_ended);
     let lock = action.lock.take();
     let result = end.result;
-    let succeeded = result == ActionResult::Succeeded;
+    // Whether it failed, for an update that may have switched the machine. A refused or
+    // cancelled one is not looked at.
+    let failed = match result {
+        ActionResult::Succeeded => Some(false),
+        ActionResult::Failed | ActionResult::TimedOut => Some(true),
+        ActionResult::Refused | ActionResult::Cancelled => None,
+    };
+    let (confirmed, before) = (action.confirmed.take(), action.before.take());
     action.phase = Phase::Ended(end);
     let mut commands: Vec<Command<Effect, Event>> = lock
         .map(|id| Command::notify_shell(FleetUnlockRequest { id }).into())
@@ -1438,8 +1459,15 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
         commands.extend(refresh_machine(model, &machine));
     }
     // After the refresh, which forgets an earlier one: its probe says what this made.
-    if kind == ActionKind::Update && succeeded {
-        model.deployed.insert(machine);
+    if kind == ActionKind::Update
+        && let (Some(failed), Some(confirmed)) = (failed, confirmed)
+    {
+        let awaited = super::history::Awaited {
+            confirmed,
+            before,
+            failed,
+        };
+        model.deployed.insert(machine, awaited);
     }
     commands.push(render());
     Command::all(commands)

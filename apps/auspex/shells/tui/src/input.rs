@@ -94,6 +94,8 @@ pub struct Input {
     /// The first visible line of the history view (`H`). Whether it is open is the core's
     /// ([`Screen::history`]); the drawing clamps it, as it does the other scrolls.
     pub history_scroll: usize,
+    /// Where the history view's second section starts, as the last frame drew it.
+    pub history_jump: usize,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -445,13 +447,20 @@ impl Input {
             Action::HalfPageUp => self.history_scroll = self.history_scroll.saturating_sub(step),
             Action::Top => self.history_scroll = 0,
             Action::Bottom => self.history_scroll = usize::MAX,
+            // To the generations, and from there back to the timeline.
+            Action::Detail => {
+                self.history_scroll = if self.history_scroll < self.history_jump {
+                    self.history_jump
+                } else {
+                    0
+                };
+            }
             Action::Search
             | Action::SearchNext
             | Action::SearchPrevious
             | Action::Refresh
             | Action::Help
             | Action::Command
-            | Action::Detail
             | Action::Log
             | Action::Diff
             | Action::Runners

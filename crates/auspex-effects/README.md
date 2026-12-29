@@ -156,8 +156,10 @@ open fails and says so, rather than show history that may be stale or torn.
 created at 1. auspex refuses (and does not touch) a file with a higher version, and a file with
 tables but version 0. The rule for changes: a **new nullable column** is additive and keeps
 version 1 (a reader must name the columns it wants, never `SELECT *` by position; auspex adds a
-column a file lacks with `ALTER TABLE ... ADD COLUMN` under the write lock when it opens it,
-and a read-only open of such a file is refused); **anything
+column a file lacks with `ALTER TABLE ... ADD COLUMN` under the write lock when it opens it.
+Where it cannot (read-only, locked, or a hand-edited row that breaks a `CHECK`), the file is
+still read, a missing column as NULL, and written where its columns suffice; the next write
+tries again); **anything
 else** (renaming, removing or retyping a column, changing a value set, a new `NOT NULL`
 column) bumps the version, and ships with a migration that runs on open. Rows are never
 deleted by auspex. **A migration bumps `user_version` in the same transaction that changes the

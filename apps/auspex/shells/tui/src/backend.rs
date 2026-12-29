@@ -104,6 +104,15 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// How long an ssh approval may take, as configured; the demo asks for none.
+    #[must_use]
+    pub const fn approval_deadline(&self) -> Duration {
+        match self {
+            Self::Real(r) => r.approval_deadline,
+            Self::Demo(_) => Duration::ZERO,
+        }
+    }
+
     /// `Effect::Inventory`.
     ///
     /// # Errors

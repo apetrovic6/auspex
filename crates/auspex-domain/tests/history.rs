@@ -74,9 +74,11 @@ fn the_script_reads_a_profile_directory() {
     )
     .unwrap();
     fs::write(nine.join("darwin-version"), "25.11\n").unwrap();
+    // As nix-darwin writes it: `pkgs.formats.json` runs `jq .`, a space after each colon.
     fs::write(
         nine.join("darwin-version.json"),
-        "{\"configurationRevision\":\"beef123\"}",
+        "{\n  \"configurationRevision\": \"beef123\",\n  \"darwinLabel\": \"25.11\",\n  \
+         \"darwinRevision\": \"0f0f0f0\",\n  \"nixpkgsRevision\": \"a1a1a1a\"\n}\n",
     )
     .unwrap();
     symlink("system-10-link", root.join("profiles/system")).unwrap();
@@ -220,6 +222,15 @@ fn huge_empty_and_hostile_answers_are_refused_or_made_safe() {
 }
 
 #[test]
+fn a_login_that_cannot_read_the_profiles_is_not_no_generations() {
+    let said = answer(0, &[]).replace("now=100", "unreadable=1");
+    assert_eq!(
+        parse_generations(&said).unwrap_err(),
+        "this login cannot read the profiles"
+    );
+}
+
+#[test]
 fn the_clock_is_said_only_when_it_differs() {
     let mut read = parse_generations(&answer(0, &[])).unwrap();
     read.compare_clock(100 + 120);
@@ -256,7 +267,11 @@ fn a_row_names_a_generation_by_path_or_clean_commit_only() {
         [2],
         "the path wins"
     );
-    assert_eq!(names(&deploy(Some(7), Some("abc1"), Some(false))), [3]);
+    assert_eq!(
+        names(&deploy(Some(7), Some("abc1"), Some(false))),
+        [] as [u64; 0],
+        "a path that is not listed: its generation is gone, not another one of the commit"
+    );
     assert_eq!(names(&deploy(None, Some("abc1"), None)), [3]);
     assert!(
         names(&deploy(None, Some("abc1"), Some(true))).is_empty(),

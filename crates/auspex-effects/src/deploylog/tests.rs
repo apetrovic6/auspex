@@ -1178,6 +1178,7 @@ async fn child() {
     match mode.as_str() {
         // Wait at the barrier, then all open the (not yet existing) log at the same instant
         // and write as fast as possible. Every error is reported, none is fatal.
+        "old" => old_program(&dir),
         "hammer" => {
             touch(format!("ready-{who}"));
             wait_for(&dir.join("go"));
@@ -2630,15 +2631,16 @@ async fn processes_that_open_an_old_file_together_add_each_column_once() {
 }
 
 #[tokio::test]
-async fn an_old_file_on_a_read_only_file_system_cannot_be_upgraded_and_says_so() {
+async fn an_old_file_on_a_read_only_file_system_is_read_with_the_new_columns_unknown() {
     let d = dir();
     let path = make_old_log(d.path());
     tests_hook::pretend(&path, tests_hook::Pretend::ReadOnly);
-    let e = ActionLog::open(params(path, HOST)).await.unwrap_err();
-    assert!(
-        matches!(&e, Error::Unusable(m) if m.contains("predates columns")),
-        "{e}"
-    );
+    let log = open_at(&path, HOST).await;
+    assert!(log.is_read_only());
+    let rows = log.recent("old", 5).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&rows[0].system_path, rows[0].closure_bytes), (&None, None));
+    assert_eq!(log.since(ts(0)).await.unwrap().len(), 1);
 }
 
 // ----- AUS-34: the action log's leftovers -----
@@ -3138,4 +3140,203 @@ async fn every_kind_and_result_reaches_the_timeline() {
         auspex_domain::history::TIMELINE_ROWS
     );
     assert!(timeline.older);
+}
+
+/// A file as origin/master at `c5890f1` made it: no `system_path`, no `closure_bytes`.
+const SCHEMA_V1_C5890F1: &str = include_str!("../../tests/fixtures/schema-v1-c5890f1.sql");
+
+fn make_master_log(dir: &Path) -> PathBuf {
+    let path = db_in(dir);
+    prepare_dir(path.parent().unwrap()).unwrap();
+    prepare_file(&path).unwrap();
+    let c = raw(&path);
+    c.pragma_update(None, "journal_mode", "WAL").unwrap();
+    c.execute_batch(SCHEMA_V1_C5890F1).unwrap();
+    c.pragma_update(None, "user_version", 1).unwrap();
+    path
+}
+
+const OLD_ROW: &str = "INSERT INTO actions (kind, machine, started_at, who, host, \
+     auspex_version, pid) VALUES ('build', 'm', '2026-11-02T10:00:00.000Z', 'op', 'h', 'v', 1)";
+
+#[tokio::test]
+async fn a_file_locked_at_open_is_read_and_migrated_by_a_later_write() {
+    let d = dir();
+    let path = make_master_log(d.path());
+    let holder = raw(&path);
+    holder.execute(OLD_ROW, []).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let log = ActionLog::open(OpenParams {
+        busy_timeout: Duration::from_millis(100),
+        ..params(path.clone(), HOST)
+    })
+    .await
+    .unwrap();
+    let rows = log.recent("m", 5).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].system_path, None);
+    assert!(!column_names(&path).contains(&"system_path".to_owned()));
+    holder.execute_batch("COMMIT").unwrap();
+    log.start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    assert!(column_names(&path).contains(&"closure_bytes".to_owned()));
+}
+
+/// A row somebody edited so that it breaks a CHECK: SQLite then refuses to add a column that
+/// has one. The log goes on being read and written.
+#[tokio::test]
+async fn a_file_that_cannot_be_migrated_is_still_read_and_written() {
+    let d = dir();
+    let path = make_master_log(d.path());
+    let c = raw(&path);
+    c.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .unwrap();
+    c.execute(OLD_ROW, []).unwrap();
+    c.execute("UPDATE actions SET exit_code = 1", []).unwrap();
+    let log = open_in(d.path()).await;
+    let id = log
+        .start(new_action(ActionKind::Deploy, "m"))
+        .await
+        .unwrap();
+    log.finish(id, outcome(ActionResult::Succeeded))
+        .await
+        .unwrap();
+    assert_eq!(log.recent("m", 5).await.unwrap().len(), 2);
+    assert!(!column_names(&path).contains(&"system_path".to_owned()));
+    assert!(log.record_made(id, made()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_commit_already_on_the_row_and_a_row_of_another_process_are_left_alone() {
+    let d = dir();
+    let log = open_in(d.path()).await;
+    let id = log
+        .start(NewAction {
+            fleet_commit: Some("1111111".to_owned()),
+            fleet_dirty: Some(true),
+            ..new_action(ActionKind::Deploy, "m")
+        })
+        .await
+        .unwrap();
+    log.finish(id, outcome(ActionResult::Succeeded))
+        .await
+        .unwrap();
+    log.record_made(id, made()).await.unwrap();
+    let row = log.recent("m", 1).await.unwrap().remove(0);
+    assert_eq!(row.fleet_commit.as_deref(), Some("1111111"));
+    assert_eq!(row.fleet_dirty, Some(true));
+
+    raw(log.path())
+        .execute("UPDATE actions SET pid = pid + 1", [])
+        .unwrap();
+    assert!(matches!(
+        log.record_made(id, made()).await,
+        Err(Error::NotRunning(_))
+    ));
+}
+
+/// What origin/master's auspex runs against the file, statement for statement: its insert, its
+/// finish and its query, each write in a `BEGIN IMMEDIATE` that looks at the version first.
+fn old_program(dir: &Path) {
+    let c = raw(&dir.join("state").join(FILE_NAME));
+    c.busy_timeout(PATIENT).unwrap();
+    let write = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<usize> {
+        let tx = rusqlite::Transaction::new_unchecked(&c, TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 1);
+        let changed = tx.execute(sql, params)?;
+        tx.commit()?;
+        Ok(changed)
+    };
+    let end = Instant::now() + PATIENT;
+    let mut rounds = 0;
+    while rounds < 20 || (!dir.join("stop").exists() && Instant::now() < end) {
+        let inserted = write(
+            "INSERT INTO actions (kind, machine, fleet_commit, fleet_dirty, started_at, who, \
+             host, auspex_version, pid, pid_start, machine_id, pid_ns) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![
+                "deploy",
+                "old-program",
+                None::<String>,
+                None::<bool>,
+                "2026-11-02T10:00:00.000Z",
+                "op",
+                "elsewhere",
+                "0.1.0",
+                1,
+                "b/1",
+                None::<String>,
+                None::<String>,
+            ],
+        )
+        .unwrap();
+        assert_eq!(inserted, 1);
+        let id = c.last_insert_rowid();
+        let finished = write(
+            "UPDATE actions SET ended_at = ?1, result = ?2, exit_code = ?3, detail = ?4 \
+             WHERE id = ?5 AND ended_at IS NULL AND pid = ?6 AND pid_start IS ?7 AND host = ?8",
+            rusqlite::params![
+                "2026-11-02T10:01:00.000Z",
+                "succeeded",
+                0,
+                None::<String>,
+                id,
+                1,
+                "b/1",
+                "elsewhere",
+            ],
+        )
+        .unwrap();
+        assert_eq!(finished, 1);
+        let read: String = c
+            .query_row(
+                "SELECT id, kind, machine, fleet_commit, fleet_dirty, started_at, ended_at, \
+                 result, exit_code, who, host, detail, auspex_version, pid, pid_start, \
+                 machine_id, pid_ns FROM actions WHERE machine = 'm' OR id = ?1 \
+                 ORDER BY id DESC LIMIT 1",
+                [id],
+                |r| r.get(1),
+            )
+            .unwrap();
+        assert_ne!(read, "");
+        rounds += 1;
+        if rounds == 5 {
+            std::fs::write(dir.join("old-writing"), "").unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_older_program_and_this_one_write_one_log_at_once() {
+    let d = dir();
+    let path = make_master_log(d.path());
+    let mut old = Live::spawn(child_command("old", d.path(), 0), d.path());
+    wait_for(&d.path().join("old-writing"));
+    // Migrates the file under the old program's writes.
+    let log = open_patient_in(d.path()).await;
+    for _ in 0..50 {
+        let id = log
+            .start(new_action(ActionKind::Deploy, "m"))
+            .await
+            .unwrap();
+        log.finish(id, outcome(ActionResult::Succeeded))
+            .await
+            .unwrap();
+        log.record_made(id, made()).await.unwrap();
+    }
+    std::fs::write(d.path().join("stop"), "").unwrap();
+    assert!(old.wait().unwrap().success(), "the old program failed");
+    let rows = log.since(ts(0)).await.unwrap();
+    let (new, older): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.machine == "m");
+    assert_eq!(new.len(), 50);
+    assert!(new.iter().all(|r| r.closure_bytes == Some(5000)));
+    assert!(older.len() >= 20);
+    assert!(
+        older
+            .iter()
+            .all(|r| r.result == Some(ActionResult::Succeeded) && r.system_path.is_none())
+    );
+    assert!(column_names(&path).contains(&"closure_bytes".to_owned()));
 }

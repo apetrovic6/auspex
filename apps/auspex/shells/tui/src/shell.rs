@@ -177,6 +177,9 @@ pub struct Shell {
     /// The id of each machine's latest deploy row, sent once the row is finished: where what
     /// the deploy made is written ([`Shell::record_deployed`]).
     made: Mutex<HashMap<String, oneshot::Receiver<ActionId>>>,
+    /// Held by the one ssh a view (`J`, `H`) has running: the next starts when it has been
+    /// killed and reaped, so two never ask for an approval at once.
+    view_ssh: Semaphore,
     /// What the exit found still cordoned or left cordoned: said loudly after the terminal is back.
     exit_report: Mutex<Vec<String>>,
     /// The last resort ran (once per shell: a second [`Shell::shutdown`] has nothing to add).
@@ -231,6 +234,7 @@ impl Shell {
             cordons: Arc::new(Cordons::default()),
             rows: Mutex::new(HashMap::new()),
             made: Mutex::new(HashMap::new()),
+            view_ssh: Semaphore::new(1),
             exit_report: Mutex::new(Vec::new()),
             gave_back: AtomicBool::new(false),
             last_resort_bound: Mutex::new(LAST_RESORT_BOUND),
@@ -795,6 +799,7 @@ impl Shell {
             let shell = Arc::clone(self);
             let op = op.clone();
             async move {
+                let _turn = shell.view_turn(&token).await?;
                 shell
                     .backend
                     .journal(&op, &token, &|waiting| shell.approval(waiting))
@@ -848,17 +853,32 @@ impl Shell {
         history::timeline(&log, machine).await
     }
 
-    /// `Effect::Generations`' answer, bounded as the journal's is.
+    /// The turn to run a view's ssh ([`Shell::view_ssh`]).
+    async fn view_turn(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, Cancelled> {
+        tokio::select! {
+            () = token.cancelled() => Err(Cancelled),
+            // Never closed.
+            turn = self.view_ssh.acquire() => turn.map_err(|_| Cancelled),
+        }
+    }
+
+    /// `Effect::Generations`' answer. The request's timeout is the query's; the configured
+    /// time for an ssh approval comes on top, so that bound is not what cuts an approval.
     async fn generations_answer(
         self: &Arc<Self>,
         op: &GenerationsRequest,
         token: &CancellationToken,
     ) -> Result<GenerationsAnswer, Cancelled> {
-        let timeout = Duration::from_secs(op.timeout_seconds);
+        let timeout = Duration::from_secs(op.timeout_seconds)
+            .saturating_add(self.backend.approval_deadline());
         within(token, timeout, "generations query", |token| {
             let shell = Arc::clone(self);
             let op = op.clone();
             async move {
+                let _turn = shell.view_turn(&token).await?;
                 shell
                     .backend
                     .generations(&op, &token, &|waiting| shell.approval(waiting))
@@ -1274,18 +1294,23 @@ impl Shell {
     /// opened (said once as a warning: the action itself goes ahead regardless).
     async fn action_log(&self) -> Option<ActionLog> {
         self.action_log
-            .get_or_init(|| async {
-                let params = lock(&self.action_log_params).clone()?;
+            .get_or_try_init(|| async {
+                let Some(params) = lock(&self.action_log_params).clone() else {
+                    return Ok(None);
+                };
                 match ActionLog::open(params).await {
-                    Ok(log) => Some(log),
+                    Ok(log) => Ok(Some(log)),
                     Err(e) => {
                         self.warn(&format!("action log: not logging: {e}"));
-                        None
+                        // A lock somebody holds is let go of: the next call tries again.
+                        if e.is_busy() { Err(()) } else { Ok(None) }
                     }
                 }
             })
             .await
-            .clone()
+            .ok()
+            .cloned()
+            .flatten()
     }
 
     /// At startup: closes, as interrupted, the rows an earlier auspex left open (it crashed, was
@@ -2274,6 +2299,106 @@ printf 'auspex_generations=1\nnow=0\ntotal=1\ng=4\t1\t\t\t\nauspex_end=1\n'"#;
         .await
         .expect("cancelled");
         assert_eq!(answer, Err(Cancelled));
+    }
+
+    /// Answers the connection check, then a generations script with one generation.
+    const ONE_GENERATION: &str = r"cat >/dev/null
+printf 'auspex_generations=1\nnow=0\ntotal=1\ng=4\t1\t\t\t\nauspex_end=1\n'";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approval_longer_than_the_requests_timeout_is_not_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = format!(
+            r#"for a; do case "$a" in -O) exit 255;; true) sleep 2; exit 0;; esac; done
+{ONE_GENERATION}"#
+        );
+        let shell = history_over(dir.path(), &ssh, "exit 1");
+        let request = GenerationsRequest {
+            timeout_seconds: 1,
+            ..generations_request()
+        };
+        let read = shell
+            .generations_answer(&request, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(read.map(|r| r.list.len()), Ok(1));
+    }
+
+    /// The second query's ssh does not start while the first one's runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_views_ssh_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        let ssh = format!(
+            r#"for a; do [ "$a" = -O ] && exit 0; done
+if [ ! -e '{first}' ]; then : > '{first}'; exec sleep 300; fi
+: > '{second}'
+{ONE_GENERATION}"#,
+            first = first.display(),
+            second = second.display(),
+        );
+        let shell = history_over(dir.path(), &ssh, "exit 1");
+        let ask = |token: CancellationToken| {
+            let shell = Arc::clone(&shell);
+            tokio::spawn(async move {
+                shell
+                    .generations_answer(&generations_request(), &token)
+                    .await
+            })
+        };
+        let token = CancellationToken::new();
+        let old = ask(token.clone());
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !first.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first ssh runs");
+        let new = ask(CancellationToken::new());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!second.exists(), "two ssh at once");
+        token.cancel();
+        assert_eq!(old.await.unwrap(), Err(Cancelled));
+        let read = tokio::time::timeout(Duration::from_secs(60), new)
+            .await
+            .expect("its turn")
+            .unwrap()
+            .unwrap();
+        assert!(read.is_ok(), "{read:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_log_that_was_locked_is_opened_at_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = history_over(dir.path(), "exit 1", "exit 1");
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        // What the log requires of its directory, so that the lock is what refuses it.
+        std::fs::set_permissions(
+            dir.path().join("state"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let path = dir.path().join("state/log.sqlite");
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE t (a);")
+            .unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        lock(&shell.action_log_params)
+            .as_mut()
+            .unwrap()
+            .busy_timeout = Duration::from_millis(100);
+        assert!(shell.action_log().await.is_none());
+        let why = lock(&shell.warning).clone().expect("said");
+        assert!(why.contains("locked") || why.contains("busy"), "{why}");
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(holder);
+        assert!(shell.action_log().await.is_some());
     }
 
     /// Work that runs until its token is cancelled, then reports having been cancelled.

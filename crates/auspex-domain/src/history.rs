@@ -80,10 +80,12 @@ printf '%s' "$numbers" | sort -rn | {
       while [ "$j" -lt 200 ] && { IFS= read -r line || [ -n "$line" ]; }; do
         j=$((j + 1))
         case $line in
-          *'"configurationRevision":"'*)
-            revision=${line#*'"configurationRevision":"'}
-            revision=${revision%%'"'*}
-            break ;;
+          *'"configurationRevision":'*)
+            rest=${line#*'"configurationRevision":'}
+            rest=${rest# }
+            case $rest in
+              '"'*) rest=${rest#?}; revision=${rest%%'"'*}; break ;;
+            esac ;;
         esac
         line=
       done < "$f"
@@ -326,8 +328,11 @@ pub struct Timeline {
 /// How many rows the timeline shows.
 pub const TIMELINE_ROWS: usize = 100;
 
-/// The generations `entry` made, by number: those with its store path, or, when none has it,
-/// those built from its commit (a clean one). Never by time.
+/// The generations `entry` made, by number. Never by time.
+///
+/// Those with its store path, or, for a row without one, those built from its commit (a clean
+/// one). A path no listed generation has means the generation is not listed, so the commit is
+/// not asked then.
 #[must_use]
 pub fn made_by(entry: &Entry, generations: &Generations) -> Vec<u64> {
     if entry.kind != Kind::Deploy {
@@ -341,9 +346,8 @@ pub fn made_by(entry: &Entry, generations: &Generations) -> Vec<u64> {
             .map(|g| g.number)
             .collect()
     };
-    let by_path = numbers(&|g| entry.system.is_some() && g.store == entry.system);
-    if !by_path.is_empty() {
-        return by_path;
+    if let Some(system) = &entry.system {
+        return numbers(&|g| g.store.as_ref() == Some(system));
     }
     // A dirty tree's commit names many different systems.
     if entry.dirty == Some(true) {

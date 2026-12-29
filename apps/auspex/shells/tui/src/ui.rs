@@ -1707,6 +1707,17 @@ fn draw_journal(
     frame.render_widget(Paragraph::new(shown), inner);
 }
 
+/// [`wrap`] that keeps a line's leading spaces, on every row it takes: a file's line is told
+/// from a generator's by its indent.
+fn indented(text: &str, width: usize) -> Vec<String> {
+    let body = text.trim_start_matches(' ');
+    let pad = &text[..(text.len() - body.len()).min(width.saturating_sub(1))];
+    wrap(body, width - pad.len())
+        .into_iter()
+        .map(|row| format!("{pad}{row}"))
+        .collect()
+}
+
 /// The history view (`H`): a machine's timeline and generations, wrapped, read from the top.
 fn draw_history(
     frame: &mut Frame,
@@ -1727,17 +1738,21 @@ fn draw_history(
     let width = usize::from(rect.width.saturating_sub(2)).max(1);
     let rows: Vec<(HKind, String)> = history::lines(history)
         .into_iter()
-        .flat_map(|(kind, text)| {
-            let wrapped = if text.is_empty() {
-                vec![String::new()]
-            } else {
-                wrap(&text, width)
-            };
-            wrapped.into_iter().map(move |r| (kind, r))
-        })
+        .flat_map(|(kind, text)| indented(&text, width).into_iter().map(move |r| (kind, r)))
         .collect();
     let inner_height = usize::from(rect.height.saturating_sub(2));
     let last_start = rows.len().saturating_sub(inner_height.max(1));
+    // Where the other section starts, as far as the view can scroll.
+    ui.input.history_jump = rows
+        .iter()
+        .position(|(kind, text)| *kind == HKind::Heading && text.starts_with("generations"))
+        .map_or(0, |row| row.min(last_start));
+    let jumps = ctx.keymap.keys_for(Action::Detail);
+    let jump = jumps
+        .iter()
+        .find(|k| *k == "tab")
+        .or_else(|| jumps.first())
+        .map_or_else(String::new, |k| format!("{k} section  "));
     ui.input.history_scroll = ui.input.history_scroll.min(last_start);
     let start = ui.input.history_scroll;
     let position = if inner_height > 0 && rows.len() > inner_height {
@@ -1764,7 +1779,7 @@ fn draw_history(
             theme.style(Role::Title),
         ))
         .title_bottom(Span::styled(
-            format!("{position}{close} close "),
+            format!("{position}{jump}{close} close "),
             theme.style(Role::Dim),
         ))
         .border_style(theme.style(Role::Dim))

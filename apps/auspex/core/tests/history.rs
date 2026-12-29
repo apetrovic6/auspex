@@ -169,6 +169,12 @@ fn deploy(shell: &mut Shell, result: ActionResult) {
 fn ready_to_deploy() -> Shell {
     let mut shell = Shell::new();
     shell.start_with(config(), FLEET);
+    evaluate_and_probe(&mut shell, &running('0'));
+    shell
+}
+
+/// Answers a scan: every machine evaluated, the reachable ones answering `probe`.
+fn evaluate_and_probe(shell: &mut Shell, probe: &ProbeOutcome) {
     let mut eval = shell.take_eval();
     for name in ["broken", "luna", "mac", "terra"] {
         let pending = path('1', "nixos-system-new");
@@ -176,10 +182,9 @@ fn ready_to_deploy() -> Shell {
     }
     shell.resolve(&mut eval, EvalAnswer::Finished { error: None });
     for name in ["luna", "mac", "terra"] {
-        shell.probe(name, running('0'));
+        shell.probe(name, probe.clone());
     }
-    select(&mut shell, "luna");
-    shell
+    select(shell, "luna");
 }
 
 #[test]
@@ -190,26 +195,124 @@ fn what_a_successful_update_made_is_what_the_machine_says_next() {
     assert!(shell.view().history.is_none(), "the machine is read again");
     assert!(ids.iter().all(|id| shell.cancels.contains(id)));
     assert_eq!(shell.made.len(), 0, "not before the machine answers");
-    shell.probe("luna", running('1'));
+    shell.probe("luna", confirmed());
     assert_eq!(shell.made.len(), 1);
     let note = &shell.made[0];
     assert_eq!(note.machine, "luna");
     assert_eq!(
         note.system,
-        StorePath::new(path('1', "nixos-system-now")).unwrap()
+        StorePath::new(path('1', "nixos-system-new")).unwrap()
     );
     assert_eq!(note.revision.as_deref(), Some("abc1234"));
 }
 
 #[test]
-fn a_failed_update_or_a_silent_machine_records_nothing() {
-    let mut shell = ready_to_deploy();
-    deploy(&mut shell, ActionResult::Failed);
-    shell.probe("luna", running('1'));
-    assert_eq!(shell.made.len(), 0);
+fn another_system_than_the_confirmed_one_or_none_records_nothing() {
+    for result in [ActionResult::Succeeded, ActionResult::Failed] {
+        let mut shell = ready_to_deploy();
+        deploy(&mut shell, result);
+        shell.probe("luna", running('9'));
+        assert_eq!(shell.made.len(), 0, "{result:?}");
+    }
 
     let mut shell = ready_to_deploy();
     deploy(&mut shell, ActionResult::Succeeded);
     shell.probe("luna", unreachable("rebooting"));
     assert_eq!(shell.made.len(), 0);
+}
+
+/// The system the update of [`ready_to_deploy`] is confirmed for.
+fn confirmed() -> ProbeOutcome {
+    observed(
+        &path('1', "nixos-system-new"),
+        "configuration_revision=abc1234\n",
+    )
+}
+
+#[test]
+fn an_update_that_failed_but_switched_is_recorded_a_refused_or_cancelled_one_is_not() {
+    for (result, recorded) in [
+        (ActionResult::Failed, 1),
+        (ActionResult::TimedOut, 1),
+        (ActionResult::Refused, 0),
+        (ActionResult::Cancelled, 0),
+    ] {
+        let mut shell = ready_to_deploy();
+        deploy(&mut shell, result);
+        // A refused or cancelled one is probed again too.
+        shell.probe("luna", confirmed());
+        assert_eq!(shell.made.len(), recorded, "{result:?}");
+    }
+}
+
+#[test]
+fn a_failed_update_of_a_machine_that_ran_it_already_records_nothing() {
+    let mut shell = ready_to_deploy();
+    shell.send(Event::Refresh);
+    let mut list = shell.take_inventory();
+    shell.resolve(&mut list, Ok(inventory(FLEET)));
+    evaluate_and_probe(&mut shell, &confirmed());
+    deploy(&mut shell, ActionResult::Failed);
+    shell.probe("luna", confirmed());
+    assert_eq!(shell.made.len(), 0);
+}
+
+#[test]
+fn a_refresh_or_the_next_action_forgets_a_deploy_not_yet_seen() {
+    let mut shell = ready_to_deploy();
+    deploy(&mut shell, ActionResult::Succeeded);
+    shell.send(Event::Refresh);
+    let mut list = shell.take_inventory();
+    shell.resolve(&mut list, Ok(inventory(FLEET)));
+    shell.probes.retain(|p| p.operation.machine == "luna");
+    let mut probe = shell.probes.pop().expect("the new scan's probe");
+    shell.resolve(&mut probe, confirmed());
+    assert_eq!(shell.made.len(), 0, "a refresh came first");
+
+    let mut shell = ready_to_deploy();
+    deploy(&mut shell, ActionResult::Succeeded);
+    // A reboot before the machine answers: what it runs next is the reboot's.
+    shell.send(Event::RebootSelected);
+    for c in "luna".chars() {
+        shell.send(Event::ConfirmChar(c));
+    }
+    shell.send(Event::ConfirmSubmit);
+    let mut reboot = shell.take_action();
+    shell.resolve(
+        &mut reboot,
+        ActionEnd {
+            result: ActionResult::Refused,
+            exit_code: None,
+            summary: Vec::new(),
+            explanation: None,
+        },
+    );
+    // The last probe asked for: the one before it was cancelled, and its answer is not read.
+    let mut probe = shell.probes.pop().expect("read again after the reboot");
+    assert_eq!(probe.operation.machine, "luna");
+    shell.resolve(&mut probe, confirmed());
+    assert_eq!(shell.made.len(), 0, "the machine was read again first");
+}
+
+#[test]
+fn h_leaves_the_journal_view_and_ends_its_ssh() {
+    let mut shell = started();
+    shell.send(Event::Refresh);
+    let mut list = shell.take_inventory();
+    shell.resolve(&mut list, Ok(inventory(FLEET)));
+    shell.probes.retain(|p| p.operation.machine == "luna");
+    let mut probe = shell.probes.pop().unwrap();
+    shell.resolve(
+        &mut probe,
+        observed(
+            &path('0', "nixos-system-now"),
+            "failed_units=[{\"unit\":\"a.service\"}]\n",
+        ),
+    );
+    select(&mut shell, "luna");
+    shell.send(Event::Journal);
+    let journal = shell.journals.pop().expect("asked").operation.id;
+    shell.send(Event::History);
+    assert_eq!(shell.view().journal, None);
+    assert!(shell.cancels.contains(&journal));
 }

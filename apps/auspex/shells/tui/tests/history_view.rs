@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auspex_core::{GenerationsState, TimelineState, ViewModel};
-use auspex_domain::history::{Generations, Timeline};
-use auspex_tui::keymap::Keymap;
+use auspex_domain::history::{Ended, Entry, Generations, Kind, SystemGeneration, Timeline};
+use auspex_domain::observe::StorePath;
+use auspex_tui::keymap::{Key, Keymap};
 use auspex_tui::shell::Shell;
 use auspex_tui::ui::Ui;
-use common::{render, settled_demo, type_keys};
+use common::{press, render, settled_demo, type_keys};
 
 fn frame(view: &ViewModel, ui: &mut Ui, km: &Keymap, width: u16, height: u16) -> String {
     render(view, ui, km, &[], width, height)
@@ -126,7 +127,10 @@ async fn every_state_has_its_own_words() {
         older: false,
     };
     let states = [
-        (GenerationsState::Loading, "loading…"),
+        (
+            GenerationsState::Loading,
+            "waiting for ssh (approve the key if asked)",
+        ),
         (GenerationsState::NotProbed, "not probed yet"),
         (
             GenerationsState::Unreachable("no route".to_owned()),
@@ -159,4 +163,151 @@ async fn every_state_has_its_own_words() {
         let text = whole(&view, &mut ui, &km, 40);
         assert!(text.contains(words), "{words}: {text}");
     }
+}
+
+/// The demo's view of cerberus, answered.
+async fn opened() -> (Arc<Shell>, Ui, Keymap, ViewModel) {
+    let shell = settled_demo().await;
+    let (mut ui, km) = (Ui::default(), Keymap::defaults());
+    type_keys(&shell, &mut ui, &km, "/cerberus\nH");
+    answered(&shell).await;
+    let view = shell.view();
+    (shell, ui, km, view)
+}
+
+fn store(n: u64) -> StorePath {
+    StorePath::new(format!(
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxy{}-system-{n}",
+        n % 10
+    ))
+    .unwrap()
+}
+
+/// Generation `number` holding the store path of `path`.
+fn generation(number: u64, path: u64) -> SystemGeneration {
+    SystemGeneration {
+        number,
+        made: Some(0),
+        store: Some(store(path)),
+        version: None,
+        revision: None,
+    }
+}
+
+fn failed_deploy(system: Option<u64>) -> Entry {
+    Entry {
+        kind: Kind::Deploy,
+        started: 0,
+        finished: Some(1),
+        result: Some(Ended::Failed),
+        who: "w".to_owned(),
+        host: "h".to_owned(),
+        commit: None,
+        dirty: None,
+        system: system.map(store),
+        closure_bytes: None,
+    }
+}
+
+/// The view's text with `entries` and `generations` in place of the demo's.
+fn said(view: &mut ViewModel, darwin: bool, entries: Vec<Entry>, g: Generations) -> String {
+    let history = view.history.as_mut().unwrap();
+    history.darwin = darwin;
+    history.timeline = TimelineState::Read(Timeline {
+        entries,
+        older: false,
+    });
+    history.generations = GenerationsState::Read(g);
+    auspex_tui::history::lines(history)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn generations(list: Vec<SystemGeneration>, profile: u64, running: u64) -> Generations {
+    Generations {
+        list,
+        older: 0,
+        profile: Some(profile),
+        current: Some(store(running)),
+        booted: Some(store(running)),
+        now: None,
+        clock_ahead: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_store_path_is_named_in_full_and_marked_where_the_profile_points() {
+    let (_shell, _, _, mut view) = opened().await;
+    let list = vec![generation(60, 1), generation(59, 2), generation(58, 1)];
+    let text = said(
+        &mut view,
+        false,
+        vec![failed_deploy(Some(1))],
+        generations(list, 60, 1),
+    );
+    assert!(text.contains("generations 60, 58"), "{text}");
+    assert_eq!(text.matches("[current]").count(), 1, "{text}");
+    assert_eq!(text.matches("[booted]").count(), 1, "{text}");
+    assert!(
+        text.contains("system-1 [current] [booted] [boot default]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("failed, but the machine runs the new system"),
+        "{text}"
+    );
+    let text = said(
+        &mut view,
+        false,
+        vec![failed_deploy(None)],
+        generations(vec![generation(60, 1)], 60, 1),
+    );
+    assert!(!text.contains("but the machine runs"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_runs_or_boots_but_is_not_listed_is_named() {
+    let (_shell, _, _, mut view) = opened().await;
+    let g = generations(vec![generation(3000, 1)], 3, 7);
+    let text = said(&mut view, false, Vec::new(), g.clone());
+    for want in [
+        "current: system-7 (not listed)",
+        "booted: system-7 (not listed)",
+        "boot default: generation 3 (not listed)",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    // A Mac has no boot default to name, listed or not.
+    let text = said(&mut view, true, Vec::new(), g);
+    assert!(!text.contains("boot default"), "{text}");
+    let g = generations(vec![generation(3, 7)], 3, 7);
+    let text = said(&mut view, true, Vec::new(), g);
+    assert!(text.contains("[current]"), "{text}");
+    assert!(!text.contains("boot default"), "{text}");
+    assert!(!text.contains("not listed"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_indentation_reaches_the_screen_and_tab_jumps_between_the_sections() {
+    let (shell, mut ui, km, view) = opened().await;
+    let top = frame(&view, &mut ui, &km, 40, 24);
+    assert!(top.contains("tab section"), "{top}");
+    // The second line of a row, under its date.
+    assert!(top.contains("│    demo@laptop"), "{top}");
+    type_keys(&shell, &mut ui, &km, "\t");
+    let second = frame(&shell.view(), &mut ui, &km, 40, 24);
+    assert!(second.contains("generations on the machine"), "{second}");
+    // A generation's number, right-aligned.
+    assert!(second.contains("│  42  "), "{second}");
+    type_keys(&shell, &mut ui, &km, "\t");
+    assert_eq!(frame(&shell.view(), &mut ui, &km, 40, 24), top);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ctrl_c_over_the_view_quits() {
+    let (shell, mut ui, km, _) = opened().await;
+    press(&shell, &mut ui, &km, Key::ctrl('c'));
+    assert!(shell.view().quit);
 }

@@ -628,6 +628,18 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// Whether somebody else's lock was the reason: the same call may work later.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        match self {
+            Self::Timeout => true,
+            Self::Sqlite(e) => is_busy(e),
+            _ => false,
+        }
+    }
+}
+
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -1022,6 +1034,13 @@ impl Inner {
             )?;
             conn.busy_timeout(busy_timeout)?;
             init_schema_retrying(&conn, &path, busy_timeout)?;
+            // A file that cannot be migrated now (locked, or a row that breaks a CHECK) is
+            // still ours to read and to write what it has columns for; a write tries again.
+            if let Err(e @ (Error::NewerSchema { .. } | Error::NotOurs(_))) =
+                add_missing_columns(&conn, &path)
+            {
+                return Err(e);
+            }
             conn
         };
 
@@ -1104,6 +1123,9 @@ impl Inner {
             Some(_) => return Err(Error::Invalid("the fleet commit is not 4 to 64 hex digits")),
         };
         let conn = self.lock_for(call)?;
+        // Whatever the outcome: the insert needs none of the columns a newer build added.
+        let _ = add_missing_columns(&conn, &self.path);
+        let conn = self.arm(conn, call)?;
         write(&conn, |tx| {
             tx.prepare(
                 "INSERT INTO actions (kind, machine, fleet_commit, fleet_dirty, started_at, \
@@ -1175,6 +1197,8 @@ impl Inner {
         let dirty = commit.and(made.fleet_dirty);
         let bytes = made.closure_bytes.and_then(|b| i64::try_from(b).ok());
         let conn = self.lock_for(call)?;
+        add_missing_columns(&conn, &self.path)?;
+        let conn = self.arm(conn, call)?;
         let changed = write(&conn, |tx| {
             tx.prepare(
                 "UPDATE actions SET system_path = ?1, fleet_commit = COALESCE(fleet_commit, ?2), \
@@ -1276,10 +1300,11 @@ impl Inner {
     fn recent(&self, machine: &str, limit: usize, call: &Call) -> Result<Vec<Action>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.lock_for(call)?;
+        let columns = selected_columns(&conn)?;
         let rows = read_rows(
             &conn,
             &format!(
-                "SELECT {COLUMNS} FROM actions WHERE machine = ?1 \
+                "SELECT {columns} FROM actions WHERE machine = ?1 \
                  ORDER BY started_at DESC, id DESC LIMIT ?2"
             ),
             params![machine, limit],
@@ -1290,10 +1315,11 @@ impl Inner {
 
     fn since(&self, time: Timestamp, call: &Call) -> Result<Vec<Action>> {
         let conn = self.lock_for(call)?;
+        let columns = selected_columns(&conn)?;
         let rows = read_rows(
             &conn,
             &format!(
-                "SELECT {COLUMNS} FROM actions WHERE started_at >= ?1 \
+                "SELECT {columns} FROM actions WHERE started_at >= ?1 \
                  ORDER BY started_at ASC, id ASC"
             ),
             params![time.to_string()],
@@ -1516,7 +1542,6 @@ fn init_schema(conn: &Connection, path: &Path) -> Result<()> {
             tx.commit()?;
         }
     }
-    add_missing_columns(conn, path)?;
     Ok(())
 }
 
@@ -1536,6 +1561,23 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[
         "INTEGER CHECK (closure_bytes IS NULL OR closure_bytes >= 0)",
     ),
 ];
+
+/// [`COLUMNS`] as this file can answer them: one it does not have reads as NULL.
+fn selected_columns(conn: &Connection) -> Result<String> {
+    let missing = missing_columns(conn).map_err(|e| upgraded_or(conn, e))?;
+    Ok(COLUMNS
+        .split(',')
+        .map(str::trim)
+        .map(|column| {
+            if missing.iter().any(|(name, _)| *name == column) {
+                format!("NULL AS {column}")
+            } else {
+                column.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", "))
+}
 
 /// The [`ADDED_COLUMNS`] this database does not have.
 fn missing_columns(conn: &Connection) -> Result<Vec<(&'static str, &'static str)>> {
@@ -1623,13 +1665,6 @@ fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         // Empty, and nothing can be created: there is no history to show.
         return Err(Error::Unusable(format!(
             "the action log {} is empty and its file system is read-only; nothing to show",
-            path.display()
-        )));
-    }
-    if !missing_columns(&conn)?.is_empty() {
-        return Err(Error::Unusable(format!(
-            "the action log {} predates columns this auspex needs, and its file system is \
-             read-only, so it cannot be upgraded",
             path.display()
         )));
     }

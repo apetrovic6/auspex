@@ -903,8 +903,9 @@ join `systemd-journal`); or what else failed.
 ## A machine's history: `H`
 
 `H` (action `history`, remappable) opens two sections for the selected machine; pressed again it
-reads both again. `q` or `Esc` closes it, the scroll keys move it, and every other key does
-nothing until it is closed. It is read-only, needs no act mode, and nothing on it rolls anything
+reads both again. `q` or `Esc` closes it, the scroll keys move it, `Tab` (the `detail` key,
+named in the footer) jumps between the two sections, and every other key does nothing until it is
+closed. It is read-only, needs no act mode, and nothing on it rolls anything
 back. Neither a refresh nor `--json` asks for any of it.
 
 **Timeline (from this computer's log).** The newest 100 rows of the action log for the machine:
@@ -913,11 +914,15 @@ from which host, and the fleet commit. `✗` marks the failed, timed-out and int
 Actions taken from other computers are in their logs, not here. A deploy row also names the
 generation it made and its closure size, when known:
 
-- **What a deploy made** is what the machine said it ran at the first probe after `clan` reported
-  success (never what was evaluated before it, and there is no extra ssh). If that probe did not
-  answer, or a refresh came first, the row has no generation and no commit.
-- A generation is named when its store path is that one or, when no generation has it, when its
-  `configurationRevision` equals the row's commit and the tree was clean. Never by time.
+- **What a deploy made** is recorded only when the first probe after the update shows the system
+  the update was confirmed for (`u` and `U` alike; there is no extra ssh). A failed or timed-out
+  update is recorded too when the machine ran something else before it, and its row says
+  `failed, but the machine runs the new system`; a refused or cancelled one is not looked at. If
+  the probe shows another system or does not answer, or a refresh or another action came first,
+  the row has no generation and no commit.
+- A generation is named when its store path is the row's; a path several generations hold names
+  them all. A row without a path is matched by `configurationRevision` against its commit, when
+  the tree was clean. Never by time.
 - **Closure size** is asked only of this computer's store (`nix path-info`, bounded to 10 s,
   after the deploy). A system built on the target is often not here: `closure size unknown`.
 
@@ -927,9 +932,13 @@ clock is more than two minutes off), the NixOS or darwin version or else the sto
 `[current]` (`/run/current-system`), `[booted]` (`/run/booted-system`, NixOS) and
 `[boot default]` (the generation the system profile points at, which the boot loader was last
 installed from; a choice made by hand in the boot menu or with `bootctl` is not seen; NixOS).
+When several generations share the running store path, only the one the profile link names is
+marked, if it is one of them. A current, booted or boot-default generation that is not in the
+list is named below it (`not listed`).
 The query is one constant script on the probe's ssh, using shell builtins, `readlink`, `stat`,
-`date` and `sort`; no `nix-env`, no root. It is bounded (256 KiB, 60 s), and an answer that was
-cut off is an error, not a shorter list. A machine with no answered probe is not asked. Closing
+`date` and `sort`; no `nix-env`, no root. It is bounded (256 KiB, 60 s after `timeouts.ssh_approval`
+for the connection), and an answer that was cut off is an error, not a shorter list. Only one of
+this view's and `J`'s ssh runs at a time: the next waits until the cancelled one has ended. A machine with no answered probe is not asked. Closing
 the view, moving to another machine, a refresh, or the machine being probed again after an
 update cancels it.
 
