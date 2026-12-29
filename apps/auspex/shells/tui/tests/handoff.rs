@@ -58,6 +58,10 @@ fn eval_ok(t: &Tools, dir: &Path) -> PathBuf {
 /// An ssh that answers a probe (`BatchMode`, a script on stdin) as a healthy machine, and runs
 /// `session` when it is not a probe: the operator's login. Every login records its argv, its
 /// pid, and whether it has a tty and which askpass variables it was given.
+///
+/// A `session` says it is ready with `: >`, a builtin, and never with `touch`: a terminal signal
+/// sent once the file exists reaches a `touch` that has not exited yet, Ctrl-Z stops it, and the
+/// shell waits for it for ever with its trap pending (AUS-51, a 300 s hang in CI).
 fn ssh(t: &Tools, dir: &Path, session: &str) -> PathBuf {
     t.script(
         dir,
@@ -240,7 +244,7 @@ impl Run {
 /// A login that says it is ready, reads one line, records it and exits with `code`.
 fn exits_with(code: i32) -> String {
     format!(
-        "touch '@dir@/ssh.ready'\nread line\nprintf '%s\\n' \"$line\" > '@dir@/ssh.line'\nexit {code}"
+        ": > '@dir@/ssh.ready'\nread line\nprintf '%s\\n' \"$line\" > '@dir@/ssh.line'\nexit {code}"
     )
 }
 
@@ -327,7 +331,7 @@ fn the_terminal_is_restored_after_a_non_zero_exit() {
 #[test]
 fn the_terminal_is_restored_after_ssh_is_killed() {
     terminal_is_restored_after(
-        "touch '@dir@/ssh.ready'\nread line\nkill -9 $$",
+        ": > '@dir@/ssh.ready'\nread line\nkill -9 $$",
         "ssh to luna exited (killed by signal 9)",
     );
 }
@@ -361,7 +365,7 @@ fn keys_typed_during_ssh_reach_ssh_and_not_auspex() {
 
 #[test]
 fn ctrl_c_during_ssh_interrupts_ssh_and_not_auspex() {
-    let session = "trap 'echo int > \"@dir@/ssh.int\"; exit 130' INT\ntouch '@dir@/ssh.ready'\n@sleep@ 30 &\nwait $!";
+    let session = "trap 'echo int > \"@dir@/ssh.int\"; exit 130' INT\n: > '@dir@/ssh.ready'\n@sleep@ 30 &\nwait $!";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -382,7 +386,7 @@ fn ctrl_c_during_ssh_interrupts_ssh_and_not_auspex() {
 #[test]
 fn ctrl_z_during_ssh_reaches_ssh_and_does_not_stop_auspex() {
     // Under a shell with job control, where a SIGTSTP for auspex would stop it (see `start_as`).
-    let session = "trap 'echo tstp > \"@dir@/ssh.tstp\"; exit 20' TSTP\ntouch '@dir@/ssh.ready'\n@sleep@ 30 &\nwait $!";
+    let session = "trap 'echo tstp > \"@dir@/ssh.tstp\"; exit 20' TSTP\n: > '@dir@/ssh.ready'\n@sleep@ 30 &\nwait $!";
     let Some(mut run) = Run::start_as("", INVENTORY, session, true) else {
         return;
     };
@@ -401,7 +405,7 @@ fn a_stopped_ssh_is_continued_and_not_left_holding_the_terminal() {
     // ssh at a password prompt can stop itself on Ctrl-Z; auspex cannot bring it back, so it
     // continues it at once. Here ssh stops itself, and says so when it is running again.
     let session =
-        "touch '@dir@/ssh.ready'\nkill -STOP $$\necho continued > '@dir@/ssh.continued'\nexit 5";
+        ": > '@dir@/ssh.ready'\nkill -STOP $$\necho continued > '@dir@/ssh.continued'\nexit 5";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -417,7 +421,7 @@ fn a_stopped_ssh_is_continued_and_not_left_holding_the_terminal() {
 // ---------------------------------------------------------------------------------------
 
 fn terminating_while_ssh_runs(signal: Signal, name: &str) {
-    let session = "trap 'echo term > \"@dir@/ssh.term\"; exit 143' TERM\ntrap '' HUP\ntouch '@dir@/ssh.ready'\n@sleep@ 30 &\nwait $!\nwait $!";
+    let session = "trap 'echo term > \"@dir@/ssh.term\"; exit 143' TERM\ntrap '' HUP\n: > '@dir@/ssh.ready'\n@sleep@ 30 &\nwait $!\nwait $!";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -466,7 +470,7 @@ fn sighup_during_ssh_ends_ssh_restores_the_terminal_and_exits() {
 
 #[test]
 fn an_ssh_that_ignores_sigterm_is_killed() {
-    let session = "trap '' TERM\ntouch '@dir@/ssh.ready'\nwhile :; do @sleep@ 1; done";
+    let session = "trap '' TERM\n: > '@dir@/ssh.ready'\nwhile :; do @sleep@ 1; done";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -519,7 +523,7 @@ fn the_demo_has_nothing_to_ssh_to_and_runs_nothing() {
     t.script(
         dir.path(),
         "ssh",
-        &format!("touch '{}'\nexit 0", marker.display()),
+        &format!(": > '{}'\nexit 0", marker.display()),
     );
     let mut cmd = auspex(dir.path());
     cmd.arg("--demo")
@@ -633,7 +637,7 @@ fn a_sigint_that_reaches_auspex_as_ssh_ends_does_not_quit_it() {
     // queued, and auspex is continued: it wakes to an ssh that has ended and a SIGINT that has
     // arrived, in whichever order its runtime takes them, however busy the machine. Which of the
     // two it handles first is the runtime's to say, and both must end with auspex running.
-    let session = "code=$(( $(cat '@dir@/rounds' 2>/dev/null || echo 0) + 1 ))\necho $$ > \"@dir@/ssh.pid-$code\"\ntouch \"@dir@/ssh.ready-$code\"\nread line\nexit $code";
+    let session = "code=$(( $(cat '@dir@/rounds' 2>/dev/null || echo 0) + 1 ))\necho $$ > \"@dir@/ssh.pid-$code\"\n: > \"@dir@/ssh.ready-$code\"\nread line\nexit $code";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -870,7 +874,7 @@ fn a_killed_ssh_that_left_the_terminal_raw_does_not_leave_it_raw_after_auspex() 
     // A real ssh puts the tty in raw mode and restores it only on a clean exit. Killed, it
     // cannot; auspex must put back what was there before ssh, or crossterm takes ssh's raw mode
     // for the original and the operator's shell gets it back (no echo, no Ctrl-C) when auspex quits.
-    let session = "stty raw -echo\ntouch '@dir@/ssh.ready'\nread line\nkill -9 $$";
+    let session = "stty raw -echo\n: > '@dir@/ssh.ready'\nread line\nkill -9 $$";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -886,7 +890,7 @@ fn a_killed_ssh_that_left_the_terminal_raw_does_not_leave_it_raw_after_auspex() 
 
 #[test]
 fn an_ssh_that_exits_nonzero_without_restoring_the_terminal_does_not_leave_it_raw() {
-    let session = "stty raw -echo\ntouch '@dir@/ssh.ready'\nread line\nexit 7";
+    let session = "stty raw -echo\n: > '@dir@/ssh.ready'\nread line\nexit 7";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -903,7 +907,7 @@ fn sigterm_with_an_ssh_that_must_be_killed_and_left_the_terminal_raw_leaves_it_c
     // The path where auspex exits without taking the terminal back (`stopped_by`), with an ssh
     // that ignores SIGTERM, is killed after `KILL_AFTER`, and was in raw mode.
     let session =
-        "trap '' TERM\nstty raw -echo\ntouch '@dir@/ssh.ready'\nwhile :; do @sleep@ 1; done";
+        "trap '' TERM\nstty raw -echo\n: > '@dir@/ssh.ready'\nwhile :; do @sleep@ 1; done";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -924,7 +928,7 @@ fn sigterm_with_an_ssh_that_must_be_killed_and_left_the_terminal_raw_leaves_it_c
 #[test]
 fn ctrl_backslash_during_ssh_reaches_ssh_and_does_not_quit_auspex() {
     // SIGQUIT is taken by auspex's `Termination` like SIGINT, and is dropped while ssh runs.
-    let session = "trap 'echo quit > \"@dir@/ssh.quit\"; exit 131' QUIT\ntouch '@dir@/ssh.ready'\n@sleep@ 30 &\nwait $!";
+    let session = "trap 'echo quit > \"@dir@/ssh.quit\"; exit 131' QUIT\n: > '@dir@/ssh.ready'\n@sleep@ 30 &\nwait $!";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -954,7 +958,7 @@ fn keys_typed_to_an_ssh_that_never_read_them_are_not_read_by_auspex_afterwards()
     // ssh exits only when told, once the line is known to be in the queue: after a fixed time
     // instead, a busy machine typed it to auspex, which was back and rightly quit (AUS-51).
     let session =
-        "touch '@dir@/ssh.ready'\nwhile [ ! -e '@dir@/ssh.go' ]; do @sleep@ 0.05; done\nexit 4";
+        ": > '@dir@/ssh.ready'\nwhile [ ! -e '@dir@/ssh.go' ]; do @sleep@ 0.05; done\nexit 4";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
