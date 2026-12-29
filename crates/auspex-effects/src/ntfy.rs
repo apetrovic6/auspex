@@ -59,7 +59,7 @@ impl Target {
         if url.as_str().parse::<http::Uri>().is_err() {
             return Err("`ntfy.url`: not an address that can be requested".to_owned());
         }
-        if with_token && url.scheme() != "https" && !forge::is_loopback(&url) {
+        if with_token && !token_safe(&url) {
             return Err(
                 "`ntfy.url`: must be https: the token is sent with every message".to_owned(),
             );
@@ -73,6 +73,11 @@ impl Target {
             topic: topic.to_owned(),
         })
     }
+}
+
+/// Whether a token may be sent to `url`: over https, or to this machine.
+fn token_safe(url: &Url) -> bool {
+    url.scheme() == "https" || forge::is_loopback(url)
 }
 
 /// Publishes `message` under `title`. `token_file` is read now, and refused if others can reach
@@ -90,6 +95,12 @@ pub async fn publish(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Result<(), String>, Cancelled> {
+    // `Target::new` refuses this when told of the token; a token handed over here is held to it too.
+    if token_file.is_some() && !token_safe(&target.url) {
+        return Ok(Err(
+            "ntfy: a token is not sent over plain http to another machine".to_owned(),
+        ));
+    }
     let path = token_file.map(Path::to_path_buf);
     let token = async move {
         let Some(path) = path else { return Ok(None) };
@@ -191,6 +202,24 @@ mod tests {
             .expect("bounded");
         assert_eq!(out.unwrap(), Err("ntfy: no answer in time".to_owned()));
         assert!(before.elapsed() < Duration::from_secs(6));
+    }
+
+    #[tokio::test]
+    async fn a_token_is_not_published_over_plain_http_to_another_machine() {
+        let client = HttpClient::new().unwrap();
+        let target = Target::new("http://ntfy.invalid", "t", false).unwrap();
+        let out = publish(
+            &client,
+            &target,
+            Some(Path::new("/nonexistent")),
+            "t",
+            "m",
+            TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await;
+        let why = out.unwrap().unwrap_err();
+        assert!(why.contains("plain http"), "{why}");
     }
 
     #[test]

@@ -258,20 +258,6 @@ impl Roll {
         n
     }
 
-    fn counts(&self) -> String {
-        let Counts {
-            done,
-            refused,
-            failed,
-            skipped,
-            cancelled,
-        } = self.tally();
-        format!(
-            "{done} done, {refused} refused, {failed} failed, {skipped} skipped, \
-             {cancelled} cancelled"
-        )
-    }
-
     /// The machines whose turn has come, while the roll runs: their state is auspex's doing.
     pub(super) fn touched(&self) -> impl Iterator<Item = String> + '_ {
         self.entries
@@ -1214,14 +1200,33 @@ fn advance(model: &mut Model, roll: &mut Roll, out: &mut Vec<Command<Effect, Eve
     }
 }
 
+fn words(tally: Counts) -> String {
+    let Counts {
+        done,
+        refused,
+        failed,
+        skipped,
+        cancelled,
+    } = tally;
+    format!(
+        "{done} done, {refused} refused, {failed} failed, {skipped} skipped, \
+         {cancelled} cancelled"
+    )
+}
+
 fn finish(model: &mut Model, roll: &mut Roll, out: &mut Vec<Command<Effect, Event>>) {
     let quit = matches!(roll.status, Status::Stopping { quit: true });
     let stopped = roll.stopping();
     roll.status = Status::Ended;
-    let totals = roll.counts();
+    let tally = roll.tally();
+    let totals = words(tally);
     let mut text = format!("update all over: {totals}");
     if !roll.left_cordoned.is_empty() {
         let _ = write!(text, "; LEFT CORDONED: {}", roll.left_cordoned.join(", "));
+    }
+    // Told before the run is closed: closing it is what stops the shell's clock for it.
+    if !stopped {
+        out.extend(super::notify::rolled(tally, roll.log));
     }
     out.push(log(
         roll.log,
@@ -1231,9 +1236,6 @@ fn finish(model: &mut Model, roll: &mut Roll, out: &mut Vec<Command<Effect, Even
         },
     ));
     out.push(Command::notify_shell(FleetUnlockRequest { id: roll.lock }).into());
-    if !stopped {
-        out.extend(super::notify::rolled(roll.tally(), roll.log));
-    }
     if quit {
         model.view.quit = true;
     } else {

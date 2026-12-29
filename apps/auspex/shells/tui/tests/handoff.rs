@@ -937,7 +937,7 @@ fn lines(run: &Run, file: &str, n: usize) {
 /// A `notify-send` (where `common::auspex` points the program) that records the text of each
 /// notification, and, for a real run, a `nix` that records each build.
 fn record(run: &Run, inventory: Option<&str>) -> Option<()> {
-    let t = tools(&[])?;
+    let t = tools(&["sleep"])?;
     t.script(
         run.dir.path(),
         "no-notify-send",
@@ -948,7 +948,8 @@ fn record(run: &Run, inventory: Option<&str>) -> Option<()> {
             run.dir.path(),
             "nix",
             &format!(
-                "case \" $* \" in *' build '*) echo built >> '@dir@/built';; \
+                "case \" $* \" in *' build '*) echo built >> '@dir@/built'; \
+                 while [ ! -e '@dir@/go' ]; do @sleep@ 0.02; done;; \
                  *) printf '%s\\n' '{inventory}';; esac"
             ),
         );
@@ -956,11 +957,17 @@ fn record(run: &Run, inventory: Option<&str>) -> Option<()> {
     Some(())
 }
 
-/// `b`, and time for its end to have been told, if it is going to be.
+/// `b`, and its end on the screen. The build is held until the screen says it runs, so that the
+/// end seen is this one's and not the one before. Whatever is to be told has been asked for by
+/// then, and is delivered before auspex leaves.
 fn build(run: &mut Run, nth: usize) {
+    let go = run.file("go");
+    let _ = std::fs::remove_file(&go);
     run.pty.send(b"b");
     lines(run, "built", nth);
-    std::thread::sleep(Duration::from_secs(2));
+    run.pty.wait_for_text("build luna: running");
+    std::fs::write(&go, "").unwrap();
+    run.pty.wait_for_text("build luna: succeeded");
 }
 
 #[test]
@@ -988,6 +995,8 @@ fn the_terminals_focus_events_decide_and_the_handoff_forgets_them() {
     lines(&run, "told", 2);
     run.pty.send(b"q");
     assert_eq!(run.pty.wait_exit().code(), Some(0));
+    // Leaving waited for every send: the focused build never made one.
+    assert_eq!(run.read("told").lines().count(), 2, "{}", run.read("told"));
 }
 
 #[test]

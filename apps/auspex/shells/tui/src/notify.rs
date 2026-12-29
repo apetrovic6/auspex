@@ -113,6 +113,12 @@ impl Notifier {
         lock(&self.started).remove(&id);
     }
 
+    /// How many clocks are running.
+    #[must_use]
+    pub fn clocks(&self) -> usize {
+        lock(&self.started).len()
+    }
+
     /// Sends `request` wherever it belongs, without waiting.
     pub fn tell(&self, request: &NotifyRequest, log: &Arc<Log>) {
         let took = request

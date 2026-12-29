@@ -75,6 +75,9 @@ pub(super) fn after(model: &mut Model) -> Option<Command<Effect, Event>> {
         model.watch.generation = model.generation;
         model.watch.busy.clear();
     }
+    if model.view.quit || model.watch.looked == model.generation {
+        return None;
+    }
     let touching = model
         .action
         .as_ref()
@@ -91,11 +94,7 @@ pub(super) fn after(model: &mut Model) -> Option<Command<Effect, Event>> {
     if let Some(roll) = model.roll.as_ref() {
         model.watch.busy.extend(roll.touched());
     }
-    if model.view.quit
-        || model.watch.looked == model.generation
-        || model.inventory != Inventory::Loaded
-        || !model.fleet_settled()
-    {
+    if model.inventory != Inventory::Loaded || !model.fleet_settled() {
         return None;
     }
     model.watch.looked = model.generation;

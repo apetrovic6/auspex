@@ -450,6 +450,12 @@ impl Shell {
         self.notifier.set(sink);
     }
 
+    /// How many things a notification may still be about are being timed.
+    #[must_use]
+    pub fn clocks(&self) -> usize {
+        self.notifier.clocks()
+    }
+
     /// What the terminal said about its focus (`None`: it has not, or ssh has it).
     pub fn set_focus(&self, focused: Option<bool>) {
         self.notifier.set_focus(focused);
@@ -1408,6 +1414,8 @@ impl Shell {
                 .output
                 .push_to(key, Stream::Note, &sanitize_line(&text)),
             LogOp::End { text, result } => {
+                // Whatever was to be told about the run has been by now.
+                self.notifier.forget(op.run);
                 let text = sanitize_line(&text);
                 self.output.finish_run(key, &text);
                 if let Some(key) = key {

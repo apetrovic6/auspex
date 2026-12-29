@@ -13,9 +13,9 @@ use auspex_core::effects::{
     ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
     DeployedClosureRequest, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest,
     ForgeHeadRequest, ForgeStatusRequest, InventoryRequest, JournalRequest, KubeRequest,
-    LoadFreezesRequest, LogRequest, NotifyRequest, PendingClosureRequest, PreflightRequest, ProbeRequest,
-    PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest, ShellRequest,
-    TreeRequest,
+    LoadFreezesRequest, LogRequest, NotifyRequest, PendingClosureRequest, PreflightRequest,
+    ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest,
+    ShellRequest, TreeRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,

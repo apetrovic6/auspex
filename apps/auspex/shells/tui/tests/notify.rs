@@ -19,6 +19,7 @@ use auspex_domain::notify::{Action, Message, Outcome};
 use auspex_tui::config::{self, Settings};
 use auspex_tui::log::Log;
 use auspex_tui::notify::{DRAIN, KILL, Notifier, Sink};
+use auspex_tui::shell::Shell;
 
 const TOKEN: &str = "tk_verysecrettoken0123456789";
 
@@ -333,15 +334,12 @@ async fn the_desktop_follows_the_focus() {
         n.drain().await;
         assert_eq!(!read(&calls).is_empty(), shown, "{focus:?} {request:?}");
     }
+    std::fs::remove_file(dir.path().join("calls")).unwrap();
     let (n, log) = notifier("[notify]\ndesktop = false", &program);
     n.set_focus(Some(false));
     n.tell(&unreachable(), &log);
     n.drain().await;
-    assert_eq!(
-        read(&dir.path().join("calls")).matches("END").count(),
-        1,
-        "off"
-    );
+    assert_eq!(read(&dir.path().join("calls")), "", "off");
 }
 
 #[tokio::test]
@@ -379,6 +377,25 @@ async fn a_failing_and_a_hanging_notify_send_are_one_line_each() {
     }
 }
 
+/// Waits for `ready`, at most [`common::PATIENT`].
+async fn until(shell: &Shell, ready: impl Fn() -> bool) {
+    let wait = async {
+        while !ready() {
+            shell.changed().await;
+        }
+    };
+    tokio::time::timeout(common::PATIENT, wait)
+        .await
+        .expect("it never happened");
+}
+
+fn asked_to_update_all(shell: &Shell) -> bool {
+    shell
+        .view()
+        .confirm
+        .is_some_and(|c| c.kind == ConfirmKind::UpdateAll)
+}
+
 // --- the shell and the demo --------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
@@ -386,14 +403,14 @@ async fn the_demo_says_in_the_log_what_it_would_have_sent() {
     let shell = common::settled_demo().await;
     shell.set_notifier(Sink::Demo);
     shell.send(Event::BuildSelected);
-    while !shell
-        .log
-        .lines()
-        .iter()
-        .any(|l| l.starts_with("demo, not sent"))
-    {
-        shell.changed().await;
-    }
+    until(&shell, || {
+        shell
+            .log
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("demo, not sent"))
+    })
+    .await;
     let lines = shell.log.lines();
     let line = lines
         .iter()
@@ -476,19 +493,56 @@ async fn an_update_of_all_says_how_long_it_took() {
     shell.send(Event::ToggleAct);
     shell.send(Event::ConfirmAnswer(true));
     shell.send(Event::UpdateAll);
-    while shell
-        .view()
-        .confirm
-        .is_none_or(|c| c.kind != ConfirmKind::UpdateAll)
-    {
-        shell.changed().await;
-    }
+    until(&shell, || asked_to_update_all(&shell)).await;
     shell.send(Event::ConfirmAnswer(true));
     let told = |l: &String| l.starts_with("demo, not sent") && l.contains("update of all");
-    while !shell.log.lines().iter().any(told) {
-        shell.changed().await;
-    }
+    until(&shell, || shell.log.lines().iter().any(told)).await;
     let lines = shell.log.lines();
     let line = lines.iter().find(|l| told(l)).unwrap();
     assert!(line.contains(" after "), "{line}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_of_all_that_is_stopped_leaves_no_clock_behind() {
+    let shell = common::settled_demo().await;
+    shell.set_notifier(Sink::Demo);
+    shell.send(Event::ToggleAct);
+    shell.send(Event::ConfirmAnswer(true));
+    shell.send(Event::UpdateAll);
+    until(&shell, || asked_to_update_all(&shell)).await;
+    shell.send(Event::ConfirmAnswer(true));
+    until(&shell, || shell.clocks() > 0).await;
+    shell.send(Event::Quit);
+    shell.send(Event::ConfirmAnswer(true));
+    until(&shell, || shell.view().quit).await;
+    until(&shell, || shell.clocks() == 0).await;
+    let lines = shell.log.lines();
+    assert!(
+        !lines.iter().any(|l| l.contains("update of all")),
+        "stopped: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_notify_send_says_why_without_the_title_or_the_text() {
+    let dir = common::tempdir();
+    let Some(t) = common::tools(&[]) else {
+        return;
+    };
+    // As a program that quotes its arguments back would, with a colour in it.
+    let program = t.script(
+        dir.path(),
+        "notify-send",
+        "echo first >&2\nprintf '\\033[31mbad arguments: %s\\n' \"$*\" >&2\nexit 1",
+    );
+    let (n, log) = notifier("", &program);
+    n.tell(&ended(Action::Update, "terra"), &log);
+    n.drain().await;
+    let lines = log.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert!(line.contains("exit status: 1: bad arguments:"), "{line}");
+    for kept_out in ["terra", "update of", "auspex", "first", "\u{1b}"] {
+        assert!(!line.contains(kept_out), "{kept_out:?} in {line}");
+    }
 }

@@ -103,8 +103,10 @@ let
   # `https` without credentials, whitespace or a character a host cannot hold; what only the
   # parser can see (a port out of range, an unmatched bracket) is refused by auspex at start.
   httpsUrl = types.strMatching "https://[^@/?#<>^|%\\[:space:][:cntrl:]]+([/?#][^[:space:][:cntrl:]]*)?";
-  # Where a token may be sent, as auspex has it: https, or this machine.
-  tokenSafeUrl = "(https://.*|http://(localhost|127\\.[0-9]+\\.[0-9]+\\.[0-9]+|\\[::1])(:[0-9]+)?/?)";
+  # Where a token may be sent: https, with a host as `httpsUrl` takes one (no credentials, nothing
+  # after it but `/`), or this machine. The loopback half is stricter than auspex, which also takes
+  # other spellings of a loopback address.
+  tokenSafeUrl = "(https://[^@/?#<>^|%\\[:space:][:cntrl:]]+/?|http://(localhost|127\\.[0-9]+\\.[0-9]+\\.[0-9]+|\\[::1])(:[0-9]+)?/?)";
   expandHome =
     path:
     if lib.hasPrefix "~/" path then

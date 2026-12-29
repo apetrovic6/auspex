@@ -48,9 +48,8 @@ fn answer(s: &mut Shell, probes: &[(&str, ProbeOutcome)]) {
 /// One whole refresh: luna, sol and terra answer as given.
 fn scan(s: &mut Shell, outcomes: [ProbeOutcome; 3]) {
     // What an earlier refresh left unanswered has been cancelled, or is not this one's.
-    s.probes.clear();
-    s.evals.clear();
     s.send(Event::Refresh);
+    s.drop_cancelled();
     let probes: Vec<_> = ALL.into_iter().zip(outcomes).collect();
     answer(s, &probes);
     assert!(s.view().refresh.settled);

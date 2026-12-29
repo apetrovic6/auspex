@@ -526,6 +526,9 @@ let
     assertionsHold tildeNtfy
     && !assertionsHold (tokenTo "http://ntfy.example.org")
     && !assertionsHold (tokenTo "http://localhost.example.org")
+    && !assertionsHold (tokenTo "https://user:hunter2@ntfy.example.org")
+    && !assertionsHold (tokenTo "https://ntfy.example.org/topic")
+    && assertionsHold (tokenTo "https://ntfy.example.org:8443/")
     && assertionsHold (tokenTo "http://127.0.0.1:8080")
     && assertionsHold (tokenTo "http://[::1]/")
     && assertionsHold (withNtfy (ntfyPair // { url = "http://ntfy.example.org"; }))

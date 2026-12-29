@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Cancelled;
 use crate::process::{self, End, Limits, OnExit};
+use crate::text::{capped, last_line, lossy};
 
 /// The program, found on `PATH`.
 pub const DEFAULT_NOTIFY_SEND: &str = "notify-send";
@@ -33,6 +34,18 @@ fn escaped(text: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// The last line `notify-send` wrote to stderr, without the title and the body should it quote
+/// them: the line goes to the log.
+fn said(stderr: &[u8], title: &str, body: &str) -> Option<String> {
+    let mut line = last_line(&lossy(stderr))?;
+    for text in [escaped(body).as_str(), body, title] {
+        if !text.is_empty() {
+            line = line.replace(text, "…");
+        }
+    }
+    Some(line)
 }
 
 /// Shows `body` under `title`. `--` ends the options, so neither can be read as one.
@@ -83,7 +96,12 @@ pub async fn notify(
             End::Cancelled => return Err(Cancelled),
             End::TimedOut => Err(Failure::Failed("notify-send: did not finish".to_owned())),
             End::Overflow => Err(Failure::Failed("notify-send: printed too much".to_owned())),
-            End::Exited(status) => Err(Failure::Failed(format!("notify-send: {status}"))),
+            End::Exited(status) => {
+                Err(Failure::Failed(said(&ran.stderr, title, body).map_or_else(
+                    || format!("notify-send: {status}"),
+                    |line| capped(&format!("notify-send: {status}: {line}")),
+                )))
+            }
         },
     })
 }

@@ -198,8 +198,9 @@ impl Watch {
     /// One settled refresh. Returns the machines that went from observed to unreachable, in
     /// name order.
     ///
-    /// A machine in `busy` (auspex was updating or rebooting it) is left as it was, so a reboot
-    /// of its own making is not news, and one that stays down is told at the next look. A machine that is
+    /// A machine in `busy` (auspex was updating or rebooting it) that is down is left as it was,
+    /// so a reboot of its own making is not news, and one that stays down is told at the next look
+    /// at which it is not busy. A busy machine that is up is recorded as up. A machine that is
     /// already down is not told again until it has been seen up. A first look at a machine
     /// compares with nothing.
     pub fn settled<'a>(
@@ -209,7 +210,7 @@ impl Watch {
     ) -> Vec<String> {
         let mut lost = Vec::new();
         for (machine, now) in seen {
-            if busy.contains(machine) {
+            if now == Reach::Down && busy.contains(machine) {
                 continue;
             }
             if self.last.insert(machine.to_owned(), now) == Some(Reach::Up) && now == Reach::Down {
@@ -350,6 +351,16 @@ mod tests {
             watch.settled([("a", Reach::Down)], &busy),
             Vec::<String>::new()
         );
+        assert_eq!(watch.settled([("a", Reach::Down)], &none), ["a"]);
+    }
+
+    #[test]
+    fn a_busy_machine_that_is_up_is_seen_as_up() {
+        let mut watch = Watch::default();
+        let none = BTreeSet::new();
+        let busy = BTreeSet::from(["a".to_owned()]);
+        watch.settled([("a", Reach::Down)], &none);
+        watch.settled([("a", Reach::Up)], &busy);
         assert_eq!(watch.settled([("a", Reach::Down)], &none), ["a"]);
     }
 }
