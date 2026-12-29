@@ -208,6 +208,8 @@ CREATE TABLE actions (
     pid_start TEXT,
     machine_id TEXT,
     pid_ns TEXT,
+    system_path TEXT CHECK (system_path IS NULL OR (system_path GLOB '/nix/store/*' AND length(CAST(system_path AS BLOB)) <= 512)),
+    closure_bytes INTEGER CHECK (closure_bytes IS NULL OR closure_bytes >= 0),
     CHECK ((ended_at IS NULL) = (result IS NULL)),
     CHECK (exit_code IS NULL OR ended_at IS NOT NULL)
 );
@@ -218,7 +220,7 @@ CREATE INDEX actions_started ON actions (started_at, id);
 /// The columns every query selects, in the order [`row_to_stored`] reads them.
 const COLUMNS: &str = "id, kind, machine, fleet_commit, fleet_dirty, started_at, ended_at, \
                        result, exit_code, who, host, detail, auspex_version, pid, pid_start, \
-                       machine_id, pid_ns";
+                       machine_id, pid_ns, system_path, closure_bytes";
 
 // ---------------------------------------------------------------------------------------
 // Values
@@ -523,6 +525,23 @@ pub struct Action {
     pub detail: Option<String>,
     /// The auspex version that wrote the row.
     pub auspex_version: String,
+    /// The system the machine ran after this deploy, when it said.
+    pub system_path: Option<String>,
+    /// The size of that system's closure in bytes, when it was known.
+    pub closure_bytes: Option<u64>,
+}
+
+/// What a deploy turned out to have made: what the machine said afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    /// The store path of the system it ran.
+    pub system_path: String,
+    /// The commit it was built from (lowercase hex), when it says.
+    pub fleet_commit: Option<String>,
+    /// Whether that tree had uncommitted changes.
+    pub fleet_dirty: Option<bool>,
+    /// The closure's size, when it was known.
+    pub closure_bytes: Option<u64>,
 }
 
 /// Why the log could not be used.
@@ -838,6 +857,18 @@ impl ActionLog {
             .await
     }
 
+    /// Adds what a finished deploy of this process made. Nothing else of the row changes, and
+    /// a commit it already has is kept. A commit that is not hex is left out.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] when there is no finished deploy row of this process with that id;
+    /// otherwise as [`ActionLog::finish`].
+    pub async fn record_made(&self, id: ActionId, made: Made) -> Result<()> {
+        self.blocking(move |i, call| i.record_made(id, &made, call))
+            .await
+    }
+
     /// Closes the rows that earlier auspex processes left open (they crashed, were killed, or a
     /// `start` was dropped mid-statement): each unfinished row whose writer this process can
     /// judge and finds gone (see "Interrupted actions") gets `result` `interrupted`, `detail`
@@ -1133,6 +1164,44 @@ impl Inner {
         Ok(())
     }
 
+    fn record_made(&self, id: ActionId, made: &Made, call: &Call) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let commit = made
+            .fleet_commit
+            .as_deref()
+            .filter(|c| (4..=64).contains(&c.len()) && c.bytes().all(is_lower_hex));
+        let dirty = commit.and(made.fleet_dirty);
+        let bytes = made.closure_bytes.and_then(|b| i64::try_from(b).ok());
+        let conn = self.lock_for(call)?;
+        let changed = write(&conn, |tx| {
+            tx.prepare(
+                "UPDATE actions SET system_path = ?1, fleet_commit = COALESCE(fleet_commit, ?2), \
+                 fleet_dirty = COALESCE(fleet_dirty, ?3), closure_bytes = ?4 \
+                 WHERE id = ?5 AND kind = 'deploy' AND ended_at IS NOT NULL AND pid = ?6 \
+                 AND pid_start IS ?7 AND host = ?8",
+            )
+            .map_err(call_error)?
+            .execute(params![
+                made.system_path,
+                commit,
+                dirty,
+                bytes,
+                id.0,
+                self.pid,
+                self.pid_start,
+                self.identity.host,
+            ])
+            .map_err(call_error)
+        })?;
+        drop(conn);
+        if changed == 0 {
+            return Err(Error::NotRunning(id));
+        }
+        Ok(())
+    }
+
     /// Closes, as interrupted, every unfinished row whose writer this process can judge (see
     /// [`Inner::judge`]) and finds gone, with `at` as its end. Returns how many it closed.
     fn close_interrupted(&self, at: Timestamp, call: &Call) -> Result<usize> {
@@ -1351,6 +1420,10 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Stored>> {
                 host: row.get(10)?,
                 detail: row.get(11)?,
                 auspex_version: row.get(12)?,
+                system_path: row.get(17)?,
+                closure_bytes: row
+                    .get::<_, Option<i64>>(18)?
+                    .and_then(|v| u64::try_from(v).ok()),
             },
             pid: row.get(13)?,
             pid_start: row.get(14)?,
@@ -1451,7 +1524,18 @@ fn init_schema(conn: &Connection, path: &Path) -> Result<()> {
 /// an earlier build lacks them; the open adds them (`ALTER TABLE ... ADD COLUMN`), which is
 /// the mechanism behind the README's rule that a new nullable column keeps version 1. A fresh
 /// file has them from `SCHEMA_V1` already. Constants only: they are spliced into SQL.
-const ADDED_COLUMNS: &[(&str, &str)] = &[("machine_id", "TEXT"), ("pid_ns", "TEXT")];
+const ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("machine_id", "TEXT"),
+    ("pid_ns", "TEXT"),
+    (
+        "system_path",
+        "TEXT CHECK (system_path IS NULL OR (system_path GLOB '/nix/store/*' AND length(CAST(system_path AS BLOB)) <= 512))",
+    ),
+    (
+        "closure_bytes",
+        "INTEGER CHECK (closure_bytes IS NULL OR closure_bytes >= 0)",
+    ),
+];
 
 /// The [`ADDED_COLUMNS`] this database does not have.
 fn missing_columns(conn: &Connection) -> Result<Vec<(&'static str, &'static str)>> {

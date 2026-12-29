@@ -11,11 +11,7 @@ use std::collections::BTreeMap;
 
 use auspex_core::effects::{
     ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
-    DeployedClosureRequest, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest,
-    ForgeHeadRequest, ForgeStatusRequest, InventoryRequest, JournalRequest, KubeRequest,
-    LoadFreezesRequest, LogRequest, NotifyRequest, PendingClosureRequest, PreflightRequest,
-    ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest,
-    ShellRequest, TreeRequest,
+    DeployedClosureRequest, DeployedNote, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest, ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InventoryRequest, JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest, PendingClosureRequest, PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -171,6 +167,9 @@ pub struct Shell {
     pub caches: Vec<Request<CacheRequest>>,
     pub resolves: Vec<Request<ResolveRequest>>,
     pub journals: Vec<Request<JournalRequest>>,
+    pub timelines: Vec<Request<TimelineRequest>>,
+    pub generations: Vec<Request<GenerationsRequest>>,
+    pub made: Vec<DeployedNote>,
     pub deployed: Vec<Request<DeployedClosureRequest>>,
     pub pending_closures: Vec<Request<PendingClosureRequest>>,
     /// Update and build requests, which the test answers as the shell would.
@@ -237,6 +236,9 @@ impl Shell {
             caches: Vec::new(),
             resolves: Vec::new(),
             journals: Vec::new(),
+            timelines: Vec::new(),
+            generations: Vec::new(),
+            made: Vec::new(),
             deployed: Vec::new(),
             pending_closures: Vec::new(),
             actions: Vec::new(),
@@ -333,6 +335,13 @@ impl Shell {
                     self.issued.push(r.operation.id);
                     self.journals.push(r);
                 }
+                Effect::Timeline(r) => {
+                    self.timelines.push(r);
+                }
+                Effect::Generations(r) => {
+                    self.generations.push(r);
+                }
+                Effect::Deployed(r) => self.made.push(r.operation),
                 Effect::DeployedClosure(r) => {
                     self.issued.push(r.operation.id);
                     self.deployed.push(r);

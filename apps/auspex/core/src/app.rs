@@ -60,6 +60,7 @@
 mod act;
 mod files;
 mod freeze;
+mod history;
 mod journal;
 mod notify;
 mod roll;
@@ -83,6 +84,7 @@ use auspex_domain::runners::{ForgeAnswer, ForgeSlot, MachineFacts as RunnerMachi
 use auspex_domain::status::{Badge, MachineFacts, NarCache, Outstanding, machine_status};
 use crux_core::render::render;
 use crux_core::{App, Command};
+pub use history::{GENERATIONS_TIMEOUT_SECONDS, TIMELINE_TIMEOUT_SECONDS};
 pub use journal::JOURNAL_TIMEOUT_SECONDS;
 
 use crate::config::{Config, SavedFreezes};
@@ -90,9 +92,10 @@ use crate::effects::{
     ActionEnd, AlertsAnswer, AlertsRequest, AwaitAnswer, BehindAnswer, BehindRequest, CacheRequest,
     CancelRequest, ClosureAnswer, DeployedClosureRequest, Effect, EvalAnswer, EvalMachine,
     EvalRequest, ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest,
-    Generation, InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer, LoadFreezesAnswer,
-    PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest,
-    RequestId, ResolveRequest, RunnersRequest, SaveFreezeAnswer, ShellEnd,
+    Generation, GenerationsAnswer, InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer,
+    LoadFreezesAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
+    PrometheusRequest, RequestId, ResolveRequest, RunnersRequest, SaveFreezeAnswer, ShellEnd,
+    TimelineAnswer,
 };
 use crate::view::{FreezeView, Phase, RefreshView, SearchView, SourceStatus, ViewModel, ViewState};
 
@@ -326,6 +329,29 @@ pub enum Event {
     Journal,
     /// Close the journal view, cancelling what it waits for.
     JournalClose,
+    /// Show the selected machine's history (`H`): its timeline and its generations; again
+    /// while it is open, read both again. See `app/history.rs`.
+    History,
+    /// Close the history view, cancelling what it waits for.
+    HistoryClose,
+    /// [`TimelineRequest`](crate::effects::TimelineRequest) answered. Built by the core.
+    TimelineAnswered {
+        /// The request's generation.
+        generation: Generation,
+        /// The request.
+        id: RequestId,
+        /// What it answered.
+        answer: TimelineAnswer,
+    },
+    /// [`GenerationsRequest`](crate::effects::GenerationsRequest) answered. Built by the core.
+    GenerationsAnswered {
+        /// The request's generation.
+        generation: Generation,
+        /// The request.
+        id: RequestId,
+        /// What it answered.
+        answer: GenerationsAnswer,
+    },
     /// Down `n` rows, clamped (`j`, `5j`). The shell sends 1 when no count was typed.
     MoveDown(usize),
     /// Up `n` rows, clamped (`k`, `5k`).
@@ -690,6 +716,10 @@ pub struct Model {
     resolution_timed_out: Option<Generation>,
     /// The journal view, while it is open (`app/journal.rs`).
     journal: Option<journal::Open>,
+    /// The history view, while it is open (`app/history.rs`).
+    history: Option<history::Open>,
+    /// Machines whose update succeeded and have not been probed since (`app/history.rs`).
+    deployed: BTreeSet<String>,
     /// Which machines are frozen: the config's and the saved ones (`app/freeze.rs`). Set by
     /// [`Event::Start`]; kept across refreshes.
     freeze: freeze::Freezes,
@@ -838,6 +868,7 @@ impl Model {
     fn cancel_all(&mut self) -> Vec<Command<Effect, Event>> {
         let mut commands = self.cancel_where(|_| true);
         commands.extend(journal::close_commands(self));
+        commands.extend(history::close_commands(self));
         commands
     }
 
@@ -1006,6 +1037,7 @@ impl App for Auspex {
             }),
             help_open: model.view.help_open,
             journal: journal::view(model),
+            history: history::view(model),
             quit: model.view.quit,
             mode,
             action,
@@ -1172,12 +1204,29 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
             id,
             answer,
         } => journal::answered(model, generation, id, answer),
+        Event::History => history::press(model),
+        Event::HistoryClose => {
+            let mut commands = history::close_commands(model);
+            commands.push(render());
+            Command::all(commands)
+        }
+        Event::TimelineAnswered {
+            generation,
+            id,
+            answer,
+        } => history::timeline_answered(model, generation, id, answer),
+        Event::GenerationsAnswered {
+            generation,
+            id,
+            answer,
+        } => history::generations_answered(model, generation, id, answer),
         Event::ToggleFreeze => freeze::toggle(model),
         Event::FreezeSaved { id, answer } => freeze::saved(model, id, answer),
         Event::FreezesLoaded { id, answer } => freeze::loaded(model, id, answer),
         view_event => {
             view_update(model, view_event);
             let mut commands = journal::follow_selection(model);
+            commands.extend(history::follow_selection(model));
             commands.push(render());
             Command::all(commands)
         }
@@ -1209,6 +1258,7 @@ fn refresh(model: &mut Model) -> Command<Effect, Event> {
     // The rows go: a row from the last generation would show a status nobody is checking.
     // The selection is kept by name and found again when the new list arrives.
     model.rows.clear();
+    model.deployed.clear();
     model.samples.clear();
     model.addresses.clear();
     model.fleet_errors.clear();
@@ -1605,7 +1655,12 @@ fn probe_answered(model: &mut Model, name: &str, outcome: ProbeOutcome) -> Comma
     if let Some(row) = model.row_mut(name) {
         row.probe = Some(outcome);
     }
-    Command::all([ask_cache(model, name), ask_behind(model, name), render()])
+    Command::all([
+        history::probed(model, name),
+        ask_cache(model, name),
+        ask_behind(model, name),
+        render(),
+    ])
 }
 
 /// How far behind `HEAD` what `name` says it runs is, asked as its probe lands.
@@ -2171,6 +2226,10 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::JournalAnswered { .. }
         | Event::Journal
         | Event::JournalClose
+        | Event::History
+        | Event::HistoryClose
+        | Event::TimelineAnswered { .. }
+        | Event::GenerationsAnswered { .. }
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll

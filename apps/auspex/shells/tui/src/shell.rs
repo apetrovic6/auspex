@@ -34,21 +34,23 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use auspex_core::effects::{
-    EndResult, EvalAnswer, Generation, JournalAnswer, JournalRequest, KubeOp, KubeReply,
-    KubeRequest, LoadFreezesAnswer, LogOp, LogRequest, RequestId, SaveFreezeAnswer, ShellEnd,
-    ShellRequest,
+    DeployedNote, EndResult, EvalAnswer, Generation, GenerationsAnswer, GenerationsRequest,
+    JournalAnswer, JournalRequest, KubeOp, KubeReply, KubeRequest, LoadFreezesAnswer, LogOp,
+    LogRequest, RequestId, SaveFreezeAnswer, ShellEnd, ShellRequest, TimelineAnswer,
+    TimelineRequest,
 };
 use auspex_core::{ActionEnd, ActionKind, ActionResult, Auspex, Core, Effect, Event, ViewModel};
+use auspex_domain::history::Timeline;
 use auspex_effects::clan::{ClanRun, RunEnd};
 use auspex_effects::deploylog::{
-    ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, NewAction, OpenParams,
-    Outcome,
+    ActionId, ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, Made, NewAction,
+    OpenParams, Outcome,
 };
 use auspex_effects::fleetlock::{self, FleetLock};
 use auspex_effects::freeze::FreezeStore;
 use auspex_effects::nix::EvalItem;
 use auspex_effects::reboot::{Asked, RebootEnd};
-use auspex_effects::{CancellationToken, Cancelled};
+use auspex_effects::{CancellationToken, Cancelled, history};
 use crux_core::Request;
 use crux_core::capability::Operation;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -172,6 +174,9 @@ pub struct Shell {
     /// Action-log rows held open for the machines of an update of all, by the core's run number:
     /// a machine's row is closed when its run ends, with how it ended (drain, update, wait).
     rows: Mutex<HashMap<u64, RowSlot>>,
+    /// The id of each machine's latest deploy row, sent once the row is finished: where what
+    /// the deploy made is written ([`Shell::record_deployed`]).
+    made: Mutex<HashMap<String, oneshot::Receiver<ActionId>>>,
     /// What the exit found still cordoned or left cordoned: said loudly after the terminal is back.
     exit_report: Mutex<Vec<String>>,
     /// The last resort ran (once per shell: a second [`Shell::shutdown`] has nothing to add).
@@ -225,6 +230,7 @@ impl Shell {
             locks: Mutex::new(HashMap::new()),
             cordons: Arc::new(Cordons::default()),
             rows: Mutex::new(HashMap::new()),
+            made: Mutex::new(HashMap::new()),
             exit_report: Mutex::new(Vec::new()),
             gave_back: AtomicBool::new(false),
             last_resort_bound: Mutex::new(LAST_RESORT_BOUND),
@@ -693,6 +699,23 @@ impl Shell {
                     shell.journal_answer(&op, &token).await
                 });
             }
+            Effect::Timeline(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                self.one_shot(op.id, request, async move {
+                    shell.timeline_answer(&op, &token).await
+                });
+            }
+            Effect::Generations(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                self.one_shot(op.id, request, async move {
+                    shell.generations_answer(&op, &token).await
+                });
+            }
+            Effect::Deployed(request) => self.record_deployed(request.operation),
             Effect::Preflight(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);
@@ -779,6 +802,115 @@ impl Shell {
             }
         })
         .await
+    }
+
+    /// `Effect::Timeline`'s answer: the demo's script, or this computer's log. A log that
+    /// does not exist yet has no rows, and is not made by looking.
+    async fn timeline_answer(
+        self: &Arc<Self>,
+        op: &TimelineRequest,
+        token: &CancellationToken,
+    ) -> Result<TimelineAnswer, Cancelled> {
+        let timeout = Duration::from_secs(op.timeout_seconds);
+        within(token, timeout, "reading the log", |token| {
+            let shell = Arc::clone(self);
+            let machine = op.machine.clone();
+            async move {
+                if let Backend::Demo(demo) = &shell.backend {
+                    return demo.timeline(&machine, &token).await;
+                }
+                tokio::select! {
+                    () = token.cancelled() => Err(Cancelled),
+                    answer = shell.logged_timeline(&machine) => Ok(answer),
+                }
+            }
+        })
+        .await
+    }
+
+    async fn logged_timeline(&self, machine: &str) -> TimelineAnswer {
+        let Some(path) = lock(&self.action_log_params)
+            .as_ref()
+            .map(|p| p.path.clone())
+        else {
+            return Err("no usable state directory, so nothing is logged".to_owned());
+        };
+        // An error other than "not there" is the open's to report.
+        if matches!(tokio::fs::try_exists(&path).await, Ok(false)) {
+            return Ok(Timeline {
+                entries: Vec::new(),
+                older: false,
+            });
+        }
+        let Some(log) = self.action_log().await else {
+            return Err("the action log could not be opened (see the Log tab)".to_owned());
+        };
+        history::timeline(&log, machine).await
+    }
+
+    /// `Effect::Generations`' answer, bounded as the journal's is.
+    async fn generations_answer(
+        self: &Arc<Self>,
+        op: &GenerationsRequest,
+        token: &CancellationToken,
+    ) -> Result<GenerationsAnswer, Cancelled> {
+        let timeout = Duration::from_secs(op.timeout_seconds);
+        within(token, timeout, "generations query", |token| {
+            let shell = Arc::clone(self);
+            let op = op.clone();
+            async move {
+                shell
+                    .backend
+                    .generations(&op, &token, &|waiting| shell.approval(waiting))
+                    .await
+            }
+        })
+        .await
+    }
+
+    /// `Effect::Deployed`: writes what the machine says it runs on the row of the deploy that
+    /// just ended, then, if that system is in this store, its closure size. A task of its own,
+    /// like every log call: nothing waits for it, and a failure is a warning.
+    fn record_deployed(self: &Arc<Self>, note: DeployedNote) {
+        let Some(row) = lock(&self.made).remove(&note.machine) else {
+            return;
+        };
+        let shell = Arc::clone(self);
+        self.tasks.spawn(async move {
+            // No row (not logged) sends nothing.
+            let Ok(id) = row.await else {
+                return;
+            };
+            let Some(log) = shell.action_log().await else {
+                return;
+            };
+            let revision = note.revision.as_deref();
+            let clean = revision.map(|r| r.strip_suffix("-dirty").unwrap_or(r));
+            let (commit, dirty) = (
+                clean.map(str::to_owned),
+                revision.map(|r| r.ends_with("-dirty")),
+            );
+            let mut made = Made {
+                system_path: note.system.as_str().to_owned(),
+                fleet_commit: commit,
+                fleet_dirty: dirty,
+                closure_bytes: None,
+            };
+            // Written before the size is asked for, so a quit does not lose it.
+            if let Err(e) = log.record_made(id, made.clone()).await {
+                shell.warn(&format!(
+                    "action log: what the deploy made was not logged: {e}"
+                ));
+                return;
+            }
+            let token = shell.root.child_token();
+            made.closure_bytes = shell.backend.closure_bytes(&note.system, &token).await;
+            if made.closure_bytes.is_some()
+                && let Err(e) = log.record_made(id, made).await
+            {
+                shell.warn(&format!("action log: the closure size was not logged: {e}"));
+            }
+        });
     }
 
     fn open(&self, id: RequestId) -> CancellationToken {
@@ -1220,6 +1352,10 @@ impl Shell {
     fn log_row(self: &Arc<Self>, new: NewAction) -> oneshot::Sender<Outcome> {
         let (done, outcome) = oneshot::channel();
         let shell = Arc::clone(self);
+        let (written, row) = oneshot::channel();
+        if new.kind == LoggedKind::Deploy {
+            lock(&self.made).insert(new.machine.clone(), row);
+        }
         self.tasks.spawn(async move {
             let Some(log) = shell.action_log().await else {
                 return;
@@ -1238,8 +1374,10 @@ impl Shell {
                 exit_code: None,
                 detail: None,
             });
-            if let Err(e) = log.finish(id, outcome).await {
-                shell.warn(&format!("action log: the result was not logged: {e}"));
+            match log.finish(id, outcome).await {
+                // Nobody waits unless the machine says what it runs.
+                Ok(()) => drop(written.send(id)),
+                Err(e) => shell.warn(&format!("action log: the result was not logged: {e}")),
             }
         });
         done
@@ -1975,6 +2113,167 @@ mod tests {
         .unwrap();
         let why = answer.unwrap_err();
         assert!(why.starts_with("journal query timed out after 1s"), "{why}");
+    }
+
+    /// A shell over the real adapters, with `ssh` as the fake and a log in `dir`.
+    #[cfg(unix)]
+    fn history_over(dir: &std::path::Path, ssh: &str, nix: &str) -> Arc<Shell> {
+        let nix_dir = dir.join("nix");
+        std::fs::create_dir_all(&nix_dir).unwrap();
+        let real = crate::backend::Real::for_actions(script(&nix_dir, nix), None)
+            .with_ssh(script(dir, ssh), &dir.join("c"));
+        let shell = Shell::new(
+            Backend::Real(Box::new(real)),
+            Log::memory(),
+            Duration::from_secs(1),
+        );
+        shell.set_action_log(OpenParams::new(
+            dir.join("state/log.sqlite"),
+            auspex_effects::deploylog::Identity::current("test"),
+            std::path::PathBuf::from("/nonexistent-auspex-test-fleet"),
+        ));
+        shell
+    }
+
+    fn timeline_request() -> TimelineRequest {
+        TimelineRequest {
+            id: RequestId(1),
+            generation: auspex_core::effects::Generation::default(),
+            machine: "luna".to_owned(),
+            timeout_seconds: 20,
+        }
+    }
+
+    fn generations_request() -> GenerationsRequest {
+        GenerationsRequest {
+            id: RequestId(2),
+            generation: auspex_core::effects::Generation::default(),
+            machine: "luna".to_owned(),
+            target: auspex_domain::fleet::Target::parse("h").unwrap(),
+            timeout_seconds: 20,
+        }
+    }
+
+    const MADE: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-luna";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_deploys_row_gets_the_system_the_commit_and_the_local_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let nix = format!("printf '{MADE}\\t1000\\n'");
+        let shell = history_over(dir.path(), "exit 1", &nix);
+        let token = CancellationToken::new();
+        let empty = shell.timeline_answer(&timeline_request(), &token).await;
+        assert_eq!(empty.unwrap().unwrap().entries, []);
+        assert!(!dir.path().join("state").exists(), "looking makes no log");
+
+        let done = shell.log_row(NewAction {
+            kind: LoggedKind::Deploy,
+            machine: "luna".to_owned(),
+            fleet_commit: None,
+            fleet_dirty: None,
+        });
+        let _ = done.send(Outcome {
+            result: LoggedResult::Succeeded,
+            exit_code: Some(0),
+            detail: None,
+        });
+        shell.record_deployed(DeployedNote {
+            machine: "luna".to_owned(),
+            system: auspex_domain::observe::StorePath::new(MADE).unwrap(),
+            revision: Some("abc1234-dirty".to_owned()),
+        });
+        shell.tasks.close();
+        tokio::time::timeout(Duration::from_secs(20), shell.tasks.wait())
+            .await
+            .unwrap();
+        let read = shell
+            .timeline_answer(&timeline_request(), &token)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = &read.entries[0];
+        assert_eq!(
+            row.system
+                .as_ref()
+                .map(auspex_domain::observe::StorePath::as_str),
+            Some(MADE)
+        );
+        assert_eq!(row.commit.as_deref(), Some("abc1234"));
+        assert_eq!(row.dirty, Some(true));
+        assert_eq!(row.closure_bytes, Some(1000));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_log_that_cannot_be_opened_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        std::fs::write(
+            dir.path().join("state/log.sqlite"),
+            "not a database, at all",
+        )
+        .unwrap();
+        let shell = history_over(dir.path(), "exit 1", "exit 1");
+        let why = shell
+            .timeline_answer(&timeline_request(), &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(why.contains("could not be opened"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_generations_come_over_ssh_and_a_torn_answer_is_an_error() {
+        let ask = async |ssh: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let shell = history_over(dir.path(), ssh, "exit 1");
+            shell
+                .generations_answer(&generations_request(), &CancellationToken::new())
+                .await
+                .unwrap()
+        };
+        let whole = r#"for a; do [ "$a" = -O ] && exit 0; done
+case "$(cat)" in *auspex_generations=1*) ;; *) exit 3;; esac
+printf 'auspex_generations=1\nnow=0\ntotal=1\ng=4\t1\t\t\t\nauspex_end=1\n'"#;
+        let read = ask(whole).await.unwrap();
+        assert_eq!(read.list[0].number, 4);
+        assert!(
+            read.clock_ahead.is_some_and(|d| d < 0),
+            "the machine says 1970"
+        );
+        let torn = ask(&whole.replace(r"\nauspex_end=1", ""))
+            .await
+            .unwrap_err();
+        assert!(torn.contains("incomplete"), "{torn}");
+        let failed =
+            ask(r#"for a; do [ "$a" = -O ] && exit 0; done; cat >/dev/null; exit 2"#).await;
+        assert!(failed.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_generations_query_is_not_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = history_over(
+            dir.path(),
+            r#"for a; do [ "$a" = -O ] && exit 0; done; exec sleep 30"#,
+            "exit 1",
+        );
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel.cancel();
+        });
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            shell.generations_answer(&generations_request(), &token),
+        )
+        .await
+        .expect("cancelled");
+        assert_eq!(answer, Err(Cancelled));
     }
 
     /// Work that runs until its token is cancelled, then reports having been cancelled.

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use auspex_core::{
     ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView,
-    JournalView, Mode, Phase, SourceStatus, ViewModel,
+    HistoryView, JournalView, Mode, Phase, SourceStatus, ViewModel,
 };
 use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
@@ -271,6 +271,9 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     }
     if let Some(journal) = &view.journal {
         draw_journal(frame, main, journal, ui, ctx);
+    }
+    if let Some(history) = &view.history {
+        draw_history(frame, main, history, ui, ctx);
     }
     if view.help_open {
         draw_help(frame, main, ctx);
@@ -1049,8 +1052,8 @@ pub fn help_lines(keymap: &Keymap) -> Vec<(String, String)> {
             (keys, a.description().to_owned())
         })
         .collect();
-    out.push((":q".to_owned(), "quit".to_owned()));
-    out.push((":refresh".to_owned(), "scan again".to_owned()));
+    // One row for both: every row of the overlay costs a short pane a badge of the legend.
+    out.push((":q :refresh".to_owned(), "quit, scan again".to_owned()));
     out
 }
 
@@ -1699,6 +1702,87 @@ fn draw_journal(
                 Span::styled(mark, theme.style(Role::Dim)),
                 Span::styled(text, theme.style(role)),
             ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
+}
+
+/// The history view (`H`): a machine's timeline and generations, wrapped, read from the top.
+fn draw_history(
+    frame: &mut Frame,
+    area: Rect,
+    history: &HistoryView,
+    ui: &mut Ui,
+    ctx: &Context<'_>,
+) {
+    use crate::history::{self, Kind as HKind};
+    let theme = ctx.theme;
+    let rect = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    frame.render_widget(Clear, rect);
+    let width = usize::from(rect.width.saturating_sub(2)).max(1);
+    let rows: Vec<(HKind, String)> = history::lines(history)
+        .into_iter()
+        .flat_map(|(kind, text)| {
+            let wrapped = if text.is_empty() {
+                vec![String::new()]
+            } else {
+                wrap(&text, width)
+            };
+            wrapped.into_iter().map(move |r| (kind, r))
+        })
+        .collect();
+    let inner_height = usize::from(rect.height.saturating_sub(2));
+    let last_start = rows.len().saturating_sub(inner_height.max(1));
+    ui.input.history_scroll = ui.input.history_scroll.min(last_start);
+    let start = ui.input.history_scroll;
+    let position = if inner_height > 0 && rows.len() > inner_height {
+        format!(
+            " {}–{}/{} ",
+            start + 1,
+            (start + inner_height).min(rows.len()),
+            rows.len()
+        )
+    } else {
+        String::new()
+    };
+    let close = ctx
+        .keymap
+        .keys_for(Action::Quit)
+        .into_iter()
+        .find(|k| k == "q")
+        .map_or_else(|| "esc".to_owned(), |_| "q/esc".to_owned());
+    let room = usize::from(rect.width.saturating_sub(4));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            cut(&format!(" {} ", history::title(history)), room),
+            theme.style(Role::Title),
+        ))
+        .title_bottom(Span::styled(
+            format!("{position}{close} close "),
+            theme.style(Role::Dim),
+        ))
+        .border_style(theme.style(Role::Dim))
+        .style(theme.base());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let shown: Vec<Line> = rows
+        .into_iter()
+        .skip(start)
+        .take(inner_height)
+        .map(|(kind, text)| {
+            let role = match kind {
+                HKind::Heading => Role::Title,
+                HKind::Row => Role::Text,
+                HKind::Note => Role::Dim,
+                HKind::Trouble => Role::Warning,
+            };
+            Line::from(Span::styled(text, theme.style(role)))
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), inner);

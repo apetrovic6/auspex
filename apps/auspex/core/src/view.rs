@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use auspex_domain::history::{Generations, Timeline};
 use auspex_domain::journal::Journal;
 use auspex_domain::report::FleetReport;
 
@@ -48,6 +49,8 @@ pub struct ViewModel {
     pub help_open: bool,
     /// The journal view (`J`), while it is open.
     pub journal: Option<JournalView>,
+    /// The history view (`H`), while it is open.
+    pub history: Option<HistoryView>,
     /// The user asked to quit and nothing is left running. The shell exits once it has drawn
     /// this: every outstanding request has been cancelled, and an action that was running has
     /// been killed, reaped and answered.
@@ -65,6 +68,47 @@ pub struct ViewModel {
     pub notice: Option<String>,
     /// Which machines are frozen, and from where.
     pub freeze: FreezeView,
+}
+
+/// The history view of the selected machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryView {
+    /// The machine.
+    pub machine: String,
+    /// A Mac: no booted system and no boot default.
+    pub darwin: bool,
+    /// Its rows of this computer's log.
+    pub timeline: TimelineState,
+    /// Its system generations.
+    pub generations: GenerationsState,
+}
+
+/// What the timeline section shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineState {
+    /// Asked, no answer yet.
+    Loading,
+    /// The rows, possibly none.
+    Read(Timeline),
+    /// The log could not be read: why.
+    Failed(String),
+}
+
+/// What the generations section shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationsState {
+    /// Asked, no answer yet.
+    Loading,
+    /// The machine answered, possibly with none.
+    Read(Generations),
+    /// The query failed: why.
+    Failed(String),
+    /// No probe has answered yet. Nothing is asked.
+    NotProbed,
+    /// The probe (or the target) failed: why. Nothing is asked.
+    Unreachable(String),
+    /// ssh connected and the probe did not complete: the reason. Nothing is asked.
+    ProbeFailed(String),
 }
 
 /// The journal view: a failed unit of the selected machine.

@@ -1632,6 +1632,7 @@ pub(super) fn action_ended(
                 // What the update changed: probe and evaluate the machine again, whatever the
                 // wait below finds.
                 out.extend(super::act::refresh_machine(model, &name));
+                model.deployed.insert(name.clone());
                 start_wait(model, roll, &name, out);
             }
             // Nothing was started, so a drained node is given back.

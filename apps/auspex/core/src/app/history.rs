@@ -1,0 +1,227 @@
+//! A machine's history (`H`): its timeline from this computer's log, and its system
+//! generations, read over ssh.
+//!
+//! The lifecycle is the journal view's (`app/journal.rs`): asked only when the view is opened,
+//! neither request in `outstanding`, both cancelled when the view closes, the selection leaves
+//! the machine, the machine is probed again on its own, a refresh starts or auspex quits. An
+//! answer is accepted only for the request the view is waiting for.
+//!
+//! **What a deploy made** is what the machine says afterwards, never what was evaluated before
+//! it: the first probe that answers after a successful update is passed to the shell
+//! ([`DeployedNote`]) to be written on the deploy's row. A probe
+//! that says nothing, or a refresh before it answers, leaves the row without it.
+
+use auspex_domain::fleet::MachineClass;
+use auspex_domain::observe::ProbeOutcome;
+use crux_core::Command;
+use crux_core::render::render;
+
+use super::{Event, Model, Row};
+use crate::effects::{
+    CancelRequest, DeployedNote, Effect, Generation, GenerationsAnswer, GenerationsRequest,
+    RequestId, TimelineAnswer, TimelineRequest,
+};
+use crate::view::{GenerationsState, HistoryView, TimelineState};
+
+/// How long the generations query may take, its approval phase included.
+pub const GENERATIONS_TIMEOUT_SECONDS: u64 = 60;
+
+/// How long reading the log may take.
+pub const TIMELINE_TIMEOUT_SECONDS: u64 = 10;
+
+/// The open history view.
+#[derive(Debug)]
+pub(super) struct Open {
+    view: HistoryView,
+    timeline: Option<RequestId>,
+    generations: Option<RequestId>,
+}
+
+/// Why nothing is asked of `row`, if nothing is.
+fn unreachable(row: &Row) -> Option<GenerationsState> {
+    if let Err(e) = &row.target {
+        return Some(GenerationsState::Unreachable(e.error.to_string()));
+    }
+    match &row.probe {
+        None => Some(GenerationsState::NotProbed),
+        Some(ProbeOutcome::Unreachable { reason }) => {
+            Some(GenerationsState::Unreachable(reason.clone()))
+        }
+        Some(ProbeOutcome::Failed { reason }) => {
+            Some(GenerationsState::ProbeFailed(reason.clone()))
+        }
+        Some(ProbeOutcome::Observed(_)) => None,
+    }
+}
+
+/// `H`: opens the view on the selected machine, or reads an open one again.
+pub(super) fn press(model: &mut Model) -> Command<Effect, Event> {
+    let names = model.names();
+    let Some(index) = model.view.index(&names) else {
+        return Command::done();
+    };
+    let row = &model.rows[index];
+    let machine = row.machine.name.clone();
+    let darwin = row.machine.class == MachineClass::Darwin;
+    let refused = unreachable(row);
+    let target = row.target.as_ref().ok().map(|r| r.target.clone());
+    let mut commands = close_commands(model);
+    commands.extend(super::journal::close_commands(model));
+    let generation = model.generation;
+
+    let timeline = RequestId(model.next_id);
+    model.next_id += 1;
+    commands.push(
+        Command::request_from_shell(TimelineRequest {
+            id: timeline,
+            generation,
+            machine: machine.clone(),
+            timeout_seconds: TIMELINE_TIMEOUT_SECONDS,
+        })
+        .then_send(move |answer| Event::TimelineAnswered {
+            generation,
+            id: timeline,
+            answer,
+        }),
+    );
+
+    let (state, generations) = match (refused, target) {
+        (None, Some(target)) => {
+            let id = RequestId(model.next_id);
+            model.next_id += 1;
+            commands.push(
+                Command::request_from_shell(GenerationsRequest {
+                    id,
+                    generation,
+                    machine: machine.clone(),
+                    target,
+                    timeout_seconds: GENERATIONS_TIMEOUT_SECONDS,
+                })
+                .then_send(move |answer| Event::GenerationsAnswered {
+                    generation,
+                    id,
+                    answer,
+                }),
+            );
+            (GenerationsState::Loading, Some(id))
+        }
+        (Some(state), _) => (state, None),
+        // `unreachable` refuses a row without a target first.
+        (None, None) => (GenerationsState::NotProbed, None),
+    };
+    model.history = Some(Open {
+        view: HistoryView {
+            machine,
+            darwin,
+            timeline: TimelineState::Loading,
+            generations: state,
+        },
+        timeline: Some(timeline),
+        generations,
+    });
+    commands.push(render());
+    Command::all(commands)
+}
+
+/// Closes the view, cancelling what it waits for.
+pub(super) fn close_commands(model: &mut Model) -> Vec<Command<Effect, Event>> {
+    model
+        .history
+        .take()
+        .into_iter()
+        .flat_map(|open| [open.timeline, open.generations])
+        .flatten()
+        .map(|id| Command::notify_shell(CancelRequest { id }).into())
+        .collect()
+}
+
+/// Closes the view when it shows `machine`, which is about to be probed again.
+pub(super) fn close_for(model: &mut Model, machine: &str) -> Vec<Command<Effect, Event>> {
+    match &model.history {
+        Some(open) if open.view.machine == machine => close_commands(model),
+        _ => Vec::new(),
+    }
+}
+
+/// Closes the view when the selection is no longer the machine it shows.
+pub(super) fn follow_selection(model: &mut Model) -> Vec<Command<Effect, Event>> {
+    let names = model.names();
+    let now = model.view.index(&names).map(|i| names[i]);
+    match &model.history {
+        Some(open) if now != Some(open.view.machine.as_str()) => close_commands(model),
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn timeline_answered(
+    model: &mut Model,
+    generation: Generation,
+    id: RequestId,
+    answer: TimelineAnswer,
+) -> Command<Effect, Event> {
+    let current = model.generation;
+    let Some(open) = model
+        .history
+        .as_mut()
+        .filter(|o| generation == current && o.timeline == Some(id))
+    else {
+        return Command::done();
+    };
+    open.timeline = None;
+    open.view.timeline = match answer {
+        Ok(timeline) => TimelineState::Read(timeline),
+        Err(why) => TimelineState::Failed(why),
+    };
+    render()
+}
+
+pub(super) fn generations_answered(
+    model: &mut Model,
+    generation: Generation,
+    id: RequestId,
+    answer: GenerationsAnswer,
+) -> Command<Effect, Event> {
+    let current = model.generation;
+    let Some(open) = model
+        .history
+        .as_mut()
+        .filter(|o| generation == current && o.generations == Some(id))
+    else {
+        return Command::done();
+    };
+    open.generations = None;
+    open.view.generations = match answer {
+        Ok(generations) => GenerationsState::Read(generations),
+        Err(why) => GenerationsState::Failed(why),
+    };
+    render()
+}
+
+/// Tells the shell what `name` runs, if this is the first probe since a successful update.
+pub(super) fn probed(model: &mut Model, name: &str) -> Command<Effect, Event> {
+    if !model.deployed.remove(name) {
+        return Command::done();
+    }
+    let Some(ProbeOutcome::Observed(observed)) = model
+        .rows
+        .iter()
+        .find(|r| r.machine.name == name)
+        .and_then(|r| r.probe.as_ref())
+    else {
+        return Command::done();
+    };
+    let Some(system) = observed.current_system.clone() else {
+        return Command::done();
+    };
+    Command::notify_shell(DeployedNote {
+        machine: name.to_owned(),
+        system,
+        revision: observed.configuration_revision.clone(),
+    })
+    .into()
+}
+
+/// The view as a shell draws it.
+pub(super) fn view(model: &Model) -> Option<HistoryView> {
+    model.history.as_ref().map(|o| o.view.clone())
+}

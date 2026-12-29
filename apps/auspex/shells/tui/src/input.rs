@@ -91,6 +91,9 @@ pub struct Input {
     /// end. Whether the view is open is the core's ([`Screen::journal`]). The drawing
     /// clamps it, as it does the other scrolls.
     pub journal_back: usize,
+    /// The first visible line of the history view (`H`). Whether it is open is the core's
+    /// ([`Screen::history`]); the drawing clamps it, as it does the other scrolls.
+    pub history_scroll: usize,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -105,6 +108,8 @@ pub struct Screen {
     /// The core's journal view, when it is open, and where it is read from. From the view the key
     /// acts on, not from the last frame drawn, which may be of another state.
     pub journal: Option<ReadFrom>,
+    /// The core's history view is open.
+    pub history: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -128,6 +133,7 @@ impl Screen {
         Self {
             help_open: view.help_open,
             journal: view.journal.as_ref().map(crate::journal::read_from),
+            history: view.history.is_some(),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -193,6 +199,9 @@ impl Input {
             if screen.journal.is_some() {
                 return vec![Event::JournalClose];
             }
+            if screen.history {
+                return vec![Event::HistoryClose];
+            }
             if self.diff_open {
                 self.diff_open = false;
                 return Vec::new();
@@ -242,7 +251,11 @@ impl Input {
         // Over the diff overlay a plain quit key (`q`, Esc by default) closes it; a quit key
         // that is a control chord (`ctrl-c` by default) still quits, as it does from help. It
         // is the keymap's own Quit binding either way, so a rebound or unbound chord follows.
-        if (self.diff_open || self.log_open || self.runners_open || screen.journal.is_some())
+        if (self.diff_open
+            || self.log_open
+            || self.runners_open
+            || screen.journal.is_some()
+            || screen.history)
             && action == Action::Quit
             && key.ctrl
         {
@@ -267,6 +280,9 @@ impl Input {
         let half = screen.page.max(1);
         if let Some(from) = screen.journal {
             return self.journal_action(action, n, half, from == ReadFrom::Top);
+        }
+        if screen.history {
+            return self.history_action(action, n, half);
         }
         if self.diff_open {
             return self.diff_action(action, n, half);
@@ -349,6 +365,10 @@ impl Input {
                 self.journal_back = 0;
                 vec![Event::Journal]
             }
+            Action::History => {
+                self.history_scroll = 0;
+                vec![Event::History]
+            }
             Action::Quit => vec![Event::Quit],
         }
     }
@@ -395,6 +415,47 @@ impl Input {
             | Action::Log
             | Action::Diff
             | Action::Runners
+            | Action::History
+            | Action::Act
+            | Action::Update
+            | Action::UpdateAll
+            | Action::Build
+            | Action::Shell
+            | Action::Reboot
+            | Action::Freeze => {}
+        }
+        Vec::new()
+    }
+
+    /// What an action does while the history view is open: scroll it, read it again, or close
+    /// it. Nothing else, as for the diff.
+    fn history_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
+        let step = n.saturating_mul(half / 2).max(1);
+        match action {
+            Action::Quit => return vec![Event::HistoryClose],
+            Action::History => {
+                self.history_scroll = 0;
+                return vec![Event::History];
+            }
+            Action::Down => self.history_scroll = self.history_scroll.saturating_add(n),
+            Action::Up => self.history_scroll = self.history_scroll.saturating_sub(n),
+            Action::HalfPageDown => {
+                self.history_scroll = self.history_scroll.saturating_add(step);
+            }
+            Action::HalfPageUp => self.history_scroll = self.history_scroll.saturating_sub(step),
+            Action::Top => self.history_scroll = 0,
+            Action::Bottom => self.history_scroll = usize::MAX,
+            Action::Search
+            | Action::SearchNext
+            | Action::SearchPrevious
+            | Action::Refresh
+            | Action::Help
+            | Action::Command
+            | Action::Detail
+            | Action::Log
+            | Action::Diff
+            | Action::Runners
+            | Action::Journal
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -436,6 +497,7 @@ impl Input {
             | Action::Log
             | Action::Diff
             | Action::Journal
+            | Action::History
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -478,6 +540,7 @@ impl Input {
             | Action::Log
             | Action::Runners
             | Action::Journal
+            | Action::History
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -540,6 +603,7 @@ impl Input {
             | Action::Diff
             | Action::Runners
             | Action::Journal
+            | Action::History
             | Action::Act
             | Action::Update
             | Action::UpdateAll

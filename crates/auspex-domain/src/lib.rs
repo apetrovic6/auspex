@@ -48,6 +48,7 @@ pub mod diff;
 pub mod eval;
 pub mod files;
 pub mod fleet;
+pub mod history;
 pub mod journal;
 pub mod notify;
 pub mod observe;
