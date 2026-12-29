@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags, open};
+use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{LocalModes, Winsize, tcgetattr, tcsetwinsize};
@@ -54,12 +55,19 @@ pub struct Pty {
 /// whose controlling terminal it is. `setsid` is the absolute path of util-linux's.
 pub fn spawn(cmd: &Command, setsid: &Path) -> Pty {
     let master: OwnedFd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    // Close-on-exec, so that nothing started on this pty holds the master. With a copy of it in
+    // auspex or the fake ssh the terminal never hangs up when the test dies, and both stay
+    // (AUS-51: 22 auspex processes left on one machine for hours). Set here and not with
+    // `OpenptFlags::CLOEXEC`, which not every platform has. A spawn on another thread between
+    // the two calls still inherits it: nextest runs one test per process, where no other thread
+    // spawns, so only a `cargo test` run of several pty tests can lose that race.
+    fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
     grantpt(&master).unwrap();
     unlockpt(&master).unwrap();
     let name = ptsname(&master, Vec::new()).unwrap();
     let slave: OwnedFd = open(
         name.as_c_str(),
-        OFlags::RDWR | OFlags::NOCTTY,
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .unwrap();

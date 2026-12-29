@@ -27,11 +27,15 @@ use common::pty::{
     CURSOR_HIDE, CURSOR_SHOW, ENTER_ALT, FOCUS_OFF, FOCUS_ON, LEAVE_ALT, PASTE_OFF, PASTE_ON, Pty,
     count, spawn, state,
 };
-use common::{Tools, alive, auspex, tempdir, tools, wait_for_pids};
+use common::{Tools, alive, auspex, cleanup, tempdir, tools, wait_for_pids};
 use rustix::process::Signal;
 
 /// Sessions in a row that the SIGINT race test makes (the order the runtime takes the two is its own).
 const ROUNDS: usize = 12;
+
+/// How long auspex and ssh get to end after their terminal hangs up: far longer than the
+/// product's grace for ssh, and far shorter than the fake login would last by itself.
+const GONE_AFTER_HANGUP: Duration = Duration::from_secs(150);
 
 const INVENTORY: &str = r#"{"terra":{"deploy":{"targetHost":"root@192.0.2.10"}},"luna":{"deploy":{"targetHost":"root@192.0.2.11"}}}"#;
 
@@ -470,7 +474,7 @@ fn sighup_during_ssh_ends_ssh_restores_the_terminal_and_exits() {
 
 #[test]
 fn an_ssh_that_ignores_sigterm_is_killed() {
-    let session = "trap '' TERM\n: > '@dir@/ssh.ready'\nwhile :; do @sleep@ 1; done";
+    let session = "trap '' TERM\n: > '@dir@/ssh.ready'\ni=0; while [ $i -lt 600 ]; do @sleep@ 1; i=$((i+1)); done";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -621,6 +625,77 @@ fn the_tui_closes_rows_an_earlier_auspex_left_open_at_startup() {
 }
 
 // ---------------------------------------------------------------------------------------
+// A test that dies
+// ---------------------------------------------------------------------------------------
+
+/// Set for the copy of this test binary that the test below kills: the directory it works in.
+const DOOMED_IN: &str = "AUSPEX_TEST_DOOMED_IN";
+
+/// The copy's part: a login that stays, `pids` written once it runs, and then nothing until it
+/// is killed.
+fn be_killed_during_a_login(parent: &Path) {
+    // Ends by itself long after the test below has given up, so that it cannot end in time on
+    // its own and pass.
+    let session = "echo $PPID > '@dir@/ssh.parent'\n: > '@dir@/ssh.ready'\ni=0; while [ $i -lt 600 ]; do @sleep@ 1; i=$((i+1)); done";
+    // Inside the parent's directory, which removes it: a killed process runs no destructor.
+    let dir = tempfile::Builder::new()
+        .prefix("ax")
+        .tempdir_in(parent)
+        .unwrap();
+    let Some(mut run) = Run::start_in(dir, "", INVENTORY, session, false) else {
+        return;
+    };
+    run.act();
+    run.pty.send(b"s");
+    run.wait_for_login();
+    let pids = format!("{}{}", run.read("ssh.parent"), run.read("ssh.pid"));
+    std::fs::write(parent.join("pids.new"), pids).unwrap();
+    std::fs::rename(parent.join("pids.new"), parent.join("pids")).unwrap();
+    std::thread::sleep(common::PATIENT);
+}
+
+#[test]
+fn a_killed_test_leaves_no_auspex_and_no_ssh_behind() {
+    // `kill -9`, a `timeout` or nextest's own limit end a test with no destructor run, so what
+    // ends auspex and ssh then is the hangup of the terminal, which needs the test to have held
+    // the only master (see `common/pty.rs`).
+    if let Some(parent) = std::env::var_os(DOOMED_IN) {
+        be_killed_during_a_login(Path::new(&parent));
+        return;
+    }
+    if tools(&["setsid", "sleep", "stty"]).is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let mut doomed = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_killed_test_leaves_no_auspex_and_no_ssh_behind",
+            "--nocapture",
+        ])
+        .env(DOOMED_IN, dir.path())
+        .spawn()
+        .unwrap();
+    let pids = wait_for_pids(&dir.path().join("pids"), 2);
+    assert!(
+        pids.iter().all(|&p| alive(p)),
+        "auspex and ssh run: {pids:?}"
+    );
+    doomed.kill().unwrap();
+    doomed.wait().unwrap();
+    let start = std::time::Instant::now();
+    while pids.iter().any(|&p| alive(p)) && start.elapsed() < GONE_AFTER_HANGUP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left: Vec<i32> = pids.iter().copied().filter(|&p| alive(p)).collect();
+    cleanup(&pids);
+    assert!(
+        left.is_empty(),
+        "left behind (auspex, ssh: {pids:?}): {left:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
 // A race that is real
 // ---------------------------------------------------------------------------------------
 
@@ -695,6 +770,10 @@ fn a_sigint_that_reaches_auspex_as_ssh_ends_does_not_quit_it() {
 /// when auspex looks, which is the other test's order) and fails once it is reaped, on Linux and
 /// macOS alike. A reused pid would only make the signal late.
 ///
+/// The look is a busy loop, so it has an end of its own: five million looks, far more than a
+/// reap takes, after which a test that failed with ssh never reaped is not left with a child
+/// spinning for ever.
+///
 /// The child ignores `SIGHUP`: a late signal quits auspex, the session leader, and the hangup
 /// would kill the child before it had written what the test waits for.
 ///
@@ -707,9 +786,10 @@ parent=$PPID
 echo > "@dir@/alive0-$code"
 (
   trap '' HUP
-  seen=0 next=1
+  seen=0 next=1 looks=0
   while echo > "@dir@/alive$next-$code"; kill -0 $$ 2>/dev/null; do
-    seen=$next next=$((3 - next))
+    seen=$next next=$((3 - next)) looks=$((looks + 1))
+    [ $looks -lt 5000000 ] || exit
   done
   @sleep@ $pause
   kill -INT $parent
@@ -906,8 +986,7 @@ fn an_ssh_that_exits_nonzero_without_restoring_the_terminal_does_not_leave_it_ra
 fn sigterm_with_an_ssh_that_must_be_killed_and_left_the_terminal_raw_leaves_it_cooked() {
     // The path where auspex exits without taking the terminal back (`stopped_by`), with an ssh
     // that ignores SIGTERM, is killed after `KILL_AFTER`, and was in raw mode.
-    let session =
-        "trap '' TERM\nstty raw -echo\n: > '@dir@/ssh.ready'\nwhile :; do @sleep@ 1; done";
+    let session = "trap '' TERM\nstty raw -echo\n: > '@dir@/ssh.ready'\ni=0; while [ $i -lt 600 ]; do @sleep@ 1; i=$((i+1)); done";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
@@ -957,8 +1036,7 @@ fn keys_typed_to_an_ssh_that_never_read_them_are_not_read_by_auspex_afterwards()
     // terminal in raw mode again, which is what `tcflush` is for.
     // ssh exits only when told, once the line is known to be in the queue: after a fixed time
     // instead, a busy machine typed it to auspex, which was back and rightly quit (AUS-51).
-    let session =
-        ": > '@dir@/ssh.ready'\nwhile [ ! -e '@dir@/ssh.go' ]; do @sleep@ 0.05; done\nexit 4";
+    let session = ": > '@dir@/ssh.ready'\ni=0; while [ ! -e '@dir@/ssh.go' ] && [ $i -lt 12000 ]; do @sleep@ 0.05; i=$((i+1)); done\nexit 4";
     let Some(mut run) = Run::start("", INVENTORY, session) else {
         return;
     };
