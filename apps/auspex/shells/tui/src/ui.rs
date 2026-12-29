@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use auspex_core::{
     ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView,
-    HistoryView, JournalView, Mode, Phase, SourceStatus, ViewModel,
+    HistoryView, JournalView, Mode, Phase, SourceStatus, VarsView, ViewModel,
 };
 use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
@@ -274,6 +274,9 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     }
     if let Some(history) = &view.history {
         draw_history(frame, main, history, ui, ctx);
+    }
+    if let Some(vars) = &view.vars {
+        draw_vars(frame, main, vars, ui, ctx);
     }
     if view.help_open {
         draw_help(frame, main, ctx);
@@ -1870,6 +1873,79 @@ fn draw_runners(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ct
                 RKind::Note => Role::Dim,
             };
             Line::from(Span::styled(cut(text, width), theme.style(role)))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
+}
+
+/// The vars tab (`v`): over the list, wrapped, scrolled by the same keys. Read-only.
+fn draw_vars(frame: &mut Frame, area: Rect, vars: &VarsView, ui: &mut Ui, ctx: &Context<'_>) {
+    use crate::vars::{self, Kind as VKind};
+    let theme = ctx.theme;
+    let rect = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    frame.render_widget(Clear, rect);
+    let width = usize::from(rect.width.saturating_sub(2)).max(1);
+    let rows: Vec<(VKind, String)> = vars::lines(vars)
+        .into_iter()
+        .flat_map(|(kind, text)| wrap(&text, width).into_iter().map(move |r| (kind, r)))
+        .collect();
+    let inner_height = usize::from(rect.height.saturating_sub(2));
+    let last_start = rows.len().saturating_sub(inner_height.max(1));
+    ui.input.vars_scroll = ui.input.vars_scroll.min(last_start);
+    let start = ui.input.vars_scroll;
+    let position = if rows.len() > inner_height {
+        format!(
+            " {}–{}/{} ",
+            start + 1,
+            (start + inner_height).min(rows.len()),
+            rows.len()
+        )
+    } else {
+        String::new()
+    };
+    let keys = |action| ctx.keymap.keys_for(action);
+    let close = keys(Action::Quit)
+        .into_iter()
+        .find(|k| k == "q")
+        .map_or_else(|| "esc".to_owned(), |_| "q/esc".to_owned());
+    let again = keys(Action::Refresh)
+        .into_iter()
+        .next()
+        .map_or_else(String::new, |k| format!("{k} again  "));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            cut(
+                &format!(" vars: {} ", vars.machine),
+                usize::from(rect.width.saturating_sub(4)),
+            ),
+            theme.style(Role::Title),
+        ))
+        .title_bottom(Span::styled(
+            format!("{position}{again}{close} close "),
+            theme.style(Role::Dim),
+        ))
+        .border_style(theme.style(Role::Dim))
+        .style(theme.base());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let shown: Vec<Line> = rows
+        .into_iter()
+        .skip(start)
+        .take(inner_height)
+        .map(|(kind, text)| {
+            let role = match kind {
+                VKind::Summary => Role::Title,
+                VKind::Ok => Role::Text,
+                VKind::Trouble => Role::Warning,
+                VKind::Note => Role::Dim,
+            };
+            Line::from(Span::styled(text, theme.style(role)))
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), inner);

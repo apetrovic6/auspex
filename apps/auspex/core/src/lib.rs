@@ -17,6 +17,7 @@
 //!   `app/act.rs` for what the core guarantees before it asks the shell to run anything.
 //! - The journal of a failed unit: [`Event::Journal`], see `app/journal.rs`.
 //! - A machine's timeline and generations: [`Event::History`], see `app/history.rs`.
+//! - The vars tab: [`Event::Vars`], see `app/vars.rs`.
 //! - Freezing: [`Event::ToggleFreeze`] (`f`) keeps a machine out of every update; see
 //!   `app/freeze.rs` for the two sources of a freeze and what "unknown" does.
 //!
@@ -49,10 +50,10 @@ pub use effects::{
     ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, Generation, GenerationsAnswer,
     GenerationsRequest, JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest,
     LogOp, LogRequest, NotifyRequest, PreflightAnswer, PreflightRequest, RequestId, RunnersRequest,
-    ShellEnd, ShellRequest, TimelineAnswer, TimelineRequest,
+    ShellEnd, ShellRequest, TimelineAnswer, TimelineRequest, VarsAnswer, VarsRequest,
 };
 pub use view::{
     ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView, GenerationsState, HistoryView,
     JournalState, JournalView, Mode, Phase, RefreshView, RollMachineView, RollState, RollStatus,
-    RollView, SearchView, SourceStatus, TimelineState, TypedView, ViewModel,
+    RollView, SearchView, SourceStatus, TimelineState, TypedView, VarsState, VarsView, ViewModel,
 };

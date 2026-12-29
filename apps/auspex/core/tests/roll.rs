@@ -2379,3 +2379,17 @@ fn a_turn_records_what_the_machine_runs_next_when_it_is_what_was_to_be_deployed(
         assert_eq!(s.made.len(), recorded, "{result:?} {runs_new}");
     }
 }
+
+/// The vars tab runs `clan`, and so does a roll: one gives way to the other.
+#[test]
+fn a_roll_takes_clan_from_the_vars_tab() {
+    let mut s = settled(config_with(k8s(), 1));
+    s.send(Event::Vars);
+    let id = s.vars.pop().expect("asked").operation.id;
+    start(&mut s, healthy_cluster());
+    assert!(s.cancels.contains(&id));
+    let state = s.view().vars.map(|v| v.state);
+    assert_eq!(state, Some(auspex_core::VarsState::Busy));
+    s.send(Event::Vars);
+    assert!(s.vars.is_empty());
+}

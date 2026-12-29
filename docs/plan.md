@@ -386,9 +386,11 @@ Acceptance:
 
 ### Step 4: Clan vars tab
 
-Per machine, each generator's status: ok, missing, needs regeneration, shared. It's read from
-`clan vars check`'s exit code and section headers only. Never display values: `clan vars
-list` prints public values in clear, so it isn't used for display.
+Per machine, each generator's status: ok, missing, needs regeneration, needs re-encryption,
+shared. What is wrong is read from `clan vars check`'s exit code, section headers and ids; it
+lists only what is wrong, so the full list and the share flag come from a `nix eval` of names
+(AUS-20). Never display values: `clan vars list` prints public values in clear, so it isn't
+used.
 
 ### Step 5: Diff, generations, safe deploys
 

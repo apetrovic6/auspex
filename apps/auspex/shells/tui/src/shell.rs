@@ -141,6 +141,8 @@ pub struct Shell {
     previews: Arc<Semaphore>,
     /// Permits for counts of commits behind ([`MAX_BEHIND_LOOKUPS`]).
     behinds: Arc<Semaphore>,
+    /// One vars fetch at a time: a cancelled one is reaped before the next starts.
+    vars: Arc<Semaphore>,
     approvals: AtomicUsize,
     approval_noted: AtomicBool,
     /// What the Log tab draws: the output of the current and last action.
@@ -218,6 +220,7 @@ impl Shell {
             limit: Arc::new(Semaphore::new(MAX_CONCURRENT)),
             previews: Arc::new(Semaphore::new(MAX_PREVIEW_QUERIES)),
             behinds: Arc::new(Semaphore::new(MAX_BEHIND_LOOKUPS)),
+            vars: Arc::new(Semaphore::new(1)),
             approvals: AtomicUsize::new(0),
             approval_noted: AtomicBool::new(false),
             output: Output::default(),
@@ -720,6 +723,16 @@ impl Shell {
                 });
             }
             Effect::Deployed(request) => self.record_deployed(request.operation),
+            Effect::Vars(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                let gate = Self::acquire(Arc::clone(&self.vars), &token);
+                self.one_shot(op.id, request, async move {
+                    let _permit = gate.await?;
+                    shell.backend.vars(&op, &token).await
+                });
+            }
             Effect::Preflight(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);

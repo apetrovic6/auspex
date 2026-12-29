@@ -1,0 +1,14 @@
+┌ machines (18) ───────────────────────┐
+│┌ vars: alfrost ─────────────────────┐│
+││1 missing, 1 needs regeneration, 1  ││
+││needs re-encryption, 2 ok           ││
+││zerotier: missing                   ││
+││no value: identity-secret           ││
+││wireguard: needs regeneration       ││
+││root-password: needs re-encryption  ││
+││[shared]                            ││
+││re-encrypt: password-hash           ││
+│└ 1–8/12 r again  q/esc close ───────┘│
+└──────────────────────────────────────┘
+fleet demo:omnissiah
+OBSERVE │ settled │ 0 pending │ prom: o…

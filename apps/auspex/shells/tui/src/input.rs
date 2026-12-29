@@ -96,6 +96,9 @@ pub struct Input {
     pub history_scroll: usize,
     /// Where the history view's second section starts, as the last frame drew it.
     pub history_jump: usize,
+    /// The vars tab's first visible row, set and clamped as [`Self::diff_scroll`] is. Whether
+    /// the tab is open is the core's ([`Screen::vars`]).
+    pub vars_scroll: usize,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -112,6 +115,8 @@ pub struct Screen {
     pub journal: Option<ReadFrom>,
     /// The core's history view is open.
     pub history: bool,
+    /// The core's vars tab is open.
+    pub vars: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -136,6 +141,7 @@ impl Screen {
             help_open: view.help_open,
             journal: view.journal.as_ref().map(crate::journal::read_from),
             history: view.history.is_some(),
+            vars: view.vars.is_some(),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -204,6 +210,9 @@ impl Input {
             if screen.history {
                 return vec![Event::HistoryClose];
             }
+            if screen.vars {
+                return vec![Event::VarsClose];
+            }
             if self.diff_open {
                 self.diff_open = false;
                 return Vec::new();
@@ -257,7 +266,8 @@ impl Input {
             || self.log_open
             || self.runners_open
             || screen.journal.is_some()
-            || screen.history)
+            || screen.history
+            || screen.vars)
             && action == Action::Quit
             && key.ctrl
         {
@@ -285,6 +295,9 @@ impl Input {
         }
         if screen.history {
             return self.history_action(action, n, half);
+        }
+        if screen.vars {
+            return self.vars_action(action, n, half);
         }
         if self.diff_open {
             return self.diff_action(action, n, half);
@@ -363,6 +376,15 @@ impl Input {
                 self.runners_scroll = 0;
                 Vec::new()
             }
+            Action::Journal | Action::History | Action::Vars => self.open_view(action),
+            Action::Quit => vec![Event::Quit],
+        }
+    }
+
+    /// `J`, `H` and `v`: views of one machine, opened from the list or from one another. The
+    /// core closes the one that was open.
+    fn open_view(&mut self, action: Action) -> Vec<Event> {
+        match action {
             Action::Journal => {
                 self.journal_back = 0;
                 vec![Event::Journal]
@@ -371,8 +393,48 @@ impl Input {
                 self.history_scroll = 0;
                 vec![Event::History]
             }
-            Action::Quit => vec![Event::Quit],
+            _ => {
+                self.vars_scroll = 0;
+                vec![Event::Vars]
+            }
         }
+    }
+
+    /// What an action does while the vars tab is open: scroll it, ask again, or close it.
+    /// Nothing else, as for the diff: the tab covers the list.
+    fn vars_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
+        let step = n.saturating_mul(half / 2).max(1);
+        match action {
+            Action::Quit | Action::Vars => return vec![Event::VarsClose],
+            Action::Journal | Action::History => return self.open_view(action),
+            Action::Refresh => {
+                self.vars_scroll = 0;
+                return vec![Event::Vars];
+            }
+            Action::Down => self.vars_scroll = self.vars_scroll.saturating_add(n),
+            Action::Up => self.vars_scroll = self.vars_scroll.saturating_sub(n),
+            Action::HalfPageDown => self.vars_scroll = self.vars_scroll.saturating_add(step),
+            Action::HalfPageUp => self.vars_scroll = self.vars_scroll.saturating_sub(step),
+            Action::Top => self.vars_scroll = 0,
+            Action::Bottom => self.vars_scroll = usize::MAX,
+            Action::Search
+            | Action::SearchNext
+            | Action::SearchPrevious
+            | Action::Help
+            | Action::Command
+            | Action::Detail
+            | Action::Log
+            | Action::Diff
+            | Action::Runners
+            | Action::Act
+            | Action::Update
+            | Action::UpdateAll
+            | Action::Build
+            | Action::Shell
+            | Action::Reboot
+            | Action::Freeze => {}
+        }
+        Vec::new()
     }
 
     /// What an action does while the journal view is open: scroll it, go to the next failed
@@ -397,10 +459,8 @@ impl Input {
         };
         match action {
             Action::Quit => return vec![Event::JournalClose],
-            Action::Journal => {
-                self.journal_back = 0;
-                return vec![Event::Journal];
-            }
+            // Again: the next failed unit. The others open over it.
+            Action::Journal | Action::History | Action::Vars => return self.open_view(action),
             Action::Up => self.journal_back = self.journal_back.saturating_add(n),
             Action::Down => self.journal_back = self.journal_back.saturating_sub(n),
             Action::HalfPageUp => self.journal_back = self.journal_back.saturating_add(step),
@@ -417,7 +477,6 @@ impl Input {
             | Action::Log
             | Action::Diff
             | Action::Runners
-            | Action::History
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -435,10 +494,8 @@ impl Input {
         let step = n.saturating_mul(half / 2).max(1);
         match action {
             Action::Quit => return vec![Event::HistoryClose],
-            Action::History => {
-                self.history_scroll = 0;
-                return vec![Event::History];
-            }
+            // Again: read it again. The others open over it.
+            Action::Journal | Action::History | Action::Vars => return self.open_view(action),
             Action::Down => self.history_scroll = self.history_scroll.saturating_add(n),
             Action::Up => self.history_scroll = self.history_scroll.saturating_sub(n),
             Action::HalfPageDown => {
@@ -464,7 +521,6 @@ impl Input {
             | Action::Log
             | Action::Diff
             | Action::Runners
-            | Action::Journal
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -507,6 +563,7 @@ impl Input {
             | Action::Diff
             | Action::Journal
             | Action::History
+            | Action::Vars
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -550,6 +607,7 @@ impl Input {
             | Action::Runners
             | Action::Journal
             | Action::History
+            | Action::Vars
             | Action::Act
             | Action::Update
             | Action::UpdateAll
@@ -613,6 +671,7 @@ impl Input {
             | Action::Runners
             | Action::Journal
             | Action::History
+            | Action::Vars
             | Action::Act
             | Action::Update
             | Action::UpdateAll

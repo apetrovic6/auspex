@@ -65,6 +65,7 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s` and `X` onl
 | `L` | The Log tab: the streamed output of the current and last action, standard error in its own colour, the last 10 000 lines of each, following the tail until you scroll up (`k`, `Ctrl-u`, `gg`; `G` follows again). `Tab` switches to the adapters' notes. |
 | `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
 | `H` | The machine's history (see *A machine's history* below): timeline and generations. Read-only, no act mode. |
+| `v` | The Vars tab (see *Clan vars* below): each vars generator of the selected machine and its status. Read-only; `r` asks again, `q` or `Esc` closes it. Remappable as `vars`. |
 | `R` | The Runners tab (see *CI runners* below): every runner the configured forges list, with its machine's unit, memory against its cap and badges, and what each forge's queue holds. Read-only; `q` or `Esc` closes it. |
 
 **`s` is your own ssh, not auspex's.** It runs `ssh -o ControlMaster=no -o ControlPath=<runtime dir>/auspex/%C [-p port] -- user@host` for the machine's target (the same user, host and port the probes use), with the terminal. auspex's own `-o` options come first, so your `ControlPath` and `ControlMaster` never apply, with a live master or without one. Your agent, your `SSH_ASKPASS` and your prompts (host keys, passwords, passphrases) work, because none of auspex's probe guards (`BatchMode`, no tty, askpass removed) apply to it. **Which connection it uses depends on whether auspex holds a live control master for that host.** If it does, the session is a channel on *that* connection: no second agent approval, but the connection is auspex's, so its settings decide the transport, not your `~/.ssh/config`: a keepalive of 5 s (a network drop of about 15 s ends the session: 5 s times `ServerAliveCountMax`, which is 3 unless the machine's options set it, 1 to 5, so 5 to 25 s; a direct ssh under your own keepalive settings might have survived it), and its `Compression`, `TCPKeepAlive` and `IPQoS`. What is per session still follows your config (`ForwardAgent`, `RemoteCommand`, `SendEnv`, the tty). If there is no live master, ssh connects directly under your `~/.ssh/config` entirely, and leaves no master behind (a socket left by a dead master makes ssh print `Control socket connect(...): Connection refused` first). While ssh runs auspex draws nothing and reads no key (its probes and an update's output carry on, and the Log tab has them when you are back), and Ctrl-C, Ctrl-\ and Ctrl-Z go to ssh: Ctrl-Z does not suspend it (auspex has no job control to bring it back, so a stopped ssh is continued at once). Signals: ssh is in auspex's process group, so the terminal's own signals reach auspex as well as ssh and auspex ignores them: that includes a `kill -INT` or `kill -QUIT` aimed at auspex from another terminal while ssh runs (SIGTERM and SIGHUP are obeyed, below). After ssh ends auspex waits 100 ms for a late copy of such a signal and discards it, which is a timing heuristic: on a very loaded machine one that is noticed later still quits auspex. The SIGTSTP handler, installed the first time you press `s`, stays for the rest of the run, so a `kill -TSTP` aimed at auspex itself no longer stops it. ssh may leave your terminal in raw mode (it cannot restore it when it is killed): auspex saves the terminal's modes before ssh and puts them back as soon as it ends, on every path. A panic in auspex while ssh runs writes only its message, as plain text with no escape sequences, to the terminal ssh is using; it does not touch the terminal's modes or screen. **To get back, leave ssh the way you would anywhere: `exit`, Ctrl-D, or `~.` on a new line.** Whatever its exit code, or if it was killed, the TUI redraws and says how it ended; keys typed to a dead ssh are discarded. If auspex is sent `SIGTERM` or `SIGHUP` while ssh runs, it ends ssh (`SIGTERM`, then `SIGKILL` after 3 s), leaves your terminal as it is (normal screen, cursor shown) and exits with 128 plus the signal. `s` is refused with a reason in observe mode ("act mode is off (A)"), for a machine whose target did not parse, and in `--demo` (nothing real to ssh to); `--plain` and `--json` never have it.
@@ -869,6 +870,33 @@ The text holds the machine's name, the action, the result and how long it took. 
 journal, alert, address or store path: **anyone who knows a topic's name can read it**, so pick one
 that cannot be guessed, or use a server with access control. The topic is in `config.toml`, so
 with home-manager it is in the Nix store too.
+
+## Clan vars: `v`
+
+`v` shows, for the selected machine, every vars generator and its status, worst first: **missing**,
+**needs regeneration** (its invalidation hash is outdated), **needs re-encryption**, **ok**, or
+**unknown** when clan gave no verdict. `[shared]` marks a shared generator, `[only in clan's
+check]` one that nix's list does not have. No value, public or secret, is read or shown. The tab
+names `clan vars generate <machine>` or `clan vars fix <machine>` and runs neither.
+
+Two reads, made only when the tab opens or on `r`, never by a scan, `--plain` or `--json`:
+
+1. `clan vars check <machine>`, with the `clan` the fleet's lock pins (the one `u` runs). Only the
+   headers and ids of its result are kept; everything else it prints is dropped, and anything
+   unexpected after the result's header is reported as "clan printed something auspex does not
+   know". A failure before the header (an evaluation error exits 1 too) is reported by exit code
+   only: run the command yourself to see why. 10 minutes at most.
+2. `nix eval` of `config.clan.core.vars.generators`, mapped to `{ share, files = attrNames files }`,
+   within `timeouts.eval`. If it fails, the problems are shown without the full list and marks.
+
+`check` only reads: it evaluates the fleet (which builds small derivations in the store and fills
+clan's evaluation cache) and looks at files; it does not decrypt, prompt, write to the fleet or
+commit. It runs with no terminal, stdin on `/dev/null`, no askpass and in its own process group.
+One fetch runs at a time. It is cancelled when the tab closes, the machine changes, a refresh
+starts or it is asked again, and nothing is asked while an update holds `clan`.
+
+With the age backend, `check` lists every secret var as needing re-encryption when you have no
+age identity or recipients configured; `clan vars check` itself says which.
 
 ## A failed unit's journal: `J`
 

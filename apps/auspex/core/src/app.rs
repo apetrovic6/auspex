@@ -64,6 +64,7 @@ mod history;
 mod journal;
 mod notify;
 mod roll;
+mod vars;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -95,7 +96,7 @@ use crate::effects::{
     Generation, GenerationsAnswer, InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer,
     LoadFreezesAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
     PrometheusRequest, RequestId, ResolveRequest, RunnersRequest, SaveFreezeAnswer, ShellEnd,
-    TimelineAnswer,
+    TimelineAnswer, VarsAnswer,
 };
 use crate::view::{FreezeView, Phase, RefreshView, SearchView, SourceStatus, ViewModel, ViewState};
 
@@ -322,7 +323,22 @@ pub enum Event {
         answer: JournalAnswer,
     },
 
+    /// [`VarsRequest`](crate::effects::VarsRequest) answered. Built by the core.
+    VarsAnswered {
+        /// The request's generation.
+        generation: Generation,
+        /// The request.
+        id: RequestId,
+        /// What it answered.
+        answer: VarsAnswer,
+    },
+
     // --- view state (the shell maps keys to these) -------------------------------------
+    /// Open the vars tab on the selected machine, or ask again (`v`, and `r` in the tab).
+    /// Read-only. See `app/vars.rs`.
+    Vars,
+    /// Close the vars tab, cancelling what it waits for.
+    VarsClose,
     /// Show the journal of a failed unit of the selected machine (`J`); again while it is
     /// open, the machine's next failed unit. Read-only, so it needs no act mode. See
     /// `app/journal.rs`.
@@ -720,6 +736,8 @@ pub struct Model {
     history: Option<history::Open>,
     /// Machines whose update succeeded and have not been probed since (`app/history.rs`).
     deployed: BTreeMap<String, history::Awaited>,
+    /// The vars tab, while it is open (`app/vars.rs`).
+    vars: Option<vars::Open>,
     /// Which machines are frozen: the config's and the saved ones (`app/freeze.rs`). Set by
     /// [`Event::Start`]; kept across refreshes.
     freeze: freeze::Freezes,
@@ -864,11 +882,19 @@ impl Model {
         self.outstanding.remove(&id)
     }
 
-    /// Cancels every outstanding request, in id order, and closes the journal view.
+    /// Cancels every outstanding request, in id order, and closes the views of one machine.
     fn cancel_all(&mut self) -> Vec<Command<Effect, Event>> {
         let mut commands = self.cancel_where(|_| true);
-        commands.extend(journal::close_commands(self));
+        commands.extend(self.close_views());
+        commands
+    }
+
+    /// Closes the views of one machine (`J`, `H`, `v`; at most one is open), cancelling what
+    /// they wait for.
+    fn close_views(&mut self) -> Vec<Command<Effect, Event>> {
+        let mut commands = journal::close_commands(self);
         commands.extend(history::close_commands(self));
+        commands.extend(vars::close_commands(self));
         commands
     }
 
@@ -913,15 +939,19 @@ impl App for Auspex {
         #[cfg(feature = "fault-injection")]
         crate::fault::check(model.config.as_ref().map(|c| c.flake.as_str()));
         let command = route(event, model);
-        // After every event: whether to ask for, or give up, a count of the commits touching
-        // a machine's files depends on all of the state, not on one answer.
-        let mut commands = files::schedule(model);
+        // After every event, as these depend on all of the state and not on one answer. The
+        // vars tab gives way to whoever holds `clan`; its cancel goes out ahead of what the
+        // event asked for.
+        let mut commands = vars::yield_clan(model);
+        // Whether to ask for, or give up, a count of the commits touching a machine's files.
+        let mut after = files::schedule(model);
         // And any event may be the one that settles the refresh.
-        commands.extend(notify::after(model));
-        if commands.is_empty() {
+        after.extend(notify::after(model));
+        if commands.is_empty() && after.is_empty() {
             return command;
         }
-        commands.insert(0, command);
+        commands.push(command);
+        commands.extend(after);
         Command::all(commands)
     }
 
@@ -1038,6 +1068,7 @@ impl App for Auspex {
             help_open: model.view.help_open,
             journal: journal::view(model),
             history: history::view(model),
+            vars: vars::view(model),
             quit: model.view.quit,
             mode,
             action,
@@ -1220,6 +1251,17 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
             id,
             answer,
         } => history::generations_answered(model, generation, id, answer),
+        Event::Vars => vars::press(model),
+        Event::VarsClose => {
+            let mut commands = vars::close_commands(model);
+            commands.push(render());
+            Command::all(commands)
+        }
+        Event::VarsAnswered {
+            generation,
+            id,
+            answer,
+        } => vars::answered(model, generation, id, answer),
         Event::ToggleFreeze => freeze::toggle(model),
         Event::FreezeSaved { id, answer } => freeze::saved(model, id, answer),
         Event::FreezesLoaded { id, answer } => freeze::loaded(model, id, answer),
@@ -1227,6 +1269,7 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
             view_update(model, view_event);
             let mut commands = journal::follow_selection(model);
             commands.extend(history::follow_selection(model));
+            commands.extend(vars::follow_selection(model));
             commands.push(render());
             Command::all(commands)
         }
@@ -2230,6 +2273,9 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::HistoryClose
         | Event::TimelineAnswered { .. }
         | Event::GenerationsAnswered { .. }
+        | Event::VarsAnswered { .. }
+        | Event::Vars
+        | Event::VarsClose
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll

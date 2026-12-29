@@ -40,6 +40,7 @@ use auspex_domain::observe::{ProbeOutcome, PromSample, StorePath};
 use auspex_domain::preflight::TreeState;
 use auspex_domain::runners::ForgeAnswer;
 use auspex_domain::status::NarCache;
+use auspex_domain::vars::VarsReport;
 use crux_core::capability::Operation;
 use crux_core::macros::effect;
 use crux_core::render::RenderOperation;
@@ -495,6 +496,30 @@ pub struct DeployedNote {
 
 impl Operation for DeployedNote {
     type Output = ();
+}
+
+/// A machine's vars generators and what is wrong with them ([`auspex_domain::vars`]): `clan
+/// vars check` and the generators' names. Asked only when the vars tab opens or is asked again,
+/// and cancelled with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VarsRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The refresh it belongs to.
+    pub generation: Generation,
+    /// The machine, a plain name of the inventory.
+    pub machine: String,
+    /// Which configuration set it is in.
+    pub class: MachineClass,
+    /// The fleet.
+    pub flake: String,
+}
+
+/// What both reads said. An `Err` is the shell failing to make them at all.
+pub type VarsAnswer = Result<VarsReport, String>;
+
+impl Operation for VarsRequest {
+    type Output = VarsAnswer;
 }
 
 /// Resolve hostname targets to addresses, for the shared-IP lint. Targets that are already
@@ -1106,6 +1131,8 @@ pub enum Effect {
     Generations(GenerationsRequest),
     /// [`DeployedNote`]: what a deploy made.
     Deployed(DeployedNote),
+    /// [`VarsRequest`]: a machine's vars generators and their status.
+    Vars(VarsRequest),
     /// [`PreflightRequest`]: the checks before an update.
     Preflight(PreflightRequest),
     /// [`CancelRequest`].
