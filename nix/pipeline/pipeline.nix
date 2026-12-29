@@ -2274,7 +2274,7 @@ let
     "ci-typos" = true;
     "ci-xtask-check" = true;
     # Off where the tools cannot be built (nix/proto-tools.nix says why): `buf generate` cannot run
-    # its template without all of them (AUS-54).
+    # its template without all of them.
     "ci-proto-check" = lib.pathExists (r + "/proto/buf.yaml") && protoToolchain.available;
     "ci-i18n-data" = lib.pathExists (r + "/crates/i18n");
     "ci-trunk-build" = disc.trunkCrates != [ ];
