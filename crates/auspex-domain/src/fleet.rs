@@ -832,6 +832,8 @@ pub enum SshOperation {
     Probe,
     /// Check for an existing master without opening a connection.
     Check,
+    /// Tell an existing master to exit.
+    Exit,
     /// Authenticate by running `true`, letting `ControlPersist` detach a reusable master.
     Connect,
     /// The operator's own login: ssh with the terminal, for `s` in the TUI. The one purpose
@@ -887,7 +889,8 @@ pub const PROBE_REMOTE_COMMAND: &str = "/bin/sh -s";
 /// connection for `control_persist` seconds. The control directory's ownership and 0700
 /// permissions are what restrict that access to the operator.
 ///
-/// [`SshOperation::Check`] adds `-O check`; [`SshOperation::Connect`] appends `true`.
+/// [`SshOperation::Check`] adds `-O check` and [`SshOperation::Exit`] `-O exit`;
+/// [`SshOperation::Connect`] appends `true`.
 /// Connect uses `ControlMaster=auto`: a race loser runs the command and exits rather
 /// than detaching a socketless `-N -f` process without an idle timeout.
 ///
@@ -947,8 +950,10 @@ pub fn ssh_args(target: &Target, options: &SshOptions<'_>) -> Result<Vec<String>
         "-o".to_owned(),
         format!("ControlPersist={}s", options.control_persist),
     ];
-    if options.operation == SshOperation::Check {
-        args.extend(["-O".to_owned(), "check".to_owned()]);
+    match options.operation {
+        SshOperation::Check => args.extend(["-O".to_owned(), "check".to_owned()]),
+        SshOperation::Exit => args.extend(["-O".to_owned(), "exit".to_owned()]),
+        SshOperation::Probe | SshOperation::Connect | SshOperation::Interactive => {}
     }
     for (k, v) in &target.options {
         args.push("-o".to_owned());

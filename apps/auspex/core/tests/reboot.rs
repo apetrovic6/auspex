@@ -136,7 +136,7 @@ fn the_typed_name_reboots_the_selected_machine_under_the_fleets_lock() {
     let c = s.view().confirm.expect("a question");
     assert_eq!(c.kind, ConfirmKind::RebootTyped);
     assert_eq!(c.typed.as_ref().unwrap().expected, "luna");
-    assert!(c.question.contains("type luna"), "{}", c.question);
+    assert!(c.question.contains("Type luna"), "{}", c.question);
     nothing_asked(&s);
     type_name(&mut s, "luna");
     nothing_asked(&s);
@@ -516,4 +516,69 @@ fn quitting_during_a_reboot_says_it_goes_ahead() {
         },
     );
     assert!(s.view().quit);
+}
+
+/// The address half of the check under the lock. A refresh is refused while the lock is awaited,
+/// so only a new start can change the addresses then.
+#[test]
+fn an_address_shared_while_the_lock_is_awaited_stops_the_reboot() {
+    let mut s = settled();
+    s.hold_lock = true;
+    reboot(&mut s, "luna");
+    s.send(Event::Refresh);
+    assert!(
+        notice(&s).contains("a reboot is starting"),
+        "{}",
+        notice(&s)
+    );
+    s.start_with(
+        config(),
+        r#"{"luna": {"deploy": {"targetHost": "root@192.168.1.11"}},
+            "sol": {"deploy": {"targetHost": "root@192.168.1.11"}}}"#,
+    );
+    let mut lock = s.held_locks.remove(0);
+    s.resolve(&mut lock, Ok(()));
+    assert!(s.actions.is_empty());
+    assert_eq!(s.unlocks, [lock.operation.id]);
+    assert!(notice(&s).contains("wrong machine"), "{}", notice(&s));
+}
+
+#[test]
+fn drain_and_etcd_groups_are_nodes_too() {
+    let tagged = r#"{"luna": {"deploy": {"targetHost": "root@192.168.1.11"}, "tags": ["g"]}}"#;
+    for rule in [
+        RollRule {
+            drain: true,
+            ..RollRule::default()
+        },
+        RollRule {
+            etcd: true,
+            ..RollRule::default()
+        },
+    ] {
+        let mut config = config();
+        config.rolling.rules = [("g".to_owned(), rule)].into();
+        let mut s = settled_with(config, tagged, true, &current(true));
+        act_on(&mut s);
+        s.send(Event::RebootSelected);
+        let c = s.view().confirm.expect("a dialog");
+        assert!(c.warnings.join("\n").contains("Kubernetes node"), "{c:?}");
+    }
+}
+
+#[test]
+fn the_dialog_and_the_next_key_speak_of_a_reboot() {
+    let mut s = settled();
+    s.send(Event::RebootSelected);
+    let q = s.view().confirm.expect("asks").question;
+    assert!(q.contains("Nothing is cordoned or drained"), "{q}");
+    s.send(Event::ConfirmAnswer(false));
+    s.hold_lock = true;
+    reboot(&mut s, "luna");
+    s.send(Event::UpdateSelected);
+    assert!(
+        notice(&s).contains("a reboot is starting"),
+        "{}",
+        notice(&s)
+    );
 }

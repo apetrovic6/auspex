@@ -150,6 +150,17 @@ impl Freezes {
         self.recheck.is_some()
     }
 
+    /// What to say to a key pressed while the file is being read.
+    pub(super) const fn rechecking_notice(&self) -> &'static str {
+        match &self.recheck {
+            Some(Recheck {
+                why: Why::Reboot(_),
+                ..
+            }) => "still checking which machines are frozen before a reboot; ask again",
+            _ => "still checking which machines are frozen before an update; ask again",
+        }
+    }
+
     pub(super) const fn saved(&self) -> &SavedFreezes {
         &self.saved
     }

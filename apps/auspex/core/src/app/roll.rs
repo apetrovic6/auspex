@@ -649,8 +649,7 @@ pub(super) fn request(model: &mut Model) -> Command<Effect, Event> {
         return model.notice(text);
     }
     if model.freeze.rechecking() {
-        return model
-            .notice("still checking which machines are frozen before an update; ask again");
+        return model.notice(model.freeze.rechecking_notice());
     }
     if model.inventory != super::Inventory::Loaded
         || model
@@ -1071,8 +1070,7 @@ pub(super) fn confirmed(model: &mut Model, planned: &Planned) -> Command<Effect,
         return model.notice("another action is already running");
     }
     if model.freeze.rechecking() {
-        return model
-            .notice("still checking which machines are frozen before an update; ask again");
+        return model.notice(model.freeze.rechecking_notice());
     }
     let id = model.fresh_id();
     model.lock_wait = Some(LockWait::Roll {

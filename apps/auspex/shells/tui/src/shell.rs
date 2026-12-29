@@ -1313,13 +1313,16 @@ impl Shell {
     ///
     /// Why the update must not start: the machine is frozen, or the state cannot be read.
     pub async fn freeze_gate(&self, machine: &str) -> Result<(), String> {
+        self.frozen_gate(machine, "updating").await
+    }
+
+    /// [`Self::freeze_gate`], saying what is not being done.
+    async fn frozen_gate(&self, machine: &str, doing: &str) -> Result<(), String> {
         match self.read_freezes().await {
-            Ok(set) if set.contains(machine) => {
-                Err(format!("{machine} is frozen; not updating it"))
-            }
+            Ok(set) if set.contains(machine) => Err(format!("{machine} is frozen; not {doing} it")),
             Ok(_) => Ok(()),
             Err(why) => Err(format!(
-                "could not read which machines are frozen ({why}); not updating {machine}"
+                "could not read which machines are frozen ({why}); not {doing} {machine}"
             )),
         }
     }
@@ -1488,7 +1491,12 @@ impl Shell {
                 Ok(())
             } else {
                 // A panic reading the file is a refusal (nothing was done), not a lost answer.
-                match guarded(shell.freeze_gate(&op.machine)).await {
+                let doing = if op.kind == ActionKind::Reboot {
+                    "rebooting"
+                } else {
+                    "updating"
+                };
+                match guarded(shell.frozen_gate(&op.machine, doing)).await {
                     Ok(gate) => gate,
                     Err(Panicked(why)) => Err(internal_error(&why)),
                 }
@@ -1532,30 +1540,13 @@ impl Shell {
                 (logged, ran.map(Did::Ran))
             };
             shell.forget(op.id);
-            // A panic in the call: before `clan` was started it is a refusal like any other (nothing
-            // was done to the machine); after, the machine may be half updated, so it is a failure,
-            // whatever kind of action it was, and the node stays cordoned.
             let started = started.load(Ordering::SeqCst);
             let end = match ran {
                 Ok(Did::Ran(ran)) => {
                     action_end(&shell.output, key, &op, gate_refused, started, ran)
                 }
                 Ok(Did::Reboot(end)) => reboot_end(&shell.output, key, end),
-                Err(Panicked(why)) if started => {
-                    let end = ActionEnd::internal(&why);
-                    shell
-                        .output
-                        .push_to(key, Stream::Note, &end.summary.join(" "));
-                    end
-                }
-                Err(Panicked(why)) => action_end(
-                    &shell.output,
-                    key,
-                    &op,
-                    gate_refused,
-                    started,
-                    Ok(Err(internal_error(&why))),
-                ),
+                Err(why) => panicked_end(&shell.output, key, &op, gate_refused, started, &why),
             };
             if key.is_none() {
                 shell.output.finish(&ended_line(&end));
@@ -1592,6 +1583,32 @@ impl Shell {
     }
 }
 
+/// The end of an action whose call panicked. Before `clan` was started that is a refusal like any
+/// other (nothing was done to the machine); after, the machine may be half updated, so it is a
+/// failure, whatever kind of action it was, and the node stays cordoned. A reboot's script may
+/// have been sent, and nothing here can tell.
+fn panicked_end(
+    output: &Output,
+    key: Option<u64>,
+    op: &auspex_core::effects::ActionRequest,
+    refused: bool,
+    started: bool,
+    Panicked(why): &Panicked,
+) -> ActionEnd {
+    let reboot = op.kind == ActionKind::Reboot;
+    if !started && !reboot {
+        let ran = Ok(Err(internal_error(why)));
+        return action_end(output, key, op, refused, started, ran);
+    }
+    let mut end = ActionEnd::internal(why);
+    if reboot {
+        end.summary
+            .push("the machine may be rebooting, so check it".to_owned());
+    }
+    output.push_to(key, Stream::Note, &end.summary.join(" "));
+    end
+}
+
 /// What an action's task got back.
 enum Did {
     /// A program that ran, or did not.
@@ -1612,6 +1629,14 @@ fn reboot_end(output: &Output, key: Option<u64>, end: RebootEnd) -> ActionEnd {
             None,
             format!("the reboot was asked for, and it is not back: {why}"),
         ),
+        RebootEnd::MayHaveBeenAsked(why) => (
+            ActionResult::TimedOut,
+            None,
+            format!(
+                "the reboot may or may not have been asked for, and no new boot id was seen, so \
+                 check it: {why}"
+            ),
+        ),
         RebootEnd::Refused { code, why } => (
             ActionResult::Failed,
             Some(code),
@@ -1627,9 +1652,7 @@ fn reboot_end(output: &Output, key: Option<u64>, end: RebootEnd) -> ActionEnd {
             None,
             match asked {
                 Asked::No => "cancelled: the reboot was not asked for",
-                Asked::Unknown => {
-                    "cancelled before the machine answered: it may or may not reboot, so check it"
-                }
+                Asked::Unknown => "cancelled: the machine may or may not reboot, so check it",
                 Asked::Yes => {
                     "stopped waiting: the reboot was asked for and goes ahead all the same"
                 }

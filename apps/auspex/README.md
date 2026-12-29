@@ -152,7 +152,8 @@ gives the kill up to 5 s to finish). `SIGTERM`, `SIGINT` and
 
 ## Rebooting a machine: `X`
 
-`X` (action `reboot`, remappable) asks `reboot luna? type luna, then Enter. Esc cancels`. The name
+`X` (action `reboot`, remappable) asks
+`reboot luna? Nothing is cordoned or drained. Type luna, then Enter. Esc cancels`. The name
 is typed for every machine, public or not, and `y` never confirms. It needs no evaluated system, so
 a broken evaluation does not stop a reboot.
 
@@ -168,20 +169,26 @@ file is read again, and the fleet lock is taken and held until the end, as for `
 **What it does not do: nothing is cordoned or drained**, and it does not wait for the node to be
 `Ready` afterwards. On a Kubernetes node, drain it yourself first.
 
-On the machine, a constant script on stdin to `/bin/sh -s` prints
-`/proc/sys/kernel/random/boot_id`, then runs `systemctl reboot` as root, else
-`sudo -n systemctl reboot`, **once**: nothing retries it. auspex then waits up to
-`update.ready_timeout` (10 minutes), asking every `update.poll_interval` over a **new** ssh
-connection each time (`ControlPath=none`, so your agent may be asked), until the machine answers with
-a different boot id. It ends in one of:
+First the machine's boot id is read, on its own; if that fails, nothing was asked. Then a
+constant script on stdin to `/bin/sh -s` prints the boot id again and runs `systemctl reboot` as
+root, else `sudo -n systemctl reboot`, **once**: nothing retries it. Once that script is on its way,
+auspex says "not asked" only if the script itself reports that it stopped before asking. Unless
+`sudo` or `systemctl` said no, auspex then waits up to `update.ready_timeout` (10 minutes), asking
+every `update.poll_interval` over a **new** ssh connection each time (`ControlPath=none`, so your
+agent may be asked), until the machine answers with a boot id other than the one first read. It ends
+in one of:
 
-| End | What it means |
-|---|---|
-| succeeded | it answers with a new boot id |
-| timed out | the reboot was asked for, and no new boot id was seen in time: look at the machine |
-| failed, `asked for and refused` | `sudo` wanted a password, an inhibitor blocked it, or `systemctl` said no |
-| failed, `not asked for` | ssh ended before the boot id came back: nothing was asked |
-| cancelled | quitting stops auspex's waiting, **not the reboot**, and the message says whether it was asked for |
+| End | Log row says | What it means |
+|---|---|---|
+| succeeded | `rebooted` | it answers with a new boot id |
+| timed out | `asked for, and it is not back` | ssh ended as it does when a machine goes down, and no new boot id was seen in time: look at the machine |
+| timed out | `may or may not have been asked for` | ssh did not say whether the machine was asked (the answer was lost, or ssh was cut off), and no new boot id was seen in time: look at the machine |
+| failed | `asked for and refused` | `sudo` wanted a password, an inhibitor blocked it, or `systemctl` said no |
+| failed | `not asked for` | the connection or the first read failed, or the script stopped before asking: nothing was asked |
+| cancelled | `not asked for` | you quit before the script was sent |
+| cancelled | `may or may not reboot` | you quit after the script was sent: check the machine |
+| cancelled | `goes ahead` | you quit while waiting, after `systemctl` had accepted the reboot: only the waiting stops |
+| failed | `may be rebooting` | auspex itself failed while the reboot was under way: check the machine |
 
 `--demo` scripts the reboot and runs nothing.
 

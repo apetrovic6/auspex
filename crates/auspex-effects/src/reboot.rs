@@ -1,14 +1,15 @@
 //! Rebooting one machine over ssh, and waiting for it to come back.
 //!
-//! The reboot is asked for **once**: one ssh with [`REBOOT_SCRIPT`] on its stdin, and nothing here
-//! runs it again, whatever happens. The machine's boot id, printed before the reboot is asked
-//! for, is what tells the outcomes apart: without it nothing was asked, and with it ssh dying is
-//! the expected result.
+//! First the machine's boot id is read, on its own. Then the reboot is asked for **once**: one
+//! ssh with [`REBOOT_SCRIPT`] on its stdin, and nothing here runs it again, whatever happens. From
+//! the moment that ssh is spawned, "not asked" is said only when the script's own exit status says
+//! so. Everything else but a refusal is waited out: a different boot id is a reboot, whatever was
+//! or was not heard before.
 //!
-//! The wait then asks for the boot id over a **new** connection each time
-//! (`ControlPath=none`): the control master the reboot went through dies with the machine, and a
-//! probe through it would hang or answer for a boot that is over. That master is told to exit
-//! first, so the refresh that follows does not reuse it either.
+//! The wait asks for the boot id over a **new** connection each time (`ControlPath=none`): the
+//! control master the reboot went through dies with the machine, and a probe through it would hang
+//! or answer for a boot that is over. That master is told to exit first, and again once the
+//! machine is back, so the refresh that follows does not reuse one of the old boot.
 
 use std::ffi::OsString;
 use std::io;
@@ -17,8 +18,11 @@ use std::time::Duration;
 
 use auspex_domain::fleet::{SshOperation, SshOptions, Target, ssh_args};
 use auspex_domain::observe::ProbeOutcome;
-use auspex_domain::reboot::{BOOT_ID_SCRIPT, REBOOT_SCRIPT, parse_boot_id};
+use auspex_domain::reboot::{
+    BOOT_ID_SCRIPT, NO_BOOT_ID, NO_MARKER_SENT, REBOOT_SCRIPT, parse_boot_id,
+};
 use tokio::io::AsyncWriteExt as _;
+use tokio::process::ChildStdout;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -48,10 +52,10 @@ pub struct RebootWait {
 pub enum Asked {
     /// The script was never sent: nothing was asked.
     No,
-    /// The script was sent and no marker had come back: the machine may or may not have been
-    /// asked.
+    /// The script was sent: the machine may or may not reboot.
     Unknown,
-    /// The marker had come back: the reboot goes ahead, and only the waiting ended.
+    /// ssh ended with success after the marker: the reboot goes ahead, and only the waiting
+    /// ended.
     Yes,
 }
 
@@ -62,6 +66,9 @@ pub enum RebootEnd {
     Rebooted,
     /// Asked for, and no new boot id was seen in time.
     NotBack(String),
+    /// The script was sent, it is not known whether it asked, and no new boot id was seen in
+    /// time.
+    MayHaveBeenAsked(String),
     /// Asked for, and the machine said no (sudo, an inhibitor).
     Refused {
         /// The remote status.
@@ -99,53 +106,83 @@ pub async fn reboot(
     if cancel.is_cancelled() {
         return RebootEnd::Cancelled(Asked::No);
     }
+    let until = Instant::now() + params.deadline;
+    let old = match boot_id(target, params, Via::Master, until, cancel).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return RebootEnd::Cancelled(Asked::No),
+        Err(why) => return RebootEnd::NotAsked(why),
+    };
+    if cancel.is_cancelled() {
+        return RebootEnd::Cancelled(Asked::No);
+    }
     say("asking the machine to reboot");
     let sent = match send(target, params, cancel, say).await {
         Ok(sent) => sent,
         Err(why) => return RebootEnd::NotAsked(why),
     };
+    let code = sent.status.and_then(|s| s.code());
     let stderr = reason(&sent.stderr);
-    let Some(boot) = sent.boot_id else {
-        if sent.cancelled {
-            return RebootEnd::Cancelled(Asked::Unknown);
+    match code {
+        Some(NO_BOOT_ID) => {
+            return RebootEnd::NotAsked(
+                stderr.unwrap_or_else(|| "the machine could not read its boot id".to_owned()),
+            );
         }
-        let ended = sent.status.map_or_else(
-            || format!("ssh timed out after {:?}", params.deadline),
-            |status| format!("ssh {}", describe_status(Some(status))),
-        );
-        return RebootEnd::NotAsked(stderr.map_or_else(
-            || format!("{ended} before the machine gave its boot id"),
-            |r| format!("{ended}: {r}"),
-        ));
-    };
-    if sent.cancelled {
-        return RebootEnd::Cancelled(Asked::Yes);
+        Some(NO_MARKER_SENT) => {
+            return RebootEnd::NotAsked(
+                stderr.unwrap_or_else(|| "the machine could not answer".to_owned()),
+            );
+        }
+        // 255 is ssh's own failure and 128 and up a command killed by a signal, both what a
+        // machine that is going down looks like. Anything else non-zero, after the marker, is
+        // `systemctl` or `sudo` saying no.
+        Some(code @ 1..128) if sent.marker => {
+            return RebootEnd::Refused {
+                code,
+                why: stderr.unwrap_or_else(|| "it gave no reason".to_owned()),
+            };
+        }
+        _ => {}
     }
-    // 255 is ssh's own failure and 128 and up a command killed by a signal, both what a machine
-    // that is going down looks like. Anything else non-zero is `systemctl` or `sudo` saying no.
-    if let Some(code) = sent.status.and_then(|s| s.code())
-        && (1..128).contains(&code)
-    {
-        return RebootEnd::Refused {
-            code,
-            why: stderr.unwrap_or_else(|| "it gave no reason".to_owned()),
-        };
+    let accepted = sent.marker && code == Some(0);
+    let went_down = sent.marker && code.is_some_and(|c| c == 0 || c >= 128);
+    let stopped = RebootEnd::Cancelled(if accepted { Asked::Yes } else { Asked::Unknown });
+    if cancel.is_cancelled() {
+        return stopped;
+    }
+    if accepted {
+        say("the reboot was asked for");
     }
     close_master(target, params, cancel).await;
     say(&format!(
         "waiting up to {} s for it to come back, on a new ssh connection each try",
         wait.timeout.as_secs()
     ));
-    await_new_boot(target, params, &boot, wait, cancel).await
+    match await_new_boot(target, params, &old, wait, cancel).await {
+        Waited::Back => {
+            // A refresh while it went down may have made a master to the old boot.
+            close_master(target, params, cancel).await;
+            RebootEnd::Rebooted
+        }
+        Waited::Cancelled => stopped,
+        Waited::TimedOut(why) if went_down => RebootEnd::NotBack(why),
+        Waited::TimedOut(why) => {
+            let ended = sent.status.map_or_else(
+                || "ssh was cut off".to_owned(),
+                |status| format!("ssh {}", describe_status(Some(status))),
+            );
+            let said = stderr.map_or_else(String::new, |r| format!(" ({r})"));
+            RebootEnd::MayHaveBeenAsked(format!("{ended}{said}; {why}"))
+        }
+    }
 }
 
 /// What the one reboot ssh did.
 struct Sent {
-    /// The boot id, when the marker came back.
-    boot_id: Option<String>,
+    /// The marker came back.
+    marker: bool,
     /// ssh's status; `None` when it was cancelled or cut off at the deadline.
     status: Option<ExitStatus>,
-    cancelled: bool,
     stderr: String,
 }
 
@@ -175,9 +212,8 @@ async fn send(
     // `LeaveGroup`, as for the probe: see `ssh::probe`.
     let mut sp = spawn(cmd, true, OnExit::LeaveGroup, None).map_err(|e| cannot(&e))?;
     let stdin = sp.child.stdin.take();
-    let Some(mut out_pipe) = sp.child.stdout.take() else {
-        return Err("ssh has no stdout".to_owned());
-    };
+    // Spawned: from here on nothing may be answered as "not asked".
+    let mut out_pipe = sp.child.stdout.take();
     let mut err_pipe = sp.child.stderr.take();
     let mut out = Head::new(STDOUT_CAP);
     let mut err = Tail::new(STDERR_CAP);
@@ -189,13 +225,11 @@ async fn send(
     };
     tokio::pin!(writer);
     let mut written = false;
-    let mut boot_id: Option<String> = None;
-    let note = |out: &Head, boot_id: &mut Option<String>| {
-        if boot_id.is_none()
-            && let Some(id) = parse_boot_id(&lossy(&out.buf))
-        {
-            *boot_id = Some(id.to_owned());
-            say("the machine has been asked to reboot");
+    let mut marker = false;
+    let note = |out: &Head, marker: &mut bool| {
+        if !*marker && parse_boot_id(&lossy(&out.buf)).is_some() {
+            *marker = true;
+            say("the machine is asking for the reboot: it may go ahead");
         }
     };
     let deadline = Instant::now() + params.deadline;
@@ -205,7 +239,7 @@ async fn send(
             () = cancel.cancelled() => break End::Cancelled,
             () = sleep_until(deadline) => break End::TimedOut,
             () = &mut writer, if !written => written = true,
-            () = out.step(&mut out_pipe), if !out.done => note(&out, &mut boot_id),
+            () = step_out(&mut out, &mut out_pipe), if !out.done => note(&out, &mut marker),
             () = err.step_opt(&mut err_pipe), if !err.done => {}
             status = sp.exited() => match status {
                 Ok(status) => break End::Exited(status),
@@ -222,8 +256,8 @@ async fn send(
     // What ssh wrote before it ended. Bounded: a control master can hold the pipes open.
     let _ = timeout(PIPE_GRACE, async {
         while !out.done {
-            out.step(&mut out_pipe).await;
-            note(&out, &mut boot_id);
+            step_out(&mut out, &mut out_pipe).await;
+            note(&out, &mut marker);
         }
         while !err.done {
             err.step_opt(&mut err_pipe).await;
@@ -231,28 +265,30 @@ async fn send(
     })
     .await;
     Ok(Sent {
-        boot_id,
+        marker,
         status,
-        cancelled: matches!(end, End::Cancelled),
-        stderr: lossy(&err.buf),
+        stderr: lossy(err.bytes()),
     })
 }
 
-/// `ssh -O exit`: the master the reboot went through is of the boot that is ending. Its failure
-/// changes nothing (there may be no master), and ssh's own keepalive ends it anyway.
+/// One read of a pipe; a missing one is already at its end.
+async fn step_out(out: &mut Head, pipe: &mut Option<ChildStdout>) {
+    match pipe {
+        Some(pipe) => out.step(pipe).await,
+        None => out.done = true,
+    }
+}
+
+/// `ssh -O exit`: the master is of a boot that is ending or over. Its failure changes nothing
+/// (there may be no master), and ssh's own keepalive ends it anyway.
 async fn close_master(target: &Target, params: &ProbeParams<'_>, cancel: &CancellationToken) {
     let mut options = SshOptions::new(params.control_dir.as_str());
     options.connect_timeout = params.connect_timeout;
     options.control_persist = params.control_persist;
-    options.operation = SshOperation::Check;
-    let Ok(mut args) = ssh_args(target, &options) else {
+    options.operation = SshOperation::Exit;
+    let Ok(args) = ssh_args(target, &options) else {
         return;
     };
-    for arg in &mut args {
-        if arg == "check" {
-            "exit".clone_into(arg);
-        }
-    }
     let Ok(mut cmd) = params.ssh_command() else {
         return;
     };
@@ -269,6 +305,15 @@ const fn limits() -> Limits {
     }
 }
 
+/// How the wait ended.
+enum Waited {
+    /// A different boot id.
+    Back,
+    /// The time ran out; what the last try saw.
+    TimedOut(String),
+    Cancelled,
+}
+
 /// Asks for the boot id every `wait.poll` until it differs from `old` or `wait.timeout` is over.
 async fn await_new_boot(
     target: &Target,
@@ -276,44 +321,56 @@ async fn await_new_boot(
     old: &str,
     wait: RebootWait,
     cancel: &CancellationToken,
-) -> RebootEnd {
-    let cancelled = RebootEnd::Cancelled(Asked::Yes);
+) -> Waited {
     let deadline = Instant::now() + wait.timeout;
     let mut last = "no try was made".to_owned();
     loop {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => return cancelled,
+            () = cancel.cancelled() => return Waited::Cancelled,
             () = sleep(wait.poll.min(deadline.saturating_duration_since(Instant::now()))) => {}
         }
         if Instant::now() >= deadline {
-            return RebootEnd::NotBack(format!(
+            return Waited::TimedOut(format!(
                 "no new boot id within {} s; last try: {last}",
                 wait.timeout.as_secs()
             ));
         }
         // A try may wait for the agent's approval, and is never longer than what is left.
         let until = deadline.min(Instant::now() + params.approval_deadline);
-        match boot_id_now(target, params, until, cancel).await {
-            Ok(Some(id)) if id != old => return RebootEnd::Rebooted,
+        match boot_id(target, params, Via::Own, until, cancel).await {
+            Ok(Some(id)) if id != old => return Waited::Back,
             Ok(Some(_)) => "it answers, still on the old boot".clone_into(&mut last),
-            Ok(None) => return cancelled,
+            Ok(None) => return Waited::Cancelled,
             Err(why) => last = why,
         }
     }
 }
 
-/// The boot id over a connection of its own; `Ok(None)` when cancelled.
-async fn boot_id_now(
+/// Which connection a boot id is asked over.
+#[derive(Clone, Copy)]
+enum Via {
+    /// The control master, as a probe.
+    Master,
+    /// One of its own.
+    Own,
+}
+
+/// The machine's boot id; `Ok(None)` when cancelled.
+async fn boot_id(
     target: &Target,
     params: &ProbeParams<'_>,
+    via: Via,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, String> {
     // First, because ssh keeps the first value it sees of an option.
-    let mut args: Vec<String> = ["-o", "ControlPath=none", "-o", "ControlMaster=no"]
-        .map(str::to_owned)
-        .into();
+    let mut args: Vec<String> = match via {
+        Via::Master => Vec::new(),
+        Via::Own => ["-o", "ControlPath=none", "-o", "ControlMaster=no"]
+            .map(str::to_owned)
+            .into(),
+    };
     args.extend(probe_argv(target, params)?);
     let cannot = |e: &io::Error| spawn_error("cannot connect", params.ssh_program, e);
     let mut cmd = match params.ssh_command() {
@@ -336,7 +393,10 @@ async fn boot_id_now(
     }
     Err(
         reason(&lossy(&ran.stderr)).unwrap_or_else(|| match ran.end {
-            End::Exited(status) => format!("ssh {}", describe_status(Some(status))),
+            End::Exited(status) => format!(
+                "ssh {} without giving the boot id",
+                describe_status(Some(status))
+            ),
             _ => "ssh timed out".to_owned(),
         }),
     )

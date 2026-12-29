@@ -14,10 +14,11 @@ use auspex_core::{ActionEnd, ActionResult, ActionStatus, ConfirmKind, Event, Vie
 use auspex_effects::deploylog::{
     Action, ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, Identity, OpenParams,
 };
-use auspex_effects::fleetlock;
 use auspex_effects::freeze::FreezeStore;
+use auspex_effects::reboot::RebootEnd;
+use auspex_effects::{CancellationToken, fleetlock};
 use auspex_tui::backend::{Backend, Real};
-use auspex_tui::demo::{self, Demo};
+use auspex_tui::demo::{self, Demo, Fault};
 use auspex_tui::keymap::{Key, Keymap};
 use auspex_tui::log::Log;
 use auspex_tui::shell::Shell;
@@ -46,9 +47,16 @@ struct World {
 /// The demo's fleet with a freeze file and an action log of its own. With `ssh`, the reboot is
 /// run for real against that fake program.
 async fn world(ssh: Option<(&Tools, &str)>) -> World {
+    build(ssh, Demo::default()).await
+}
+
+async fn world_with(demo: Demo) -> World {
+    build(None, demo).await
+}
+
+async fn build(ssh: Option<(&Tools, &str)>, mut demo: Demo) -> World {
     let dir = tempdir();
     let fleet = tempdir();
-    let mut demo = Demo::default();
     if let Some((t, body)) = ssh {
         let program = t.script(dir.path(), "ssh", body);
         let real = Real::for_actions("/nonexistent/nix".into(), None)
@@ -169,13 +177,17 @@ fn fake(reboot: &str, poll: &str) -> String {
         r#"case " $* " in
   *" -O "*) exit 0 ;;
   *ControlPath=none*) @cat@ >/dev/null; {poll} ;;
-  *) @cat@ >/dev/null; printf x >> '@dir@/asked'; {reboot} ;;
+  *)
+    case $(@cat@) in
+      *systemctl*) printf x >> '@dir@/asked'; {reboot} ;;
+      *) {OLD} ;;
+    esac ;;
 esac"#
     )
 }
 
-const OLD: &str = "printf 'auspex_boot_id=old\\n'";
-const NEW: &str = "printf 'auspex_boot_id=new\\n'";
+const OLD: &str = "printf '\\nauspex_boot_id=00000000-0000-4000-8000-000000000001\\n'";
+const NEW: &str = "printf '\\nauspex_boot_id=00000000-0000-4000-8000-000000000002\\n'";
 
 #[tokio::test]
 async fn every_end_writes_its_row_and_lets_the_lock_go() {
@@ -206,7 +218,15 @@ async fn every_end_writes_its_row_and_lets_the_lock_go() {
             Some(1),
         ),
         (
-            "echo 'Connection refused' >&2; exit 255".to_owned(),
+            "echo 'Connection closed' >&2; exit 255".to_owned(),
+            OLD,
+            ActionResult::TimedOut,
+            LoggedResult::TimedOut,
+            "may or may not have been asked for",
+            None,
+        ),
+        (
+            "exit 91".to_owned(),
             NEW,
             ActionResult::Failed,
             LoggedResult::Failed,
@@ -232,24 +252,31 @@ async fn every_end_writes_its_row_and_lets_the_lock_go() {
 }
 
 #[tokio::test]
-async fn quitting_stops_the_waiting_and_says_the_reboot_goes_ahead() {
+async fn quitting_says_no_more_than_ssh_did() {
     let Some(t) = tools(&["cat", "sleep"]) else {
         return;
     };
-    let w = world(Some((&t, &fake(&format!("{OLD}; exec @sleep@ 150"), NEW)))).await;
-    let machine = ask(&w.shell);
-    until(&w.shell, "ssh to have been run", |_| {
-        output(&w.shell).contains("has been asked")
-    })
-    .await;
-    w.shell.send(Event::Quit);
-    w.shell.send(Event::ConfirmAnswer(true));
-    let end = ended(&w.shell).await;
-    assert_eq!(end.result, ActionResult::Cancelled);
-    assert!(end.summary[0].contains("goes ahead"), "{end:?}");
-    let row = row(&w.db, w.fleet.path(), &machine).await;
-    assert_eq!(row.result, Some(LoggedResult::Cancelled));
-    lock_is_free(w.dir.path()).await;
+    for (reboot, on, says) in [
+        (
+            format!("{OLD}; exec @sleep@ 150"),
+            "it may go ahead",
+            "may or may not reboot",
+        ),
+        (format!("{OLD}; exit 0"), "waiting up to", "goes ahead"),
+    ] {
+        let w = world(Some((&t, &fake(&reboot, OLD)))).await;
+        let machine = ask(&w.shell);
+        until(&w.shell, on, |_| output(&w.shell).contains(on)).await;
+        w.shell.send(Event::Quit);
+        w.shell.send(Event::ConfirmAnswer(true));
+        let end = ended(&w.shell).await;
+        assert_eq!(end.result, ActionResult::Cancelled);
+        assert!(end.summary[0].contains(says), "{end:?}");
+        let row = row(&w.db, w.fleet.path(), &machine).await;
+        assert_eq!(row.result, Some(LoggedResult::Cancelled));
+        assert!(row.detail.unwrap().contains(says));
+        lock_is_free(w.dir.path()).await;
+    }
 }
 
 /// The last look before ssh: a freeze written after the core's read is honoured.
@@ -283,6 +310,7 @@ async fn the_gate_before_ssh_refuses_a_frozen_machine() {
     );
     let end = rx.await.unwrap();
     assert_eq!(end.result, ActionResult::Refused, "{end:?}");
+    assert!(end.summary[0].contains("not rebooting it"), "{end:?}");
     assert!(!w.dir.path().join("asked").exists(), "ssh was not run");
 }
 
@@ -331,6 +359,64 @@ async fn the_dialog_at_120_and_40_columns() {
     let wide = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 120, 30);
     expect_file("snapshots", "confirm_reboot_120.txt", &wide);
     let narrow = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 40, 24);
-    assert!(narrow.contains("type luna"), "{narrow}");
+    assert!(narrow.contains("luna, then Enter"), "{narrow}");
     expect_file("snapshots", "confirm_reboot_40.txt", &narrow);
+}
+
+fn request(machine: &str) -> auspex_core::ActionRequest {
+    auspex_core::ActionRequest {
+        id: auspex_core::RequestId(901),
+        kind: auspex_core::ActionKind::Reboot,
+        machine: machine.to_owned(),
+        class: auspex_domain::fleet::MachineClass::Nixos,
+        system: None,
+        flake: FLEET.to_owned(),
+        build_host: None,
+        target: Some("root@192.0.2.7".to_owned()),
+        log: None,
+        wait_seconds: 1,
+        poll_seconds: 1,
+    }
+}
+
+/// The adapter checks the name itself, whatever the core let through.
+#[tokio::test]
+async fn the_adapter_refuses_a_name_that_is_not_plain() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let dir = tempdir();
+    let program = t.script(dir.path(), "ssh", &fake(OLD, NEW));
+    let real = Real::for_actions("/nonexistent/nix".into(), None)
+        .with_ssh(program.into_os_string(), &dir.path().join("c"));
+    let end = Backend::Real(Box::new(real))
+        .reboot(&request("-h"), &CancellationToken::new(), &|_| {})
+        .await;
+    assert!(
+        matches!(&end, RebootEnd::NotAsked(why) if why.contains("plain machine name")),
+        "{end:?}"
+    );
+    assert!(!dir.path().join("asked").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_demo_reboots_no_unreachable_host() {
+    let end = Backend::Demo(Demo::default())
+        .reboot(&request("triton"), &CancellationToken::new(), &|_| {})
+        .await;
+    assert!(matches!(end, RebootEnd::NotAsked(_)), "{end:?}");
+}
+
+/// A panic once the reboot is under way: the row must not read as if nothing had happened.
+#[tokio::test]
+async fn a_panic_during_a_reboot_says_it_may_be_rebooting() {
+    let w = world_with(Demo {
+        fault: Some(Fault::Reboot),
+        ..Demo::default()
+    })
+    .await;
+    let machine = ask(&w.shell);
+    let end = ended(&w.shell).await;
+    assert_eq!(end.result, ActionResult::Failed, "{end:?}");
+    let row = row(&w.db, w.fleet.path(), &machine).await;
+    assert!(row.detail.unwrap().contains("may be rebooting"), "{end:?}");
+    lock_is_free(w.dir.path()).await;
 }

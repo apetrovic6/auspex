@@ -320,7 +320,10 @@ fn question(model: &Model, confirm: &Confirm) -> String {
             machine, review, ..
         } => {
             if review.refusals.is_empty() {
-                format!("reboot {machine}? type {machine}, then Enter. Esc cancels")
+                format!(
+                    "reboot {machine}? Nothing is cordoned or drained. Type {machine}, then Enter. \
+                     Esc cancels"
+                )
             } else {
                 format!("{machine} will not be rebooted.")
             }
@@ -410,12 +413,15 @@ pub(super) fn request(model: &mut Model, kind: ActionKind) -> Command<Effect, Ev
     if model.roll_active() {
         return model.notice("an update of all machines is running");
     }
-    if model.lock_wait.is_some() {
-        return model.notice("an update is starting: ask again in a moment");
+    if let Some(wait) = &model.lock_wait {
+        let what = match wait {
+            roll::LockWait::Reboot { .. } => "a reboot",
+            _ => "an update",
+        };
+        return model.notice(format!("{what} is starting: ask again in a moment"));
     }
     if model.freeze.rechecking() {
-        return model
-            .notice("still checking which machines are frozen before an update; ask again");
+        return model.notice(model.freeze.rechecking_notice());
     }
     if let Some(a) = model.action.as_ref().filter(|a| a.active()) {
         let text = format!("{} of {} is already running", article(a.kind), a.machine);

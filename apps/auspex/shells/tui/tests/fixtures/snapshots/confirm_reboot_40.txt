@@ -5,15 +5,15 @@
 │ ↑    cypramundi      update pending  │
 │ ?    deimos          not installed   │
 ┌ confirm ─────────────────────────────┐
-│reboot luna? type luna, then Enter.   │
-│Esc cancels                           │
+│reboot luna? Nothing is cordoned or   │
+│drained. Type luna, then Enter. Esc   │
+│cancels                               │
 │                                      │
 │> lu▏                                 │
 │                                      │
 │Enter confirms the exact name; Esc    │
 │cancels                               │
 └──────────────────────────────────────┘
-│ ✓⚠   terra           in sync         │
 │ ✓    titan           in sync         │
 │ ✗    triton          unreachable     │
 │ !    vulcan          eval error      │

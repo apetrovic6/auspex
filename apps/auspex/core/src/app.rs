@@ -852,6 +852,9 @@ impl App for Auspex {
                 model.config = Some(config);
                 refresh(model)
             }
+            Event::Refresh if matches!(model.lock_wait, Some(roll::LockWait::Reboot { .. })) => {
+                model.notice("a reboot is starting: refresh when it has started")
+            }
             Event::Refresh if model.roll_active() || model.lock_wait.is_some() => {
                 model.notice("an update of all machines is running: refresh when it has ended")
             }

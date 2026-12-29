@@ -471,6 +471,9 @@ pub enum Fault {
     /// Reading the freeze file (an update of all reads it only at the last look before each
     /// update): the update must be refused, not let through.
     FreezeGate,
+    /// The reboot call: the script may have been sent, and the row must not read as if nothing
+    /// had happened.
+    Reboot,
 }
 
 /// The script. `Demo::default()` is what `--demo` runs; the fields exist for the shell's
@@ -781,6 +784,10 @@ impl Demo {
             "demo: nothing is run; the reboot of {} is scripted",
             op.machine
         ));
+        assert!(
+            self.fault != Some(Fault::Reboot),
+            "fault injected by a test: the reboot panics"
+        );
         if script(&op.machine).is_some_and(|s| matches!(s.probe, Probe::Unreachable(_))) {
             return RebootEnd::NotAsked(
                 "ssh: connect to host 192.168.1.20 port 22: Connection timed out".to_owned(),
@@ -789,7 +796,7 @@ impl Demo {
         if after(400, cancel).await.is_err() {
             return RebootEnd::Cancelled(Asked::No);
         }
-        say("the machine has been asked to reboot");
+        say("the reboot was asked for");
         if after(1200, cancel).await.is_err() {
             return RebootEnd::Cancelled(Asked::Yes);
         }
