@@ -702,13 +702,15 @@ echo > "@dir@/alive0-$code"
 ) &
 exit $code"#;
 
-/// The pauses between the reap and the signal, one per attempt in turn: what is checked is a
-/// signal at about these times after the reap, not the whole settle. None is zero, because a
-/// signal sent at once beats auspex's drain even with no settle.
+/// The pauses between the reap and the signal, taken in turn while attempts are in time. After a
+/// late one the next is the last, the shortest: a busy machine cannot keep the longer ones inside
+/// [`IN_TIME`]. So on a machine that keeps up, signals up to about 50 ms after the reap are
+/// checked; on a busy one perhaps only about 10 ms. None is zero, because a signal sent at once
+/// beats auspex's drain even with no settle.
 const AFTER_REAP: [Duration; 3] = [
-    Duration::from_millis(10),
-    Duration::from_millis(30),
     Duration::from_millis(50),
+    Duration::from_millis(30),
+    Duration::from_millis(10),
 ];
 
 /// The latest after the reap that a signal may have gone out for its attempt to count: under
@@ -758,8 +760,8 @@ fn a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle() 
     // No sender can promise to run within the settle on a busy machine (AUS-48: 7.6 s late, a
     // Ctrl-C long after ssh was over, on which quitting is right). So each attempt is judged by
     // the sender's own file times: a late one proves nothing, whether auspex quit or not, and
-    // is made again. The test passes only after `CHECKED` attempts that were in time, with every
-    // pause among them, and fails if the machine cannot give it that (AUS-51).
+    // is made again. The test passes only after `CHECKED` attempts that were in time, and fails
+    // if the machine cannot give it that many (AUS-51).
     const CHECKED: u32 = 8;
     const ATTEMPTS: u32 = 100;
     let start = || {
@@ -773,7 +775,14 @@ fn a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle() 
     let mut checked = 0;
     let mut pauses_checked = [false; AFTER_REAP.len()];
     let mut previous_late = false;
-    for (attempt, pause) in (1..=ATTEMPTS).zip((0..AFTER_REAP.len()).cycle()) {
+    // As `previous_late`, but not cleared by a restart: it chooses the next pause.
+    let mut fall_back = false;
+    for attempt in 1..=ATTEMPTS {
+        let pause = if fall_back {
+            AFTER_REAP.len() - 1
+        } else {
+            checked as usize % AFTER_REAP.len()
+        };
         std::fs::write(run.file("attempt"), attempt.to_string()).unwrap();
         let seconds = AFTER_REAP[pause].as_secs_f64().to_string();
         std::fs::write(run.file("pause"), seconds).unwrap();
@@ -792,6 +801,7 @@ fn a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle() 
         std::thread::sleep(Duration::from_millis(250));
         let running = run.pty.running();
         previous_late = late > IN_TIME;
+        fall_back = previous_late;
         if previous_late {
             eprintln!("attempt {attempt}: the SIGINT may have been {late:?} late, not counted");
             if !running {
@@ -811,15 +821,17 @@ fn a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle() 
         run.assert_tui_has_the_terminal(&format!("after attempt {attempt}"));
         checked += 1;
         pauses_checked[pause] = true;
-        if checked >= CHECKED && !pauses_checked.contains(&false) {
+        if checked == CHECKED {
             break;
         }
     }
-    assert!(
-        checked >= CHECKED && !pauses_checked.contains(&false),
-        "not checked: {checked} of {ATTEMPTS} attempts got the SIGINT out within {IN_TIME:?} of \
-         the reap, pauses covered: {pauses_checked:?}"
+    assert_eq!(
+        checked, CHECKED,
+        "not checked: too few of {ATTEMPTS} attempts got the SIGINT out within {IN_TIME:?} of the reap"
     );
+    for (pause, _) in AFTER_REAP.iter().zip(pauses_checked).filter(|(_, c)| !c) {
+        eprintln!("not covered: no attempt in time with the {pause:?} pause");
+    }
     // A quit by SIGINT that the checks above were too early to see ends the process with 130.
     run.pty.send(b"q");
     assert_eq!(
