@@ -172,6 +172,9 @@ const STATES: [State; 10] = [
     State::JournalSentence,
 ];
 
+/// Escape sequences and control characters, as a journal could carry them.
+const CONTROLS: &str = "a\u{1b}[31mred\u{1b}]0;title\u{7}b\rc\td\u{8}\u{0}\u{7f}\u{9b}2J\ne";
+
 /// The journal view over text that no sanitiser has seen.
 fn journal(state: State) -> Option<JournalView> {
     let long = long_word();
@@ -185,16 +188,19 @@ fn journal(state: State) -> Option<JournalView> {
                         format!("{}{n} {n} {n}", " ".repeat(60)),
                     ]
                 })
+                .chain([CONTROLS.to_owned(), format!("    {CONTROLS}")])
                 .collect(),
             cut: true,
             partial: true,
         }),
-        State::JournalSentence => JournalState::Failed(format!("{} {long}", NASTY.join("\n"))),
+        State::JournalSentence => {
+            JournalState::Failed(format!("{CONTROLS} {} {long}", NASTY.join("\n")))
+        }
         _ => return None,
     };
     Some(JournalView {
-        machine: NASTY[0].to_owned(),
-        unit: Some(long_word()),
+        machine: format!("{}{CONTROLS}", NASTY[0]),
+        unit: Some(format!("{CONTROLS}{}", long_word())),
         position: Some((1, 2)),
         state,
     })
@@ -368,4 +374,55 @@ async fn a_long_detail_value_is_cut_to_the_cap() {
     );
     assert!(zs > 1000, "the start of it is still shown: {zs}");
     assert!(frame.contains("z…"), "and it says it was cut");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_control_character_of_a_journal_is_drawn() {
+    let shell = settled_demo().await;
+    let view = shell.view();
+    let km = Keymap::defaults();
+    for state in [
+        State::Journal,
+        State::JournalScrolled,
+        State::JournalSentence,
+    ] {
+        for (w, h) in [(40, 20), (120, 40), (200, 60)] {
+            let (mut ui, _) = ui_for(state);
+            let mut v = view.clone();
+            v.journal = journal(state);
+            let frame = render(&v, &mut ui, &km, &[], w, h);
+            let drawn: Vec<char> = frame
+                .chars()
+                .filter(|c| c.is_control() && *c != '\n')
+                .collect();
+            assert!(drawn.is_empty(), "{state:?} {w}x{h}: {drawn:?}");
+        }
+    }
+}
+
+/// At 40 columns, with too little height for one badge a row, every label is still whole and
+/// none has fallen off the bottom.
+#[tokio::test(start_paused = true)]
+async fn the_help_legend_cuts_no_label_at_40_columns() {
+    let shell = settled_demo().await;
+    let mut ui = Ui::default();
+    let km = Keymap::defaults();
+    let mut view = shell.view();
+    view.help_open = true;
+    let help = render(&view, &mut ui, &km, &[], 40, 38);
+    for label in [
+        "checking",
+        "evaluating",
+        "in sync",
+        "update pending",
+        "cached",
+        "failed units / alerts",
+        "reboot needed",
+        "not installed",
+        "unreachable",
+        "eval error",
+        "frozen",
+    ] {
+        assert!(help.contains(label), "{label}: {help}");
+    }
 }

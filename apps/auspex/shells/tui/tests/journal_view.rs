@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use auspex_core::{JournalState, ViewModel};
+use auspex_core::{JournalState, Mode, ViewModel};
 use auspex_domain::journal::{JOURNAL_LINES, Journal};
 use auspex_tui::keymap::{Key, Keymap};
 use auspex_tui::shell::Shell;
@@ -56,6 +56,11 @@ async fn esc_closes_and_other_keys_do_nothing_behind_it() {
     type_keys(&shell, &mut ui, &km, "/cerberus\nJ");
     let selected = shell.view().selected;
     type_keys(&shell, &mut ui, &km, "jfdRr:");
+    // Nor do the act-mode keys, the one that turns it on included.
+    type_keys(&shell, &mut ui, &km, "uUbsAXy");
+    let view = shell.view();
+    assert_eq!(view.mode, Mode::Observe);
+    assert!(view.confirm.is_none() && view.action.is_none());
     assert_eq!(shell.view().selected, selected);
     assert!(shell.view().journal.is_some());
     assert!(!ui.input.diff_open && !ui.input.runners_open && ui.input.prompt.is_none());

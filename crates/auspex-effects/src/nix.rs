@@ -1114,7 +1114,7 @@ pub async fn evaluate(
     };
     collect.explain_untracked(cancel).await?;
     drop(list);
-    let error = error.map(|what| match reason(&lossy(&err.buf)) {
+    let error = error.map(|what| match reason(&lossy(err.bytes())) {
         Some(r) => format!("{what}: {r}"),
         None => what,
     });

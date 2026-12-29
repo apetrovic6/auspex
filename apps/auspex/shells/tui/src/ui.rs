@@ -1044,6 +1044,12 @@ pub fn help_lines(keymap: &Keymap) -> Vec<(String, String)> {
     out
 }
 
+/// How wide the help overlay is, where the terminal allows it.
+const HELP_CELLS: u16 = 56;
+
+/// The cells a badge's label gets in the help legend, where there is room.
+const LEGEND_CELLS: usize = 24;
+
 const LEGEND: [Badge; 11] = [
     Badge::Checking,
     Badge::Evaluating,
@@ -1088,18 +1094,37 @@ fn draw_help(frame: &mut Frame, area: Rect, ctx: &Context<'_>) {
     } else {
         2
     };
-    for row in LEGEND.chunks(per_row) {
-        let mut spans = Vec::new();
-        for b in row {
-            let glyph = b.glyph().unwrap_or(SPINNER[0]);
-            spans.push(Span::styled(glyph, theme.badge(*b)));
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(fit(b.label(), 24), theme.style(Role::Text)));
+    // Two a row also needs the width for it. In a narrow pane each takes what its label needs,
+    // and a pair too long for one row takes two: no label is cut in the middle.
+    let inner_cells = usize::from(centred(area, HELP_CELLS, 3).width.saturating_sub(2));
+    let wide = inner_cells >= 2 * (2 + LEGEND_CELLS);
+    for pair in LEGEND.chunks(per_row) {
+        // A glyph, a space and the label each, and two cells between them.
+        let needed: usize = pair.iter().map(|b| 2 + b.label().width()).sum::<usize>() + 2;
+        let tight = !wide && pair.len() > 1;
+        let per_line = if tight && needed > inner_cells {
+            1
+        } else {
+            pair.len()
+        };
+        for row in pair.chunks(per_line) {
+            let mut spans = Vec::new();
+            for b in row {
+                let glyph = b.glyph().unwrap_or(SPINNER[0]);
+                let cells = if tight && row.len() > 1 {
+                    b.label().width() + 2
+                } else {
+                    LEGEND_CELLS
+                };
+                spans.push(Span::styled(glyph, theme.badge(*b)));
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(fit(b.label(), cells), theme.style(Role::Text)));
+            }
+            lines.push(Line::from(spans));
         }
-        lines.push(Line::from(spans));
     }
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let rect = centred(area, 56, height);
+    let rect = centred(area, HELP_CELLS, height);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .title(Span::styled(" help ", theme.style(Role::Title)))
