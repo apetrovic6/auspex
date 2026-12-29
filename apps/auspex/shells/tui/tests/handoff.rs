@@ -672,52 +672,47 @@ fn a_sigint_that_reaches_auspex_as_ssh_ends_does_not_quit_it() {
     );
 }
 
-/// The fake login of the test below: it exits at once with the attempt's number, and leaves
-/// behind a child that sends auspex a `SIGINT` as soon as auspex has **reaped** it.
+/// The fake login of the test below: it exits with the attempt's number and leaves behind a
+/// child that sends auspex a `SIGINT` the pause in `pause` after auspex has **reaped** it.
 ///
-/// Who can tell that ssh is gone: `kill -0` on its pid succeeds while ssh runs and while it is
-/// a zombie (auspex has not noticed yet: a `SIGINT` sent then is already there when auspex looks,
-/// which is the other test's order) and fails once it is reaped, on Linux and macOS alike. The
-/// child is not ssh's parent, so it cannot wait for it, and `/proc` is Linux only. The pid
-/// cannot plausibly be reused in the microseconds between two looks, and if it were, the child
-/// would look longer and the attempt would be thrown away as late.
+/// `kill -0` on ssh's pid succeeds while ssh is a zombie (a `SIGINT` sent then is already there
+/// when auspex looks, which is the other test's order) and fails once it is reaped, on Linux and
+/// macOS alike. A reused pid would only make the signal late.
 ///
-/// The child also leaves what the test needs to tell whether the signal was in time: it rewrites
-/// one of two files before each look, in turn, so the file named in `seen-N` was written before a
-/// look that still found ssh, hence before the reap; `sent-N` is written after the signal. The
-/// time between the two files is an upper bound on how long after the reap the signal went out.
-fn interrupts_auspex_once_reaped() -> String {
-    let pause = if AFTER_REAP.is_zero() {
-        String::new()
-    } else {
-        format!("@sleep@ {}", AFTER_REAP.as_secs_f64())
-    };
-    format!(
-        r#"code=$(cat '@dir@/attempt')
+/// The child ignores `SIGHUP`: a late signal quits auspex, the session leader, and the hangup
+/// would kill the child before it had written what the test waits for.
+///
+/// Before each look it rewrites one of two files, in turn, so the one named in `seen-N` is older
+/// than the reap; `sent-N` is written after the signal. The time between them is an upper bound
+/// on how long after the reap the signal went out.
+const INTERRUPTS_AUSPEX_ONCE_REAPED: &str = r#"code=$(cat '@dir@/attempt')
+pause=$(cat '@dir@/pause')
 parent=$PPID
 echo > "@dir@/alive0-$code"
 (
+  trap '' HUP
   seen=0 next=1
   while echo > "@dir@/alive$next-$code"; kill -0 $$ 2>/dev/null; do
     seen=$next next=$((3 - next))
   done
-  {pause}
+  @sleep@ $pause
   kill -INT $parent
   echo > "@dir@/sent-$code"
   echo $seen > "@dir@/seen-$code"
 ) &
-exit $code"#
-    )
-}
+exit $code"#;
 
-/// Between the reap and the signal. Not zero: auspex's drain is at least a timer tick after the
-/// reap even with no settle at all, and a signal sent at once beats it, so the test would pass
-/// with `SIGNAL_SETTLE` zero. Well inside [`IN_TIME`], which is what counts.
-const AFTER_REAP: Duration = Duration::from_millis(10);
+/// The pauses between the reap and the signal, one per attempt in turn: what is checked is a
+/// signal at about these times after the reap, not the whole settle. None is zero, because a
+/// signal sent at once beats auspex's drain even with no settle.
+const AFTER_REAP: [Duration; 3] = [
+    Duration::from_millis(10),
+    Duration::from_millis(30),
+    Duration::from_millis(50),
+];
 
-/// The latest after the reap that a signal may have gone out for its attempt to count. Under
-/// `SIGNAL_SETTLE` (100 ms) by more than the coarseness of file times, and deliberately not
-/// derived from it: the test must still have a window to check when the settle is broken.
+/// The latest after the reap that a signal may have gone out for its attempt to count: under
+/// `SIGNAL_SETTLE` (100 ms) by more than the coarseness of file times.
 const IN_TIME: Duration = Duration::from_millis(80);
 
 /// How long after the reap, at most, the signal of `attempt` was sent.
@@ -734,7 +729,21 @@ fn lateness(run: &Run, attempt: u32) -> Duration {
     let alive = run.read(&format!("seen-{attempt}"));
     written(format!("sent-{attempt}"))
         .duration_since(written(format!("alive{}-{attempt}", alive.trim())))
-        .unwrap_or_default()
+        // A clock that stepped back says nothing: count it as late.
+        .unwrap_or(Duration::MAX)
+}
+
+/// Waits until `notice` is on the screen or auspex is gone.
+fn wait_for_notice_or_exit(run: &mut Run, notice: &str) {
+    let start = std::time::Instant::now();
+    while !run.pty.text().contains(notice) && run.pty.running() {
+        assert!(
+            start.elapsed() < common::pty::WAIT,
+            "no {notice:?}:\n{}",
+            run.pty.text()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -744,19 +753,17 @@ fn a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle() 
     // drained. That is what `SIGNAL_SETTLE` is for (the product waits that long after ssh ends,
     // and then forgets the SIGINTs it has); without it the signal reaches the loop and quits
     // auspex. So ssh's background child sends auspex the SIGINT once ssh has been reaped (see
-    // `interrupts_auspex_once_reaped`).
+    // `INTERRUPTS_AUSPEX_ONCE_REAPED`).
     //
     // No sender can promise to run within the settle on a busy machine (AUS-48: 7.6 s late, a
     // Ctrl-C long after ssh was over, on which quitting is right). So each attempt is judged by
     // the sender's own file times: a late one proves nothing, whether auspex quit or not, and
-    // is made again. The test passes only after `CHECKED` attempts that were in time, and fails
-    // if the machine cannot give it that many (AUS-51).
-    // (`SIGNAL_SETTLE` is 100 ms; with it 0, this fails in the first attempt that is in time.)
+    // is made again. The test passes only after `CHECKED` attempts that were in time, with every
+    // pause among them, and fails if the machine cannot give it that (AUS-51).
     const CHECKED: u32 = 8;
     const ATTEMPTS: u32 = 100;
-    let session = interrupts_auspex_once_reaped();
     let start = || {
-        let mut run = Run::start("", INVENTORY, &session)?;
+        let mut run = Run::start("", INVENTORY, INTERRUPTS_AUSPEX_ONCE_REAPED)?;
         run.act();
         Some(run)
     };
@@ -764,28 +771,35 @@ fn a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle() 
         return;
     };
     let mut checked = 0;
-    for attempt in 1..=ATTEMPTS {
+    let mut pauses_checked = [false; AFTER_REAP.len()];
+    let mut previous_late = false;
+    for (attempt, pause) in (1..=ATTEMPTS).zip((0..AFTER_REAP.len()).cycle()) {
         std::fs::write(run.file("attempt"), attempt.to_string()).unwrap();
+        let seconds = AFTER_REAP[pause].as_secs_f64().to_string();
+        std::fs::write(run.file("pause"), seconds).unwrap();
         run.pty.send(b"s");
-        let notice = format!("ssh to luna exited (code {attempt})");
-        let shown = std::time::Instant::now();
-        while !run.pty.text().contains(&notice) && run.pty.running() {
-            assert!(
-                shown.elapsed() < common::pty::WAIT,
-                "attempt {attempt}: no {notice:?}:\n{}",
-                run.pty.text()
-            );
-            std::thread::sleep(Duration::from_millis(20));
+        wait_for_notice_or_exit(&mut run, &format!("ssh to luna exited (code {attempt})"));
+        // The last attempt's late signal can quit auspex only now, before this `s` is read.
+        if previous_late && !run.pty.running() && !run.file(&format!("alive0-{attempt}")).exists() {
+            assert_eq!(run.pty.wait_exit().code(), Some(130), "attempt {attempt}");
+            let Some(again) = start() else { return };
+            run = again;
+            previous_late = false;
+            continue;
         }
         let late = lateness(&run, attempt);
         // Let a signal that the settle missed be read, and then the next `s` is a fresh session.
         std::thread::sleep(Duration::from_millis(250));
         let running = run.pty.running();
-        if late > IN_TIME {
+        previous_late = late > IN_TIME;
+        if previous_late {
             eprintln!("attempt {attempt}: the SIGINT may have been {late:?} late, not counted");
             if !running {
+                // Quit by the signal, and by nothing else.
+                assert_eq!(run.pty.wait_exit().code(), Some(130), "attempt {attempt}");
                 let Some(again) = start() else { return };
                 run = again;
+                previous_late = false;
             }
             continue;
         }
@@ -796,13 +810,15 @@ fn a_sigint_just_after_auspex_has_seen_ssh_end_is_forgotten_within_the_settle() 
         );
         run.assert_tui_has_the_terminal(&format!("after attempt {attempt}"));
         checked += 1;
-        if checked == CHECKED {
+        pauses_checked[pause] = true;
+        if checked >= CHECKED && !pauses_checked.contains(&false) {
             break;
         }
     }
-    assert_eq!(
-        checked, CHECKED,
-        "not checked: too few of {ATTEMPTS} attempts got the SIGINT out within {IN_TIME:?} of the reap"
+    assert!(
+        checked >= CHECKED && !pauses_checked.contains(&false),
+        "not checked: {checked} of {ATTEMPTS} attempts got the SIGINT out within {IN_TIME:?} of \
+         the reap, pauses covered: {pauses_checked:?}"
     );
     // A quit by SIGINT that the checks above were too early to see ends the process with 130.
     run.pty.send(b"q");
@@ -928,7 +944,8 @@ fn keys_typed_to_an_ssh_that_never_read_them_are_not_read_by_auspex_afterwards()
         count(&raw[from..], b"q\r\n") > 0
     });
     std::fs::write(run.file("ssh.go"), "").unwrap();
-    run.pty.wait_for_text("ssh to luna exited (code 4)");
+    // Not `wait_for_text`: an auspex that read the `q` shows no notice, and is to fail at once.
+    wait_for_notice_or_exit(&mut run, "ssh to luna exited (code 4)");
     std::thread::sleep(Duration::from_millis(600));
     assert!(
         run.pty.running(),
