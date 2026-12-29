@@ -155,6 +155,10 @@ impl FreezeView {
 
 /// Where a refresh is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four separate facts about one refresh, not the states of one thing"
+)]
 pub struct RefreshView {
     /// The current refresh. The shell needs it for [`Event::DeadlinePassed`](crate::Event::DeadlinePassed).
     pub generation: Generation,
@@ -174,6 +178,10 @@ pub struct RefreshView {
     /// the forge says, or why not) is [`FleetReport::fleet_ci`], the same value `--json` prints;
     /// while this is `true` it is an `unknown` that says it is still being checked.
     pub ci_checking: bool,
+    /// A count of the commits touching a machine's files is out. **Not part of `settled`**:
+    /// the fleet is settled without it. A headless run waits for it too, since it costs no
+    /// evaluation there and its answer is in the report.
+    pub files_pending: bool,
 }
 
 /// The stage of a refresh.

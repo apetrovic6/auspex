@@ -37,16 +37,16 @@ pub use app::{
 };
 pub use auspex_domain::report::{FleetError, FleetErrorKind};
 pub use config::{
-    AlertmanagerConfig, Config, DiffConfig, ForgeConfig, FreezeConfig, PrometheusConfig,
-    RollingConfig, RunnerForge, RunnersSetup, SavedFreezes,
+    AlertmanagerConfig, Config, DiffConfig, FilesConfig, ForgeConfig, FreezeConfig,
+    PrometheusConfig, RollingConfig, RunnerForge, RunnersSetup, SavedFreezes,
 };
 pub use crux_core::Core;
 pub use effects::{
     ActionEnd, ActionKind, ActionRequest, ActionResult, AwaitAnswer, AwaitRequest, BehindAnswer,
-    BehindRequest, Effect, ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer,
-    ForgeStatusRequest, Generation, JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply,
-    KubeRequest, LogOp, LogRequest, PreflightAnswer, PreflightRequest, RequestId, RunnersRequest,
-    ShellEnd, ShellRequest,
+    BehindRequest, Effect, FilesAnswer, FilesRequest, ForgeHeadAnswer, ForgeHeadRequest,
+    ForgeStatusAnswer, ForgeStatusRequest, Generation, JournalAnswer, JournalRequest, KubeAnswer,
+    KubeOp, KubeReply, KubeRequest, LogOp, LogRequest, PreflightAnswer, PreflightRequest,
+    RequestId, RunnersRequest, ShellEnd, ShellRequest,
 };
 pub use view::{
     ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView, JournalState, JournalView,

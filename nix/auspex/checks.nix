@@ -76,6 +76,7 @@ let
       diff = 120;
     };
     diff.enabled = false;
+    behind.files = false;
     eval = {
       workers = 4;
       max_memory_mb = 4096;
@@ -376,6 +377,27 @@ let
         (evaluate {
           programs.auspex.settings.diff.enabled = value;
         }).config.programs.auspex.settings.diff.enabled;
+      rejected = value: !(builtins.tryEval (builtins.deepSeq (probe value) true)).success;
+    in
+    probe true == true
+    && probe false == false
+    && !type.check 1
+    && rejected 1
+    && !type.check "yes"
+    && rejected "yes";
+  # `behind.files` likewise: a boolean, and `false` (the opposite of the default) is what the
+  # fixture says.
+  behindFilesOK =
+    let
+      type = lib.foldl' (type: name: (type.getSubOptions [ ]).${name}.type) settingsType [
+        "behind"
+        "files"
+      ];
+      probe =
+        value:
+        (evaluate {
+          programs.auspex.settings.behind.files = value;
+        }).config.programs.auspex.settings.behind.files;
       rejected = value: !(builtins.tryEval (builtins.deepSeq (probe value) true)).success;
     in
     probe true == true
@@ -824,6 +846,7 @@ in
     ]
   );
   auspex-diff-types = check "diff-types" diffEnabledOK;
+  auspex-behind-types = check "behind-types" behindFilesOK;
   auspex-public-type = check "public-type" publicOK;
   auspex-rolling-empty-tag = compareToml "rolling-empty-tag" emptyTag {
     rolling = {

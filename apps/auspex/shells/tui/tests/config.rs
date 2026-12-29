@@ -1061,3 +1061,34 @@ fn a_unit_glob_that_is_an_option_is_refused_at_load() {
         assert_eq!(s.runners.unwrap().unit_glob, ok);
     }
 }
+
+/// `behind.files`: on unless the file says otherwise, and a headless run keeps the count (from
+/// a cached list) while it may run nix for nothing.
+#[test]
+fn behind_files_is_on_by_default_and_evaluates_in_the_tui_only() {
+    let (s, _) = config::parse("").unwrap();
+    assert!(s.behind.files);
+    let core = auspex_tui::app::core_config(&s, "/fleet".to_owned());
+    assert_eq!(core.files.map(|f| f.evaluate), Some(true));
+    for (mode, evaluate) in [
+        (auspex_tui::cli::Mode::Tui, true),
+        (auspex_tui::cli::Mode::Plain, false),
+        (auspex_tui::cli::Mode::Json, false),
+    ] {
+        let core = auspex_tui::app::for_mode(core.clone(), mode);
+        assert_eq!(core.files.map(|f| f.evaluate), Some(evaluate));
+    }
+    let (s, w) = config::parse("[behind]\nfiles = false\n").unwrap();
+    assert!(!s.behind.files && w.is_empty(), "{w:?}");
+    assert_eq!(
+        auspex_tui::app::core_config(&s, "/fleet".to_owned()).files,
+        None
+    );
+    assert!(
+        config::parse("[behind]\nfiles = 1\n")
+            .unwrap_err()
+            .contains("behind.files")
+    );
+    let (_, w) = config::parse("[behind]\nfile = true\n").unwrap();
+    assert!(w.iter().any(|w| w.contains("behind.file")), "{w:?}");
+}

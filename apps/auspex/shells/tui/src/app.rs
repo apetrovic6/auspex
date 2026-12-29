@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auspex_core::{
-    AlertmanagerConfig, Config, DiffConfig, Event, ForgeConfig, FreezeConfig, PrometheusConfig,
-    RunnerForge, RunnersSetup, SavedFreezes, SourceStatus,
+    AlertmanagerConfig, Config, DiffConfig, Event, FilesConfig, ForgeConfig, FreezeConfig,
+    PrometheusConfig, RunnerForge, RunnersSetup, SavedFreezes, SourceStatus,
 };
 use auspex_domain::runners::RunnersConfig;
 use auspex_effects::Termination;
@@ -123,6 +123,10 @@ pub fn core_config(settings: &Settings, flake: String) -> Config {
                 .collect(),
             saved: SavedFreezes::default(),
         },
+        files: settings
+            .behind
+            .files
+            .then_some(FilesConfig { evaluate: true }),
         diff: settings.diff.enabled.then_some(DiffConfig {
             timeout_seconds: settings.timeouts.diff,
         }),
@@ -157,6 +161,12 @@ pub fn core_config(settings: &Settings, flake: String) -> Config {
 #[must_use]
 pub fn for_mode(mut config: Config, mode: Mode) -> Config {
     config.allow_act &= mode == Mode::Tui;
+    // A headless run evaluates nothing for the files a machine imports.
+    if mode != Mode::Tui
+        && let Some(files) = &mut config.files
+    {
+        files.evaluate = false;
+    }
     config
 }
 
@@ -388,8 +398,12 @@ async fn headless(
     shell.send(Event::Start(config));
     // `refresh.settled` always becomes true: the deadline marks whatever is still pending,
     // and the previews, which it leaves running, have the core's backstop `timeouts.diff` later
-    // (so the worst case is `settle + diff`).
-    while !shell.view().refresh.settled {
+    // (so the worst case is `settle + diff`). The counts of commits touching files are not
+    // part of `settled`; here they are cached lists only, bounded by git's own timeouts.
+    while {
+        let refresh = shell.view().refresh;
+        !refresh.settled || refresh.files_pending
+    } {
         tokio::select! {
             () = shell.changed() => {}
             signal = term.recv() => {

@@ -11,13 +11,14 @@ use std::time::{Duration, SystemTime};
 
 use auspex_core::effects::{
     ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest, BehindRequest,
-    CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest, ForgeHeadAnswer,
-    ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, InventoryAnswer, InventoryRequest,
-    JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest,
+    CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest, FilesRequest,
+    ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, InventoryAnswer,
+    InventoryRequest, JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest,
     PendingClosureRequest, PreflightAnswer, PreflightRequest, ProbeRequest, PrometheusAnswer,
     PrometheusRequest, ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
 };
 use auspex_domain::behind::{BehindAnswer, BehindUnknown};
+use auspex_domain::files::{FilesAnswer, FilesUnknown};
 use auspex_domain::fleet::{ConnectTimeout, Target, is_plain_name};
 use auspex_domain::observe::ProbeOutcome;
 use auspex_domain::preflight::TreeState;
@@ -26,6 +27,7 @@ use auspex_domain::status::NarCache;
 use auspex_effects::cache::{self, CacheParams, GitParams};
 use auspex_effects::clan::{self, ClanLine, ClanLocator, ClanRun, ResolveParams, RunParams};
 use auspex_effects::closure::{self, PendingParams};
+use auspex_effects::files::{self, FilesParams};
 use auspex_effects::forge::{self, Token};
 use auspex_effects::http::HttpClient;
 use auspex_effects::kube::{self, KubeParams};
@@ -206,6 +208,22 @@ impl Backend {
         match self {
             Self::Real(r) => r.commits_behind(op, cancel).await,
             Self::Demo(d) => d.commits_behind(op, cancel).await,
+        }
+    }
+
+    /// `Effect::Files`: how many of the commits a machine is behind touch its files.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn commits_touching_files(
+        &self,
+        op: &FilesRequest,
+        cancel: &CancellationToken,
+    ) -> Result<FilesAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.commits_touching_files(op, cancel).await,
+            Self::Demo(d) => d.commits_touching_files(op, cancel).await,
         }
     }
 
@@ -538,6 +556,7 @@ pub struct Real {
     nix: OsString,
     nix_store: OsString,
     nix_eval_jobs: OsString,
+    nix_instantiate: OsString,
     git: OsString,
     control_dir: Result<ControlDir, String>,
     connect_timeout: ConnectTimeout,
@@ -605,6 +624,10 @@ impl Real {
             nix: program("AUSPEX_NIX", OsString::from(nix::DEFAULT_NIX)),
             nix_store: program("AUSPEX_NIX_STORE", OsString::from(nix::DEFAULT_NIX_STORE)),
             nix_eval_jobs: program("AUSPEX_NIX_EVAL_JOBS", nix_eval_jobs()),
+            nix_instantiate: program(
+                "AUSPEX_NIX_INSTANTIATE",
+                OsString::from(files::DEFAULT_NIX_INSTANTIATE),
+            ),
             git: program("AUSPEX_GIT", OsString::from(cache::DEFAULT_GIT)),
             control_dir: ControlDir::prepare(&ControlDir::default_path()).map_err(|e| e.0),
             connect_timeout: ConnectTimeout::new(t.ssh_connect).unwrap_or(ConnectTimeout::DEFAULT),
@@ -694,6 +717,7 @@ impl Real {
             nix,
             nix_store: OsString::from(nix::DEFAULT_NIX_STORE),
             nix_eval_jobs: OsString::from(nix::DEFAULT_NIX_EVAL_JOBS),
+            nix_instantiate: OsString::from(files::DEFAULT_NIX_INSTANTIATE),
             git: OsString::from(cache::DEFAULT_GIT),
             control_dir: Err(off()),
             connect_timeout: ConnectTimeout::DEFAULT,
@@ -970,6 +994,34 @@ impl Real {
         git.program = &self.git;
         git.timeout = self.http_timeout;
         behind::commits_behind(&git, &flake, &op.commit, cancel).await
+    }
+
+    /// `Effect::Files`: the evaluation is bounded like the fleet's, each `git` command like a
+    /// `HEAD` read.
+    async fn commits_touching_files(
+        &self,
+        op: &FilesRequest,
+        cancel: &CancellationToken,
+    ) -> Result<FilesAnswer, Cancelled> {
+        let flake = match FlakeRef::new(&op.flake) {
+            Ok(f) => f,
+            Err(e) => {
+                let why = self.fleet_error(&op.flake, &e.0);
+                return Ok(Err(FilesUnknown::Git(why)));
+            }
+        };
+        let mut params = FilesParams::new();
+        params.program = &self.nix_instantiate;
+        params.timeout = self.eval_timeout;
+        params.git.program = &self.git;
+        params.git.timeout = self.http_timeout;
+        params.cache_dir = self.cache_dir.as_deref();
+        let machine = EvalMachine {
+            name: op.machine.clone(),
+            class: op.class,
+        };
+        files::commits_touching_files(&params, &flake, &machine, &op.commit, op.evaluate, cancel)
+            .await
     }
 
     /// `Effect::Runners`: the runners and the queue of one forge entry, with its token.

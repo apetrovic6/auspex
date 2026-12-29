@@ -133,6 +133,7 @@ pub fn describe(
     revision: Option<&str>,
     counts: Option<&CommitsBehind>,
     unknown: Option<&str>,
+    files: Option<&str>,
 ) -> Option<String> {
     let commits = |n: u64| if n == 1 { "commit" } else { "commits" };
     let mut text = match (counts, unknown) {
@@ -149,6 +150,11 @@ pub fn describe(
         (None, Some(why)) => format!("unknown: {}", sanitize_line(why)),
         (None, None) => return None,
     };
+    // [`crate::files::describe`]'s words, about the same commits.
+    if let Some(files) = files {
+        text.push_str("; ");
+        text.push_str(files);
+    }
     if counts.is_some_and(|c| c.dirty)
         || revision
             .and_then(DeployedCommit::parse)
@@ -249,7 +255,7 @@ mod tests {
             not_in_head,
             dirty: false,
         };
-        let say = |counts: CommitsBehind| describe(Some(ID), Some(&counts), None).unwrap();
+        let say = |counts: CommitsBehind| describe(Some(ID), Some(&counts), None, None).unwrap();
         assert_eq!(say(c(0, 0)), "up to date with HEAD");
         assert_eq!(say(c(1, 0)), "1 commit behind HEAD");
         assert_eq!(say(c(3, 0)), "3 commits behind HEAD");
@@ -262,21 +268,32 @@ mod tests {
             "diverged: 0 commits behind HEAD, 1 not in HEAD"
         );
         assert_eq!(
-            describe(None, None, Some("why\u{1b}[2J")).unwrap(),
+            describe(None, None, Some("why\u{1b}[2J"), None).unwrap(),
             "unknown: why"
         );
-        assert_eq!(describe(Some(ID), None, None), None);
+        assert_eq!(describe(Some(ID), None, None, None), None);
+        assert_eq!(
+            describe(
+                Some(&format!("{ID}-dirty")),
+                Some(&c(3, 0)),
+                None,
+                Some("x")
+            )
+            .unwrap(),
+            "3 commits behind HEAD; x; deployed with uncommitted changes"
+        );
         // Dirty is said with a count, and without one.
         let dirty = format!("{ID}-dirty");
         for text in [
-            describe(Some(&dirty), Some(&c(0, 0)), None),
-            describe(Some(&dirty), None, Some("why")),
+            describe(Some(&dirty), Some(&c(0, 0)), None, None),
+            describe(Some(&dirty), None, Some("why"), None),
             describe(
                 None,
                 Some(&CommitsBehind {
                     dirty: true,
                     ..c(2, 0)
                 }),
+                None,
                 None,
             ),
         ] {

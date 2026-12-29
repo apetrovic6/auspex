@@ -12,13 +12,13 @@
 │ ✗⚠   mars                 unreachable              ││systemd   running                                               │
 │ ✓    mechanicus-forge-wo… in sync                  ││failed    none                                                  │
 │ ✓    phobos               in sync                  ││alerts    none                                                  │
-│ ↑◆   sol                  update pending           ││revision  6a2f1c0e9d8b · 3 commits behind HEAD                  │
-│ ✓⚠   terra                in sync                  ││uptime    14d 0h (prometheus)                                   │
-│ ✓    titan                in sync                  ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
-│ ✗    triton               unreachable              ││          (prometheus)                                          │
-│ !    vulcan               eval error               ││load      0.40 0.35 0.30 (prometheus)                           │
+│ ↑◆   sol                  update pending           ││revision  6a2f1c0e9d8b · 3 commits behind HEAD; 1 touches files │
+│ ✓⚠   terra                in sync                  ││          this machine imports                                  │
+│ ✓    titan                in sync                  ││uptime    14d 0h (prometheus)                                   │
+│ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│ !    vulcan               eval error               ││          (prometheus)                                          │
+│                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
-│                                                    ││diff      linux 6.12.38 → 6.12.41, +3 −2 ~12                    │
 └────────────────────────────────────────────────────┘└ … more ────────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

@@ -538,6 +538,9 @@ url = "http://alertmanager.example:9093"
 [diff]
 enabled = true      # false: never query a closure; package_diff stays null
 
+[behind]
+files = true        # false: no count of the commits that touch a machine's files (see Commits behind)
+
 [machines.alfrost]
 public = true       # updating it asks for its name to be typed, not y (default false)
 [machines.luna]
@@ -873,6 +876,31 @@ you have not pulled are not counted. Replace refs and grafts are ignored: the hi
 the one that was committed. For a plain path to a nested flake, every commit of the repository
 counts. A machine deployed from a dirty tree is counted from the commit it was built on, and the
 panel says it was deployed with uncommitted changes. The count never changes a machine's status.
+
+### Commits that touch a machine's files
+
+Beside "12 commits behind HEAD", "4 touch files this machine imports": how many of those commits
+change a file the machine's configuration is made of. It is measured: `nix-instantiate -v`
+names every Nix file it evaluates, and the ones under the fleet's own source are the machine's.
+`--json` has `commits_touching_files` and, when that is `null`, `commits_touching_files_unknown`.
+
+**What the number covers: imported Nix files, and `flake.lock`** (a new input changes every
+machine). Files that are only read as data (`readFile`, `readDir`, `fromJSON`, copied sources,
+such as a secret or a config file a module installs) are not named by nix, so **a commit
+outside the number can matter too**. The list is that of the current checkout: a file deleted
+since the deployed commit is not in it, so a commit that only deletes files does not count (the
+commit that removed the import does). A rename counts by its new name. An ordinary merge does
+not count; a merge with a change that differs from every parent does. Commits are read from
+`<deployed>..HEAD`, so for a diverged deployment only `HEAD`'s side is counted.
+
+It costs one more evaluation per machine, so it is asked only for a machine that is behind and
+evaluated, after the scan has settled, one machine at a time, at the lowest CPU priority
+(`nice 19`), and a refresh, an action or a quit cancels it. The list is cached beside the
+evaluation under the same key, so an unchanged checkout pays once. `--plain` and `--json` start
+no evaluation: they use a cached list, or say "not computed". Unknown is never 0: among the
+reasons, a nix that does not print the files it evaluates (the message is not a stable
+interface), a failed or timed-out evaluation (`timeouts.eval`), a worktree that changed during
+it, or a history too large to read (16 MiB of names). `behind.files = false` turns it off.
 
 At most 4 counts run at once, apart from the slots of probes and cache lookups. A count still out
 at `timeouts.settle` is unknown for that machine and does not make the scan timed out. On Linux

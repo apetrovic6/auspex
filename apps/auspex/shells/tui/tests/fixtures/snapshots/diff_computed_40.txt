@@ -20,7 +20,8 @@
 │failed    none                        │
 │alerts    none                        │
 │revision  6a2f1c0e9d8b · 3 commits    │
-│          behind HEAD                 │
+│          behind HEAD; 1 touches files│
+│          this machine imports        │
 │uptime    14d 0h (prometheus)         │
 │disk      93.5 GiB of 233.7 GiB used, │
 │          128.3 GiB free (prometheus) │
@@ -31,7 +32,6 @@
 │          −2 ~12                      │
 │critical  linux 6.12.38 → 6.12.41,    │
 │          systemd 256.10 → 257.2,…    │
-│                                      │
 │                                      │
 │                                      │
 │                                      │

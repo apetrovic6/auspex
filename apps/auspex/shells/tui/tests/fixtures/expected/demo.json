@@ -30,6 +30,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -87,6 +89,8 @@
       "deployed_revision": "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40",
       "commits_behind": null,
       "commits_behind_unknown": "the deployed commit is not in this checkout (a pull may help)",
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -150,6 +154,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "degraded",
       "failed_units": [
         "forgejo-runner.service"
@@ -245,6 +251,8 @@
         "dirty": true
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": 4,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -302,6 +310,8 @@
       "deployed_revision": null,
       "commits_behind": null,
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -364,6 +374,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -440,6 +452,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -499,6 +513,8 @@
       "deployed_revision": null,
       "commits_behind": null,
       "commits_behind_unknown": "no revision set: import auspex's configurationRevision module",
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": [],
@@ -561,6 +577,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -964,6 +982,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": 1,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1025,6 +1045,8 @@
       "deployed_revision": null,
       "commits_behind": null,
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": [
@@ -1069,6 +1091,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1131,6 +1155,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1225,6 +1251,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": 0,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1288,6 +1316,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [
@@ -1355,6 +1385,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],
@@ -1412,6 +1444,8 @@
       "deployed_revision": null,
       "commits_behind": null,
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": null,
       "failed_units": null,
       "alerts": [],
@@ -1448,6 +1482,8 @@
         "dirty": false
       },
       "commits_behind_unknown": null,
+      "commits_touching_files": null,
+      "commits_touching_files_unknown": null,
       "system_state": "running",
       "failed_units": [],
       "alerts": [],

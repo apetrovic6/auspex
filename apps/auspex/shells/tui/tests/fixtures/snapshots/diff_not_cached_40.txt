@@ -19,8 +19,10 @@
 │failed    none                        │
 │alerts    none                        │
 │revision  6a2f1c0e9d8b · 12 commits   │
-│          behind HEAD; deployed with  │
-│          uncommitted changes         │
+│          behind HEAD; 4 touch files  │
+│          this machine imports;       │
+│          deployed with uncommitted   │
+│          changes                     │
 │uptime    14d 0h (prometheus)         │
 │disk      93.5 GiB of 233.7 GiB used, │
 │          128.3 GiB free (prometheus) │
@@ -31,8 +33,6 @@
 │          does not have the pending   │
 │          closure, so there is no     │
 │          preview until it is built…  │
-│                                      │
-│                                      │
 │                                      │
 │                                      │
 └──────────────────────────────────────┘

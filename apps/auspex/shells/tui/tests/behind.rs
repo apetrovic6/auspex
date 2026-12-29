@@ -37,14 +37,17 @@ async fn the_revision_row_gives_each_answer() {
     };
     for (name, want) in [
         ("terra", "6a2f1c0e9d8b · up to date with HEAD"),
-        ("luna", "6a2f1c0e9d8b · 3 commits behind HEAD"),
+        (
+            "luna",
+            "6a2f1c0e9d8b · 3 commits behind HEAD; 1 touches files this machine imports",
+        ),
         (
             "sol",
-            "6a2f1c0e9d8b · diverged: 1 commit behind HEAD, 2 not in HEAD",
+            "6a2f1c0e9d8b · diverged: 1 commit behind HEAD, 2 not in HEAD; none touch files this machine imports",
         ),
         (
             "cypramundi",
-            "6a2f1c0e9d8b · 12 commits behind HEAD; deployed with uncommitted changes",
+            "6a2f1c0e9d8b · 12 commits behind HEAD; 4 touch files this machine imports; deployed with uncommitted changes",
         ),
         (
             "callisto",
@@ -60,6 +63,37 @@ async fn the_revision_row_gives_each_answer() {
     ] {
         assert_eq!(row(name), want, "{name}");
     }
+}
+
+/// Before anything is known about the count there is nothing after the id to say it was dirty.
+#[tokio::test(start_paused = true)]
+async fn a_dirty_revision_keeps_its_mark_when_nothing_is_said_about_it() {
+    let shell = settled_demo().await;
+    let view = shell.view();
+    let mut m = view
+        .report
+        .machines
+        .iter()
+        .find(|m| m.name == "cypramundi")
+        .unwrap()
+        .clone();
+    assert!(m.deployed_revision.as_deref().unwrap().ends_with("-dirty"));
+    m.commits_behind = None;
+    m.commits_behind_unknown = None;
+    let sources = PanelSources {
+        cache: true,
+        alerts: false,
+    };
+    let row = |m: &_| {
+        detail_lines(m, &view.freeze, sources, None, 60)
+            .into_iter()
+            .find(|(label, _)| *label == "revision")
+            .unwrap()
+            .1
+    };
+    assert_eq!(row(&m), "6a2f1c0e9d8b-dirty");
+    m.deployed_revision = Some("6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40".to_owned());
+    assert_eq!(row(&m), "6a2f1c0e9d8b");
 }
 
 /// Narrow, where the detail is a view of its own. At 120 columns the panel is in `diff_view.rs`'s

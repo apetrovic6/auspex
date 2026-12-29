@@ -390,6 +390,14 @@ impl Internal for auspex_domain::observe::ProbeOutcome {
     }
 }
 
+impl Internal for auspex_domain::files::FilesAnswer {
+    fn internal(why: &str) -> Self {
+        Err(auspex_domain::files::FilesUnknown::Evaluation(
+            internal_error(why),
+        ))
+    }
+}
+
 impl Internal for auspex_domain::behind::BehindAnswer {
     fn internal(why: &str) -> Self {
         Err(auspex_domain::behind::BehindUnknown::Git(internal_error(

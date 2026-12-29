@@ -164,7 +164,7 @@ impl Action {
 }
 
 impl Model {
-    fn action_active(&self) -> bool {
+    pub(super) fn action_active(&self) -> bool {
         self.action.as_ref().is_some_and(Action::active)
             || self.roll_active()
             || self.lock_wait.is_some()
@@ -1450,6 +1450,7 @@ pub(super) fn refresh_machine(model: &mut Model, name: &str) -> Vec<Command<Effe
         Pending::Probe(n)
         | Pending::Cache(n)
         | Pending::Behind(n)
+        | Pending::Files(n)
         | Pending::Deployed(n)
         | Pending::Update(n)
         | Pending::EvalOne(n) => n == name,
@@ -1465,6 +1466,7 @@ pub(super) fn refresh_machine(model: &mut Model, name: &str) -> Vec<Command<Effe
     row.cache = NarCache::NotApplicable;
     row.diff = super::DiffSlot::Idle;
     row.behind = None;
+    row.files = None;
     row.deployed_paths = None;
     if !fleet_eval_out {
         row.eval = None;

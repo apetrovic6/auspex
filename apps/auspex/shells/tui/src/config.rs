@@ -33,6 +33,8 @@ pub struct Settings {
     pub eval: EvalSettings,
     /// `[diff]`.
     pub diff: DiffSettings,
+    /// `[behind]`.
+    pub behind: BehindSettings,
     /// `[prometheus]`, or `None` when there is no `url` (then health comes from ssh).
     pub prometheus: Option<PrometheusSettings>,
     /// `alertmanager.url`, or `None` (then no alerts are asked for or shown).
@@ -101,6 +103,20 @@ pub struct DiffSettings {
 impl Default for DiffSettings {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+/// `[behind]`: how far behind `HEAD` a machine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BehindSettings {
+    /// `behind.files`: whether a machine that is behind also gets a count of the commits that
+    /// touch a file it imports, which costs one more evaluation.
+    pub files: bool,
+}
+
+impl Default for BehindSettings {
+    fn default() -> Self {
+        Self { files: true }
     }
 }
 
@@ -421,6 +437,15 @@ pub fn parse(text: &str) -> Result<(Settings, Vec<String>), String> {
                     let name = format!("diff.{k}");
                     match k.as_str() {
                         "enabled" => s.diff.enabled = w.boolean(v, &name)?,
+                        _ => w.unknown(&name),
+                    }
+                }
+            }
+            "behind" => {
+                for (k, v) in w.table(value, "behind")? {
+                    let name = format!("behind.{k}");
+                    match k.as_str() {
+                        "files" => s.behind.files = w.boolean(v, &name)?,
                         _ => w.unknown(&name),
                     }
                 }

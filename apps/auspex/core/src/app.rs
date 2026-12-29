@@ -33,6 +33,9 @@
 //!    of the fleet checkout it is ([`BehindRequest`]). No revision, or text that is not a commit
 //!    id, is answered by the core itself. The answer never changes a status.
 //!
+//! 7. Once the fleet has settled, one machine at a time, how many of those commits touch its
+//!    files ([`FilesRequest`](crate::effects::FilesRequest), `app/files.rs`).
+//!
 //! # Settling
 //!
 //! [`Model::fleet_settled`] is what headless mode waits for. It always becomes true: every
@@ -54,6 +57,7 @@
 //! settles even if an adapter task never answers. Headless worst case: `settle + diff`.
 
 mod act;
+mod files;
 mod freeze;
 mod journal;
 mod roll;
@@ -67,6 +71,7 @@ use auspex_domain::ci::{FleetCi, Plan, plan};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::diff::{DiffState, PackageDiff, diff_closures};
 use auspex_domain::eval::{EvalFailure, EvalOutcome};
+use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::{Machine, ResolveError, ResolvedTarget, resolve_target, shared_ips};
 use auspex_domain::observe::{Health, ProbeOutcome, PromSample, StorePath, merge_health};
 use auspex_domain::report::{
@@ -230,6 +235,15 @@ pub enum Event {
         id: RequestId,
         /// What it answered.
         answer: BehindAnswer,
+    },
+    /// [`FilesRequest`](crate::effects::FilesRequest) answered. Built by the core.
+    FilesAnswered {
+        /// The request's generation.
+        generation: Generation,
+        /// The request.
+        id: RequestId,
+        /// What it answered.
+        answer: FilesAnswer,
     },
     /// [`ForgeStatusRequest`] answered.
     ForgeStatusAnswered {
@@ -467,6 +481,9 @@ enum Pending {
     Cache(String),
     /// How far behind `HEAD` this machine's deployed commit is.
     Behind(String),
+    /// How many of those commits touch this machine's files. Beside the scan: it holds
+    /// nothing unsettled and no deadline of the scan's cancels it.
+    Files(String),
     /// Address resolution for exactly these machines: its answer may update no others, so
     /// an adapter answering for a name it was not asked about can neither invent a
     /// collision nor overwrite an IP-literal target's known address.
@@ -481,6 +498,12 @@ impl Pending {
     /// A package-preview query: bounded by `timeouts.diff`, not by the global deadline.
     const fn is_closure(&self) -> bool {
         matches!(self, Self::Deployed(_) | Self::Update(_))
+    }
+
+    /// The global deadline leaves it running: a preview has `timeouts.diff`, and a listing of
+    /// a machine's files is not part of the scan.
+    const fn outlives_deadline(&self) -> bool {
+        self.is_closure() || matches!(self, Self::Files(_))
     }
 }
 
@@ -555,6 +578,8 @@ struct Row {
     diff: DiffSlot,
     /// Commits behind `HEAD`; `None` until a probe says the machine is installed.
     behind: Option<BehindAnswer>,
+    /// Of those, how many touch its files; `None` until it is asked.
+    files: Option<FilesAnswer>,
     /// The machine's own closure (what the package preview fetched), kept when it is consistent
     /// with what the probe saw: the disk check counts only the pending paths not in it.
     deployed_paths: Option<BTreeSet<StorePath>>,
@@ -684,7 +709,10 @@ impl Model {
             // with its answer in it, so it is waited for (bounded, like everything else).
             Inventory::Failed => !self.ci_outstanding() && !self.runners_outstanding(),
             Inventory::Loaded => {
-                self.outstanding.is_empty() && !self.rows.iter().any(Row::spinning)
+                self.outstanding
+                    .values()
+                    .all(|p| matches!(p, Pending::Files(_)))
+                    && !self.rows.iter().any(Row::spinning)
             }
         }
     }
@@ -839,167 +867,24 @@ impl App for Auspex {
     type ViewModel = ViewModel;
     type Effect = Effect;
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per event, in the order the events are declared; split, it stops reading as the routing table"
-    )]
     fn update(&self, event: Event, model: &mut Model) -> Command<Effect, Event> {
         #[cfg(feature = "fault-injection")]
         crate::fault::check(model.config.as_ref().map(|c| c.flake.as_str()));
-        match event {
-            Event::Start(config) => {
-                model.freeze = freeze::Freezes::new(&config.freeze);
-                model.config = Some(config);
-                refresh(model)
-            }
-            Event::Refresh if matches!(model.lock_wait, Some(roll::LockWait::Reboot { .. })) => {
-                model.notice("a reboot is starting: refresh when it has started")
-            }
-            Event::Refresh if model.roll_active() || model.lock_wait.is_some() => {
-                model.notice("an update of all machines is running: refresh when it has ended")
-            }
-            Event::Refresh if model.config.is_some() => refresh(model),
-            Event::Refresh => Command::done(),
-            Event::DeadlinePassed { generation } => deadline(model, generation),
-            Event::PreviewDeadlinePassed { generation } => preview_deadline(model, generation),
-            Event::PreviewStarted { generation, id } => preview_started(model, generation, id),
-            Event::InventoryAnswered {
-                generation,
-                id,
-                answer,
-            } => match model.accept(generation, id, |p| *p == Pending::Inventory) {
-                Some(_) => inventory_answered(model, answer),
-                None => Command::done(),
-            },
-            Event::ProbeAnswered {
-                generation,
-                id,
-                outcome,
-            } => match model.accept(generation, id, |p| matches!(p, Pending::Probe(_))) {
-                Some(Pending::Probe(name)) => probe_answered(model, &name, outcome),
-                // The baseline probe of a machine of an update of all is not in `outstanding`.
-                _ => roll::probed(model, id, &outcome).unwrap_or_else(Command::done),
-            },
-            Event::EvalAnswered {
-                generation,
-                id,
-                answer,
-            } => eval_answered(model, generation, id, answer),
-            Event::PrometheusAnswered {
-                generation,
-                id,
-                answer,
-            } => prometheus_answered(model, generation, id, answer),
-            Event::AlertsAnswered {
-                generation,
-                id,
-                answer,
-            } => alerts_answered(model, generation, id, answer),
-            Event::ForgeHeadAnswered {
-                generation,
-                id,
-                answer,
-            } => forge_head_answered(model, generation, id, answer),
-            Event::BehindAnswered {
-                generation,
-                id,
-                answer,
-            } => behind_answered(model, generation, id, answer),
-            Event::ForgeStatusAnswered {
-                generation,
-                id,
-                answer,
-            } => forge_status_answered(model, generation, id, answer),
-            Event::RunnersAnswered {
-                generation,
-                id,
-                answer,
-            } => runners_answered(model, generation, id, answer),
-            Event::CacheAnswered {
-                generation,
-                id,
-                cache,
-            } => match model.accept(generation, id, |p| matches!(p, Pending::Cache(_))) {
-                Some(Pending::Cache(name)) => {
-                    if let Some(row) = model.row_mut(&name) {
-                        // `Pending` or `NotApplicable` from the shell is not an answer; read
-                        // either as a failed lookup so the row cannot wait forever.
-                        row.cache = match cache {
-                            NarCache::Pending | NarCache::NotApplicable => NarCache::Failed,
-                            answered => answered,
-                        };
-                    }
-                    Command::all([ask_closures(model, &name), render()])
-                }
-                _ => Command::done(),
-            },
-            Event::DeployedClosureAnswered {
-                generation,
-                id,
-                answer,
-            } => closure_event(model, generation, id, Side::Deployed, answer),
-            Event::PendingClosureAnswered {
-                generation,
-                id,
-                answer,
-            } => closure_event(model, generation, id, Side::Pending, answer),
-            Event::AddressesResolved {
-                generation,
-                id,
-                addresses,
-            } => match model.accept(generation, id, |p| matches!(p, Pending::Resolve(_))) {
-                Some(Pending::Resolve(asked)) => {
-                    for (name, ips) in addresses {
-                        if asked.contains(&name) {
-                            model.addresses.insert(name, ips);
-                        }
-                    }
-                    render()
-                }
-                _ => Command::done(),
-            },
-            event @ (Event::Quit
-            | Event::Terminate
-            | Event::ToggleAct
-            | Event::UpdateSelected
-            | Event::RebootSelected
-            | Event::UpdateAll
-            | Event::KubeAnswered { .. }
-            | Event::AwaitAnswered { .. }
-            | Event::TreeChecked { .. }
-            | Event::FleetLockAnswered { .. }
-            | Event::BuildSelected
-            | Event::ShellSelected
-            | Event::ConfirmAnswer(_)
-            | Event::ConfirmChar(_)
-            | Event::ConfirmBackspace
-            | Event::ConfirmSubmit
-            | Event::PreflightAnswered { .. }
-            | Event::ShellEnded { .. }
-            | Event::ActionEnded { .. }) => act::event(model, event),
-            Event::Journal => journal::press(model),
-            Event::JournalClose => {
-                let mut commands = journal::close_commands(model);
-                commands.push(render());
-                Command::all(commands)
-            }
-            Event::JournalAnswered {
-                generation,
-                id,
-                answer,
-            } => journal::answered(model, generation, id, answer),
-            Event::ToggleFreeze => freeze::toggle(model),
-            Event::FreezeSaved { id, answer } => freeze::saved(model, id, answer),
-            Event::FreezesLoaded { id, answer } => freeze::loaded(model, id, answer),
-            view_event => {
-                view_update(model, view_event);
-                let mut commands = journal::follow_selection(model);
-                commands.push(render());
-                Command::all(commands)
-            }
+        let command = route(event, model);
+        // After every event: whether to ask for, or give up, a count of the commits touching
+        // a machine's files depends on all of the state, not on one answer.
+        let mut commands = files::schedule(model);
+        if commands.is_empty() {
+            return command;
         }
+        commands.insert(0, command);
+        Command::all(commands)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one field of the view after another; split, it stops reading as the view"
+    )]
     fn view(&self, model: &Model) -> ViewModel {
         let shared = shared_ips(&model.addresses);
         let prometheus_out = model
@@ -1033,7 +918,7 @@ impl App for Auspex {
                 // succeeded; it only holds the machine unsettled while its closures are
                 // being queried, so `--json` is not printed with the field still to come.
                 report.settled &= !matches!(r.diff, DiffSlot::Collecting { .. });
-                let report = r.with_behind(report);
+                let report = r.with_files(r.with_behind(report), model.counts_files());
                 match model.package_diff(r, report.status == Badge::UpdatePending) {
                     Some(diff) => report.with_package_diff(diff),
                     None => report,
@@ -1091,6 +976,10 @@ impl App for Auspex {
                 settled,
                 timed_out: model.timed_out,
                 ci_checking: model.ci.checking(),
+                files_pending: model
+                    .outstanding
+                    .values()
+                    .any(|p| matches!(p, Pending::Files(_))),
             },
             report,
             prometheus: model.prometheus.clone(),
@@ -1111,6 +1000,171 @@ impl App for Auspex {
             notice: model.view.notice.clone(),
             freeze: view_freeze(model),
             roll: model.roll.as_ref().map(roll::Roll::view),
+        }
+    }
+}
+
+/// What one event does.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per event, in the order the events are declared; split, it stops reading as the routing table"
+)]
+fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
+    match event {
+        Event::Start(config) => {
+            model.freeze = freeze::Freezes::new(&config.freeze);
+            model.config = Some(config);
+            refresh(model)
+        }
+        Event::Refresh if matches!(model.lock_wait, Some(roll::LockWait::Reboot { .. })) => {
+            model.notice("a reboot is starting: refresh when it has started")
+        }
+        Event::Refresh if model.roll_active() || model.lock_wait.is_some() => {
+            model.notice("an update of all machines is running: refresh when it has ended")
+        }
+        Event::Refresh if model.config.is_some() => refresh(model),
+        Event::Refresh => Command::done(),
+        Event::DeadlinePassed { generation } => deadline(model, generation),
+        Event::PreviewDeadlinePassed { generation } => preview_deadline(model, generation),
+        Event::PreviewStarted { generation, id } => preview_started(model, generation, id),
+        Event::InventoryAnswered {
+            generation,
+            id,
+            answer,
+        } => match model.accept(generation, id, |p| *p == Pending::Inventory) {
+            Some(_) => inventory_answered(model, answer),
+            None => Command::done(),
+        },
+        Event::ProbeAnswered {
+            generation,
+            id,
+            outcome,
+        } => match model.accept(generation, id, |p| matches!(p, Pending::Probe(_))) {
+            Some(Pending::Probe(name)) => probe_answered(model, &name, outcome),
+            // The baseline probe of a machine of an update of all is not in `outstanding`.
+            _ => roll::probed(model, id, &outcome).unwrap_or_else(Command::done),
+        },
+        Event::EvalAnswered {
+            generation,
+            id,
+            answer,
+        } => eval_answered(model, generation, id, answer),
+        Event::PrometheusAnswered {
+            generation,
+            id,
+            answer,
+        } => prometheus_answered(model, generation, id, answer),
+        Event::AlertsAnswered {
+            generation,
+            id,
+            answer,
+        } => alerts_answered(model, generation, id, answer),
+        Event::ForgeHeadAnswered {
+            generation,
+            id,
+            answer,
+        } => forge_head_answered(model, generation, id, answer),
+        Event::BehindAnswered {
+            generation,
+            id,
+            answer,
+        } => behind_answered(model, generation, id, answer),
+        Event::FilesAnswered {
+            generation,
+            id,
+            answer,
+        } => files::answered(model, generation, id, answer),
+        Event::ForgeStatusAnswered {
+            generation,
+            id,
+            answer,
+        } => forge_status_answered(model, generation, id, answer),
+        Event::RunnersAnswered {
+            generation,
+            id,
+            answer,
+        } => runners_answered(model, generation, id, answer),
+        Event::CacheAnswered {
+            generation,
+            id,
+            cache,
+        } => match model.accept(generation, id, |p| matches!(p, Pending::Cache(_))) {
+            Some(Pending::Cache(name)) => {
+                if let Some(row) = model.row_mut(&name) {
+                    // `Pending` or `NotApplicable` from the shell is not an answer; read
+                    // either as a failed lookup so the row cannot wait forever.
+                    row.cache = match cache {
+                        NarCache::Pending | NarCache::NotApplicable => NarCache::Failed,
+                        answered => answered,
+                    };
+                }
+                Command::all([ask_closures(model, &name), render()])
+            }
+            _ => Command::done(),
+        },
+        Event::DeployedClosureAnswered {
+            generation,
+            id,
+            answer,
+        } => closure_event(model, generation, id, Side::Deployed, answer),
+        Event::PendingClosureAnswered {
+            generation,
+            id,
+            answer,
+        } => closure_event(model, generation, id, Side::Pending, answer),
+        Event::AddressesResolved {
+            generation,
+            id,
+            addresses,
+        } => match model.accept(generation, id, |p| matches!(p, Pending::Resolve(_))) {
+            Some(Pending::Resolve(asked)) => {
+                for (name, ips) in addresses {
+                    if asked.contains(&name) {
+                        model.addresses.insert(name, ips);
+                    }
+                }
+                render()
+            }
+            _ => Command::done(),
+        },
+        event @ (Event::Quit
+        | Event::Terminate
+        | Event::ToggleAct
+        | Event::UpdateSelected
+        | Event::RebootSelected
+        | Event::UpdateAll
+        | Event::KubeAnswered { .. }
+        | Event::AwaitAnswered { .. }
+        | Event::TreeChecked { .. }
+        | Event::FleetLockAnswered { .. }
+        | Event::BuildSelected
+        | Event::ShellSelected
+        | Event::ConfirmAnswer(_)
+        | Event::ConfirmChar(_)
+        | Event::ConfirmBackspace
+        | Event::ConfirmSubmit
+        | Event::PreflightAnswered { .. }
+        | Event::ShellEnded { .. }
+        | Event::ActionEnded { .. }) => act::event(model, event),
+        Event::Journal => journal::press(model),
+        Event::JournalClose => {
+            let mut commands = journal::close_commands(model);
+            commands.push(render());
+            Command::all(commands)
+        }
+        Event::JournalAnswered {
+            generation,
+            id,
+            answer,
+        } => journal::answered(model, generation, id, answer),
+        Event::ToggleFreeze => freeze::toggle(model),
+        Event::FreezeSaved { id, answer } => freeze::saved(model, id, answer),
+        Event::FreezesLoaded { id, answer } => freeze::loaded(model, id, answer),
+        view_event => {
+            view_update(model, view_event);
+            let mut commands = journal::follow_selection(model);
+            commands.push(render());
+            Command::all(commands)
         }
     }
 }
@@ -1218,6 +1272,7 @@ fn inventory_answered(model: &mut Model, answer: InventoryAnswer) -> Command<Eff
                 cache: NarCache::NotApplicable,
                 diff: DiffSlot::Idle,
                 behind: None,
+                files: None,
                 deployed_paths: None,
             }
         })
@@ -1972,10 +2027,10 @@ fn deadline(model: &mut Model, generation: Generation) -> Command<Effect, Event>
     let outstanding: BTreeMap<RequestId, Pending> = model
         .outstanding
         .iter()
-        .filter(|(_, p)| !p.is_closure())
+        .filter(|(_, p)| !p.outlives_deadline())
         .map(|(id, p)| (*id, p.clone()))
         .collect();
-    let mut commands = model.cancel_where(|p| !p.is_closure());
+    let mut commands = model.cancel_where(|p| !p.outlives_deadline());
     // A count of commits behind is information beside the scan: one still out is unknown for
     // its machine, and does not make the refresh a timed-out one.
     model.timed_out = outstanding
@@ -2040,7 +2095,8 @@ fn deadline(model: &mut Model, generation: Generation) -> Command<Effect, Event>
             | Pending::Eval
             | Pending::EvalOne(_)
             | Pending::Deployed(_)
-            | Pending::Update(_) => {}
+            | Pending::Update(_)
+            | Pending::Files(_) => {}
         }
     }
     for row in &mut model.rows {
@@ -2091,6 +2147,7 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::ForgeHeadAnswered { .. }
         | Event::ForgeStatusAnswered { .. }
         | Event::BehindAnswered { .. }
+        | Event::FilesAnswered { .. }
         | Event::RunnersAnswered { .. }
         | Event::CacheAnswered { .. }
         | Event::DeployedClosureAnswered { .. }

@@ -21,6 +21,7 @@
 //! - [`ci`]: the CI badge for the fleet's current commit: the forge's combined status, the
 //!   `origin` remote's repository, and when not to ask.
 //! - [`journal`]: a failed unit's name, the script that reads its journal, and what it printed.
+//! - [`files`]: how many of the commits a machine is behind touch a file it imports.
 //! - [`fleet`]: machines, the inventory parser, ssh targets, their resolution and the
 //!   ssh argument vector, and the homelab-safety lints.
 //! - [`observe`]: the probe scripts, their parser, and merging Prometheus samples.
@@ -44,6 +45,7 @@ pub mod ci;
 pub mod closure;
 pub mod diff;
 pub mod eval;
+pub mod files;
 pub mod fleet;
 pub mod journal;
 pub mod observe;

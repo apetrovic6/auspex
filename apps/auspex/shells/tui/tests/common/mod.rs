@@ -49,13 +49,22 @@ pub async fn settled_demo() -> Arc<Shell> {
     settled_demo_with(Demo::default()).await
 }
 
+/// Waits until the scan has settled and the counts of files that follow it are in.
+pub async fn quiet(shell: &Arc<Shell>) {
+    loop {
+        let refresh = shell.view().refresh;
+        if refresh.settled && !refresh.files_pending {
+            break;
+        }
+        shell.changed().await;
+    }
+}
+
 /// [`settled_demo`] with a script of its own (what the checks before an update find, say).
 pub async fn settled_demo_with(demo: Demo) -> Arc<Shell> {
     let shell = Shell::new(Backend::Demo(demo), Log::memory(), Duration::from_secs(120));
     shell.send(Event::Start(demo::config()));
-    while !shell.view().refresh.settled {
-        shell.changed().await;
-    }
+    quiet(&shell).await;
     shell
 }
 
@@ -67,9 +76,7 @@ pub async fn settled_demo_config(config: auspex_core::Config) -> Arc<Shell> {
         Duration::from_secs(120),
     );
     shell.send(Event::Start(config));
-    while !shell.view().refresh.settled {
-        shell.changed().await;
-    }
+    quiet(&shell).await;
     shell
 }
 

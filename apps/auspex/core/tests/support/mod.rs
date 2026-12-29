@@ -11,10 +11,11 @@ use std::collections::BTreeMap;
 
 use auspex_core::effects::{
     ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
-    DeployedClosureRequest, EvalAnswer, EvalRequest, FleetLockRequest, ForgeHeadRequest,
-    ForgeStatusRequest, InventoryRequest, JournalRequest, KubeRequest, LoadFreezesRequest,
-    LogRequest, PendingClosureRequest, PreflightRequest, ProbeRequest, PrometheusRequest,
-    ResolveRequest, RunnersRequest, SaveFreezeRequest, ShellRequest, TreeRequest,
+    DeployedClosureRequest, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest,
+    ForgeHeadRequest, ForgeStatusRequest, InventoryRequest, JournalRequest, KubeRequest,
+    LoadFreezesRequest, LogRequest, PendingClosureRequest, PreflightRequest, ProbeRequest,
+    PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest, ShellRequest,
+    TreeRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -128,6 +129,7 @@ pub fn full_config() -> Config {
         preflight_timeout_seconds: 90,
         freeze: FreezeConfig::default(),
         rolling: auspex_core::RollingConfig::default(),
+        files: None,
     }
 }
 
@@ -162,6 +164,8 @@ pub struct Shell {
     pub forge_statuses: Vec<Request<ForgeStatusRequest>>,
     /// The counts of commits behind, which the test answers as the shell would.
     pub behinds: Vec<Request<BehindRequest>>,
+    /// The counts of commits touching a machine's files.
+    pub files: Vec<Request<FilesRequest>>,
     /// The runners view's questions to the forges, one per `[[runners.forge]]` entry.
     pub runner_requests: Vec<Request<RunnersRequest>>,
     pub caches: Vec<Request<CacheRequest>>,
@@ -226,6 +230,7 @@ impl Shell {
             forge_heads: Vec::new(),
             forge_statuses: Vec::new(),
             behinds: Vec::new(),
+            files: Vec::new(),
             runner_requests: Vec::new(),
             caches: Vec::new(),
             resolves: Vec::new(),
@@ -304,6 +309,10 @@ impl Shell {
                 Effect::Behind(r) => {
                     self.issued.push(r.operation.id);
                     self.behinds.push(r);
+                }
+                Effect::Files(r) => {
+                    self.issued.push(r.operation.id);
+                    self.files.push(r);
                 }
                 Effect::Runners(r) => {
                     self.issued.push(r.operation.id);
