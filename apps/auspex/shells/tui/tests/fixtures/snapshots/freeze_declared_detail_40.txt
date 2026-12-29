@@ -19,6 +19,6 @@
 │          1.20261101.6a2f1c0          │
 │systemd   running                     │
 │failed    none                        │
-└──────────────────────────────────────┘
+└ … more ──────────────────────────────┘
 fleet demo:omnissiah
 OBSERVE │ settled │ 0 pending │ prom: o…

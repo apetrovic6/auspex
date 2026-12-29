@@ -19,6 +19,6 @@
 │          scrape for 5 minutes        │
 │revision  not set                     │
 │uptime    —                           │
-└──────────────────────────────────────┘
+└ … more ──────────────────────────────┘
 log: eval results stored in the cache: …
 OBSERVE │ settled │ 0 pending │ prom: o…

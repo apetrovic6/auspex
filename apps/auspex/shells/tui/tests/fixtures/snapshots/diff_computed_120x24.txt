@@ -19,6 +19,6 @@
 │ !    vulcan               eval error               ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      linux 6.12.38 → 6.12.41, +3 −2 ~12                    │
-└────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
+└────────────────────────────────────────────────────┘└ … more ────────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

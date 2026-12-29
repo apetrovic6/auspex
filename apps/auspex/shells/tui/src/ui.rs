@@ -439,12 +439,14 @@ fn revision_text(m: &MachineReport) -> String {
         || revision.to_owned(),
         |commit| commit.id()[..SHORT_COMMIT].to_owned(),
     );
-    behind::describe(
+    match behind::describe(
         Some(revision),
         m.commits_behind.as_ref(),
         m.commits_behind_unknown.as_deref(),
-    )
-    .map_or_else(|| revision.to_owned(), |text| format!("{shown} · {text}"))
+    ) {
+        Some(text) => format!("{shown} · {text}"),
+        None => shown,
+    }
 }
 
 /// The detail panel's lines for one machine: label, value, and an optional source.
@@ -657,8 +659,8 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
         ))
         .border_style(theme.style(Role::Dim));
     let inner = block.inner(area);
-    frame.render_widget(block, area);
     let Some(m) = m else {
+        frame.render_widget(block, area);
         return;
     };
     let width = usize::from(inner.width);
@@ -677,6 +679,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
     }
     lines.push(Line::from(badges));
     let room = usize::from(inner.height);
+    let mut more = false;
     let diff_key = ctx.keymap.keys_for(Action::Diff).into_iter().next();
     for (label, value) in detail_lines(
         m,
@@ -689,6 +692,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
         value_cells,
     ) {
         if lines.len() >= room {
+            more = true;
             break; // nothing below the panel is drawn, so nothing below it is wrapped
         }
         // Values wrap onto continuation lines under themselves, never under the labels.
@@ -703,6 +707,13 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'_
             ]));
         }
     }
+    // The panel does not scroll, so it says when a taller window would show more.
+    let block = if more || lines.len() > room {
+        block.title_bottom(Span::styled(" … more ", theme.style(Role::Dim)))
+    } else {
+        block
+    };
+    frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

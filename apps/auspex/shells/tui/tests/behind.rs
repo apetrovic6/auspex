@@ -72,6 +72,7 @@ async fn the_answers_are_readable_at_40_columns() {
         let mut ui = Ui::default();
         type_keys(&shell, &mut ui, &km, &format!("/{machine}\n\n"));
         let frame = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 40, 40);
+        assert!(!frame.contains("… more"), "all of it fits\n{frame}");
         expect_file("snapshots", &format!("behind_{file}_40.txt"), &frame);
     }
 }
@@ -85,8 +86,10 @@ async fn the_failed_units_still_show_on_a_short_terminal() {
         let mut ui = Ui::default();
         type_keys(&shell, &mut ui, &km, &format!("/{machine}\n\n"));
         let frame = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 40, 24);
-        assert!(frame.contains("failed"), "{machine}\n{frame}");
-        assert!(frame.contains("systemd"), "{machine}\n{frame}");
+        assert!(frame.contains("│systemd "), "{machine}\n{frame}");
+        assert!(frame.contains("│failed "), "{machine}\n{frame}");
+        // What did not fit is not dropped in silence.
+        assert!(frame.contains(" … more "), "{machine}\n{frame}");
     }
 }
 

@@ -19,6 +19,6 @@
 │systemd   running                     │
 │failed    none                        │
 │alerts    none                        │
-└──────────────────────────────────────┘
+└ … more ──────────────────────────────┘
 log: eval results stored in the cache: …
 OBSERVE │ settled │ 0 pending │ prom: o…
