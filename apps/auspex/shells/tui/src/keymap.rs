@@ -165,6 +165,7 @@ impl Action {
             Self::Journal => "failed unit's journal",
             Self::History => "timeline, generations",
             Self::Vars => "vars tab",
+            Self::Inspect => "its config as a tree",
             Self::Act => "toggle act mode",
             Self::Update => "update (act mode)",
             Self::UpdateAll => "update all (act mode)",

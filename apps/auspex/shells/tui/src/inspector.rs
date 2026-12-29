@@ -114,6 +114,10 @@ impl Inspector {
                 Vec::new()
             }
             Some(Action::Quit) => send(InspectEvent::Close),
+            // The other views of one machine open over this one. `v` is this view's own.
+            Some(Action::Journal) => vec![Event::Journal],
+            Some(Action::History) => vec![Event::History],
+            Some(Action::Vars) => vec![Event::Vars],
             Some(Action::Detail) => send(InspectEvent::Expand),
             _ => match key.text() {
                 Some('l') => send(InspectEvent::Expand),

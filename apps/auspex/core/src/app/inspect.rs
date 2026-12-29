@@ -2,8 +2,10 @@
 //!
 //! The tree's rules are [`auspex_domain::inspect`]'s. One request is out at a time, so the
 //! evaluator is one `nix repl` answering in order. Like the journal view the request is not in
-//! `outstanding`: it holds nothing unsettled, the global deadline does not concern it, and a
-//! refresh leaves the view open. It takes no fleet lock, so it works while an action runs.
+//! `outstanding`: it holds nothing unsettled and the global deadline does not concern it. It takes
+//! no fleet lock, so it works while an action runs. It is one of the views of one machine, with
+//! `J`, `H` and `v`: at most one is open, and what drops one (a refresh, another machine, an
+//! update of its machine ending, quit) drops it.
 
 use auspex_domain::inspect::{Answer, Tree};
 use crux_core::Command;
@@ -58,11 +60,35 @@ pub(super) struct Open {
     pending: Option<RequestId>,
 }
 
+/// Closes the view when it shows `machine`, which is about to be probed again.
+pub(super) fn close_for(model: &mut Model, machine: &str) -> Vec<Command<Effect, Event>> {
+    match &model.inspect {
+        Some(open) if open.machine == machine => close_commands(model),
+        _ => Vec::new(),
+    }
+}
+
+/// Closes the view when the selection is no longer the machine it shows.
+pub(super) fn follow_selection(model: &mut Model) -> Vec<Command<Effect, Event>> {
+    if model.inspect.is_none() {
+        return Vec::new();
+    }
+    let names = model.names();
+    let now = model
+        .view
+        .index(&names)
+        .map(|i| model.rows[i].machine.name.as_str());
+    match &model.inspect {
+        Some(open) if now != Some(open.machine.as_str()) => close_commands(model),
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, Event> {
     let mut commands = Vec::new();
     match event {
-        InspectEvent::Open => open(model),
-        InspectEvent::Close => commands.extend(close(model)),
+        InspectEvent::Open => commands.extend(open(model)),
+        InspectEvent::Close => commands.extend(close_commands(model)),
         InspectEvent::Answered { id, answer } => {
             let Some(open) = model.inspect.as_mut().filter(|o| o.pending == Some(id)) else {
                 return Command::done();
@@ -98,19 +124,20 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
     Command::all(commands)
 }
 
-fn open(model: &mut Model) {
+fn open(model: &mut Model) -> Vec<Command<Effect, Event>> {
     if model.inspect.is_some() {
-        return;
+        return Vec::new();
     }
     let names = model.names();
     let Some(index) = model.view.index(&names) else {
-        return;
+        return Vec::new();
     };
     let Some(flake) = model.config.as_ref().map(|c| c.flake.clone()) else {
-        return;
+        return Vec::new();
     };
     let machine = &model.rows[index].machine;
     let (machine, class) = (machine.name.clone(), machine.class);
+    let commands = model.close_views();
     let session = model.next_id;
     model.next_id += 1;
     model.inspect = Some(Open {
@@ -123,6 +150,7 @@ fn open(model: &mut Model) {
         tree: Tree::new("config"),
         pending: None,
     });
+    commands
 }
 
 /// Asks for the next node the tree wants, when none is out.
@@ -156,7 +184,7 @@ fn abandoned(model: &mut Model) -> Option<Command<Effect, Event>> {
 }
 
 /// Closes the view: what is being evaluated is cancelled and the evaluator ended.
-fn close(model: &mut Model) -> Vec<Command<Effect, Event>> {
+pub(super) fn close_commands(model: &mut Model) -> Vec<Command<Effect, Event>> {
     let Some(open) = model.inspect.take() else {
         return Vec::new();
     };

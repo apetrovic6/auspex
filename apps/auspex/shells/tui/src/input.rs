@@ -207,7 +207,7 @@ impl Input {
             return vec![Event::ConfirmAnswer(yes)];
         }
         if screen.inspector {
-            return self.inspector.key(key, keymap);
+            return self.inspector_key(key, keymap);
         }
         if let Some(prompt) = self.prompt.take() {
             return self.prompt_key(prompt, key, screen);
@@ -293,6 +293,21 @@ impl Input {
         self.action(action, count, screen, keymap, current_query)
     }
 
+    /// A key while the inspector is open, which takes them all.
+    fn inspector_key(&mut self, key: Key, keymap: &Keymap) -> Vec<Event> {
+        let events = self.inspector.key(key, keymap);
+        // `J`, `H` and `v` open over it: from their top, as from the list.
+        for event in &events {
+            match event {
+                Event::Journal => self.journal_back = 0,
+                Event::History => self.history_scroll = 0,
+                Event::Vars => self.vars_scroll = 0,
+                _ => {}
+            }
+        }
+        events
+    }
+
     fn action(
         &mut self,
         action: Action,
@@ -340,10 +355,6 @@ impl Input {
             Action::Shell => vec![Event::ShellSelected],
             Action::Reboot => vec![Event::RebootSelected],
             Action::Freeze => vec![Event::ToggleFreeze],
-            Action::Inspect => {
-                self.inspector.reset();
-                vec![Event::Inspect(InspectEvent::Open)]
-            }
             Action::Down => vec![Event::MoveDown(n)],
             Action::Up => vec![Event::MoveUp(n)],
             // Counted: `n` half pages as one move of `n * max(page / 2, 1)` rows (the core's
@@ -393,12 +404,14 @@ impl Input {
                 self.runners_scroll = 0;
                 Vec::new()
             }
-            Action::Journal | Action::History | Action::Vars => self.open_view(action),
+            Action::Journal | Action::History | Action::Vars | Action::Inspect => {
+                self.open_view(action)
+            }
             Action::Quit => vec![Event::Quit],
         }
     }
 
-    /// `J`, `H` and `v`: views of one machine, opened from the list or from one another. The
+    /// `J`, `H`, `v` and `i`: views of one machine, opened from the list or from one another. The
     /// core closes the one that was open.
     fn open_view(&mut self, action: Action) -> Vec<Event> {
         match action {
@@ -409,6 +422,10 @@ impl Input {
             Action::History => {
                 self.history_scroll = 0;
                 vec![Event::History]
+            }
+            Action::Inspect => {
+                self.inspector.reset();
+                vec![Event::Inspect(InspectEvent::Open)]
             }
             _ => {
                 self.vars_scroll = 0;
@@ -423,7 +440,7 @@ impl Input {
         let step = n.saturating_mul(half / 2).max(1);
         match action {
             Action::Quit | Action::Vars => return vec![Event::VarsClose],
-            Action::Journal | Action::History => return self.open_view(action),
+            Action::Journal | Action::History | Action::Inspect => return self.open_view(action),
             Action::Refresh => {
                 self.vars_scroll = 0;
                 return vec![Event::Vars];
@@ -477,7 +494,9 @@ impl Input {
         match action {
             Action::Quit => return vec![Event::JournalClose],
             // Again: the next failed unit. The others open over it.
-            Action::Journal | Action::History | Action::Vars => return self.open_view(action),
+            Action::Journal | Action::History | Action::Vars | Action::Inspect => {
+                return self.open_view(action);
+            }
             Action::Up => self.journal_back = self.journal_back.saturating_add(n),
             Action::Down => self.journal_back = self.journal_back.saturating_sub(n),
             Action::HalfPageUp => self.journal_back = self.journal_back.saturating_add(step),
@@ -500,8 +519,7 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
-            | Action::Freeze
-            | Action::Inspect => {}
+            | Action::Freeze => {}
         }
         Vec::new()
     }
@@ -513,7 +531,9 @@ impl Input {
         match action {
             Action::Quit => return vec![Event::HistoryClose],
             // Again: read it again. The others open over it.
-            Action::Journal | Action::History | Action::Vars => return self.open_view(action),
+            Action::Journal | Action::History | Action::Vars | Action::Inspect => {
+                return self.open_view(action);
+            }
             Action::Down => self.history_scroll = self.history_scroll.saturating_add(n),
             Action::Up => self.history_scroll = self.history_scroll.saturating_sub(n),
             Action::HalfPageDown => {

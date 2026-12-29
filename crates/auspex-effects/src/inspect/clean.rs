@@ -2,7 +2,7 @@
 //!
 //! Kept: the message on the final error's first line and the `file:line:column` positions.
 //! Dropped: source excerpts, traces and what they quote, the lines a message runs on to,
-//! `Definition values` and all after it, what nix's own messages print bare ([`VALUE_AFTER`]),
+//! `Definition values` and all after it, what nix's own messages print bare (`VALUE_AFTER`),
 //! and what is inside quotes unless it is a file path or follows the words that precede a name,
 //! with all after it. When it is not clear which line is the message, none is; when quotes do not
 //! pair up cleanly, all from the first one goes.

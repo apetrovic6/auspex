@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 use auspex_core::effects::{
     ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
     DeployedClosureRequest, DeployedNote, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest,
-    ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InspectRequest, InventoryRequest, JournalRequest,
-    KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest, PendingClosureRequest,
-    PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest,
-    SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest, VarsRequest,
+    ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InspectRequest, InventoryRequest,
+    JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest,
+    PendingClosureRequest, PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest,
+    RunnersRequest, SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest, VarsRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,

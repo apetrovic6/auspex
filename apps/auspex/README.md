@@ -988,6 +988,10 @@ fleet flake as it is on disk. The header says which revision that is (`rev abc12
 `rev abc1234 + uncommitted changes`). No ssh, no act mode and no fleet lock: it works while an update
 runs, and the status bar still says what that is doing.
 
+Like `J`, `H` and `v` it is a view of one machine: at most one of the four is open, and a refresh,
+another machine, the end of an update of its machine or quitting closes it. `J` and `H` open over it
+(`v` here shows a hidden value), and `i` opens over them.
+
 | Key | |
 |---|---|
 | Enter, right, `l` | open a set or a list |

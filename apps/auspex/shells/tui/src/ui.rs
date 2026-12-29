@@ -1185,7 +1185,7 @@ fn help_wide(keymap: &Keymap, inner_cells: usize, theme: &Theme) -> Vec<Line<'st
 
 /// The keys in one column, and the badges under them.
 fn help_tall(keymap: &Keymap, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
-    let entries = help_entries(keymap, None);
+    let mut entries = help_entries(keymap, None);
     let cells = keys_cells(&entries);
     let mut lines: Vec<Line> = entries
         .iter()
@@ -1197,6 +1197,15 @@ fn help_tall(keymap: &Keymap, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
     // that loses its last badge looks broken. Counted as drawn: a narrow pane splits pairs.
     let one_a_row = legend_lines(inner_cells, theme, 1);
     let height = usize::from(area.height);
+    // Too tall even with two badges a row: the key that opened this is the one row the reader
+    // does not need.
+    if lines.len() + legend_lines(inner_cells, theme, 2).len() + 2 > height {
+        let help = keymap.keys_for(Action::Help).join(" ");
+        if let Some(at) = entries.iter().position(|(k, _)| *k == help) {
+            entries.remove(at);
+            lines.remove(at);
+        }
+    }
     let room = lines.len() + one_a_row.len();
     if room + 4 <= height {
         lines.push(Line::default());

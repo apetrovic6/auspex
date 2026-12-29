@@ -895,12 +895,13 @@ impl Model {
         commands
     }
 
-    /// Closes the views of one machine (`J`, `H`, `v`; at most one is open), cancelling what
-    /// they wait for.
+    /// Closes the views of one machine (`J`, `H`, `v`, `i`; at most one is open), cancelling
+    /// what they wait for.
     fn close_views(&mut self) -> Vec<Command<Effect, Event>> {
         let mut commands = journal::close_commands(self);
         commands.extend(history::close_commands(self));
         commands.extend(vars::close_commands(self));
+        commands.extend(inspect::close_commands(self));
         commands
     }
 
@@ -1278,6 +1279,7 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
             let mut commands = journal::follow_selection(model);
             commands.extend(history::follow_selection(model));
             commands.extend(vars::follow_selection(model));
+            commands.extend(inspect::follow_selection(model));
             commands.push(render());
             Command::all(commands)
         }
