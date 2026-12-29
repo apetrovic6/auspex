@@ -2961,9 +2961,11 @@ fn the_publish_step_receives_its_secrets(
 }
 
 /// The nightly's step that runs `cargo xtask advisory-pr` maps `ADVISORY_PR_TOKEN` in its own
-/// `env:`. Forgejo puts no secret in a step's environment without the mapping, and a mapping on
-/// another step does nothing for this one; `advisory-pr` would then fail at 06:17 rather than on
-/// the push that lost the line. Comments do not count. No workflow, nothing to check.
+/// `env:`. Forgejo puts no secret in a step's environment without the mapping, so a lost line
+/// would otherwise show at 06:17 rather than on the push that lost it. A job-level or
+/// workflow-level mapping would reach the step, and is refused all the same: it hands the token to
+/// every other step too, and the token belongs on the one step that needs it. Comments do not
+/// count. No workflow, nothing to check.
 fn the_advisory_step_receives_its_token(
     root: &Path,
     checked: &mut usize,
@@ -2998,7 +3000,11 @@ fn the_advisory_step_receives_its_token(
             .skip_while(|(indent, line)| *indent != key_indent || yaml_plain_scalar(line) != "env:")
             .skip(1)
             .take_while(|(indent, _)| *indent > key_indent)
-            .filter_map(|(_, line)| line.split_once(':'))
+            // Only `env:`'s own entries: deeper lines are another variable's block scalar.
+            .scan(None, |at, &(indent, line)| {
+                Some((*at.get_or_insert(indent) == indent, line))
+            })
+            .filter_map(|(entry, line)| line.split_once(':').filter(|_| entry))
             .any(|(key, value)| {
                 let value: String = yaml_plain_scalar(value).split_whitespace().collect();
                 key == "ADVISORY_PR_TOKEN" && value == expected
@@ -3006,8 +3012,9 @@ fn the_advisory_step_receives_its_token(
         if !mapped {
             problems.push(format!(
                 "{ADVISORIES_PATH}: the step that runs `cargo xtask advisory-pr` does not map \
-                 `ADVISORY_PR_TOKEN` from the secret of that name, so it sees no token and opens \
-                 nothing. The step needs:\n\n    env:\n      \
+                 `ADVISORY_PR_TOKEN` from the secret of that name in its own `env:`. A job-level \
+                 or workflow-level mapping does not count: the token belongs on the one step that \
+                 needs it. The step needs:\n\n    env:\n      \
                  ADVISORY_PR_TOKEN: ${{{{ secrets.ADVISORY_PR_TOKEN }}}}\n"
             ));
         }
@@ -5330,6 +5337,14 @@ mod advisory_token_tests {
         let other = "        env:\n          ADVISORY_PR_TOKEN: ${{ secrets.FORGE_TOKEN }}\n";
         let entry = format!("        env:\n          # {}\n", MAPPING.trim());
         let block = format!("        # env:\n        #   {}\n", MAPPING.trim());
+        // Text inside another variable's block scalar is that variable's value.
+        let scalar = format!("        env:\n          OTHER: |\n  {MAPPING}");
+        // A longer secret name, and the right secret under another variable.
+        let longer = MAPPING.replace("TOKEN }}", "TOKEN_OLD }}");
+        let longer = format!("        env:\n{longer}");
+        let renamed = "        env:\n          OTHER_TOKEN: ${{ secrets.ADVISORY_PR_TOKEN }}\n";
+        // `env:` as a line of a script is not the step's `env:`.
+        let script = format!("        shell: |\n          env:\n  {MAPPING}");
         // Under another key of the right step is not its environment.
         let elsewhere = format!("        env:\n          OTHER: x\n        with:\n{MAPPING}");
         for (first, publish) in [
@@ -5339,6 +5354,10 @@ mod advisory_token_tests {
             ("", entry.as_str()),
             ("", block.as_str()),
             ("", elsewhere.as_str()),
+            ("", scalar.as_str()),
+            ("", longer.as_str()),
+            ("", renamed),
+            ("", script.as_str()),
         ] {
             let found = problems(first, publish);
             assert_eq!(found.len(), 1, "{first:?} {publish:?}: {found:?}");
@@ -5346,17 +5365,58 @@ mod advisory_token_tests {
         }
     }
 
-    #[test]
-    fn a_nightly_that_never_runs_the_publisher_is_a_problem() {
+    /// What the check says about a nightly with these steps, written under `steps:`.
+    fn nightly(head: &str, steps: &str) -> Vec<String> {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join(ADVISORIES_PATH);
         std::fs::create_dir_all(path.parent().expect("a parent"))
             .expect("create the workflows dir");
-        let workflow = "jobs:\n  advisories:\n    steps:\n      - name: open\n        # run: cargo xtask advisory-pr\n        run: true\n";
+        let workflow = format!("{head}jobs:\n  advisories:\n    steps:\n{steps}");
         std::fs::write(&path, workflow).expect("write the workflow");
-        let (_, found) = run(dir.path());
+        run(dir.path()).1
+    }
+
+    #[test]
+    fn a_nightly_that_never_runs_the_publisher_is_a_problem() {
+        // A comment does not run it, on its own line or trailing one.
+        for steps in [
+            "      - name: open\n        # run: cargo xtask advisory-pr\n        run: true\n",
+            "      - name: open\n        run: true # cargo xtask advisory-pr\n",
+        ] {
+            let found = nightly("", steps);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("no step runs"), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn every_step_that_runs_the_publisher_needs_the_mapping() {
+        let publish = "        run: cargo xtask advisory-pr\n";
+        let steps = format!(
+            "      - name: open\n        env:\n{MAPPING}{publish}      - name: again\n{publish}"
+        );
+        let found = nightly("", &steps);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].contains("no step runs"), "{found:?}");
+    }
+
+    #[test]
+    fn a_list_inside_a_step_does_not_start_another() {
+        let steps = format!(
+            "      - name: open\n        env:\n{MAPPING}        with:\n          paths:\n            - a\n        run: cargo xtask advisory-pr\n"
+        );
+        assert_eq!(nightly("", &steps), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_mapping_for_the_job_or_the_workflow_is_refused_with_the_reason() {
+        let entry = "ADVISORY_PR_TOKEN: ${{ secrets.ADVISORY_PR_TOKEN }}\n";
+        let step = "      - run: cargo xtask advisory-pr\n";
+        let workflow = nightly(&format!("env:\n  {entry}"), step);
+        let job = nightly("", &format!("{step}    env:\n      {entry}"));
+        for found in [workflow, job] {
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("the one step that needs it"), "{found:?}");
+        }
     }
 
     #[test]
