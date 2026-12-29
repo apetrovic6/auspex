@@ -1,25 +1,25 @@
 ┌ machines (18) ─────────────────────────────────────┐┌ alfrost ───────────────────────────────────────────────────────┐
-│›✓    alfrost              in sync                  ││badges    ✓ in sync                                             │
-│ ✓    callisto             in s┌ help ────────────────────────────────────────────────┐                               │
-│ ✓⚠   cerberus             in s│j down        down (count: 5j)                        │                               │
-│ ↑    cypramundi           upda│k up          up (count: 5k)                          │tory deploy.targetHost)        │
-│ ?    deimos               not │ctrl-d        half a page down                        │er                             │
-│ ✓    europa               in s│ctrl-u        half a page up                          │                               │
-│ ✓⟳   ganymede             in s│gg home       first row (5gg: row 5)                  │lfrost-25.11.20261101.6a2f1c0  │
-│ ✓    genetor              in s│G end         last row (5G: row 5)                    │lfrost-25.11.20261101.6a2f1c0  │
-│ ✓    io                   in s│/             search names                            │                               │
-│ ↑◆   luna                 upda│n             next match                              │                               │
-│ ✗⚠   mars                 unre│N             previous match                          │                               │
-│ ✓    mechanicus-forge-wo… in s│enter tab     machine detail (narrow)                 │te with HEAD                   │
-│ ✓    phobos               in s│L             log tab: action output (Tab: notes)     │                               │
-│ ↑◆   sol                  upda│d             package diff (q closes)                 │sed, 128.3 GiB free            │
-│ ✓⚠   terra                in s│R             CI runners tab (q closes)               │                               │
-│ ✓    titan                in s│J             failed unit's journal (again: next)     │eus)                           │
-│ ✗    triton               unre│A             toggle act mode (asks first)            │ee (prometheus)                │
-│ !    vulcan               eval│u             update the machine (act mode)           │                               │
-│                               │U             update all that are pending (act mode)  │                               │
+│›✓    alfrost              in s┌ help ────────────────────────────────────────────────┐                               │
+│ ✓    callisto             in s│j down        down (count: 5j)                        │                               │
+│ ✓⚠   cerberus             in s│k up          up (count: 5k)                          │                               │
+│ ↑    cypramundi           upda│ctrl-d        half a page down                        │tory deploy.targetHost)        │
+│ ?    deimos               not │ctrl-u        half a page up                          │er                             │
+│ ✓    europa               in s│gg home       first row (5gg: row 5)                  │                               │
+│ ✓⟳   ganymede             in s│G end         last row (5G: row 5)                    │lfrost-25.11.20261101.6a2f1c0  │
+│ ✓    genetor              in s│/             search names                            │lfrost-25.11.20261101.6a2f1c0  │
+│ ✓    io                   in s│n             next match                              │                               │
+│ ↑◆   luna                 upda│N             previous match                          │                               │
+│ ✗⚠   mars                 unre│enter tab     machine detail (narrow)                 │                               │
+│ ✓    mechanicus-forge-wo… in s│L             log tab: action output (Tab: notes)     │te with HEAD                   │
+│ ✓    phobos               in s│d             package diff (q closes)                 │                               │
+│ ↑◆   sol                  upda│R             CI runners tab (q closes)               │sed, 128.3 GiB free            │
+│ ✓⚠   terra                in s│J             failed unit's journal (again: next)     │                               │
+│ ✓    titan                in s│A             toggle act mode (asks first)            │eus)                           │
+│ ✗    triton               unre│u             update the machine (act mode)           │ee (prometheus)                │
+│ !    vulcan               eval│U             update all that are pending (act mode)  │                               │
 │                               │b             build its pending system here           │                               │
 │                               │s             ssh to the machine (act mode)           │                               │
+│                               │X             reboot it (act mode, type name)         │                               │
 │                               │f             freeze the machine (asks to unfreeze)   │                               │
 │                               │r             scan again                              │                               │
 │                               │:             command (:q, :refresh)                  │                               │

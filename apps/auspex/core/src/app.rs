@@ -366,6 +366,9 @@ pub enum Event {
     /// Enter in a typed confirmation: confirms only when the text is the machine's name,
     /// exactly.
     ConfirmSubmit,
+    /// The operator wants to reboot the selected machine. Act mode only; asks for the machine's
+    /// name, always.
+    RebootSelected,
     /// [`PreflightRequest`](crate::effects::PreflightRequest) answered: the checks before an
     /// update have what they need from the shell. Built by the core; a shell never sends it.
     PreflightAnswered {
@@ -849,6 +852,9 @@ impl App for Auspex {
                 model.config = Some(config);
                 refresh(model)
             }
+            Event::Refresh if matches!(model.lock_wait, Some(roll::LockWait::Reboot { .. })) => {
+                model.notice("a reboot is starting: refresh when it has started")
+            }
             Event::Refresh if model.roll_active() || model.lock_wait.is_some() => {
                 model.notice("an update of all machines is running: refresh when it has ended")
             }
@@ -956,6 +962,7 @@ impl App for Auspex {
             | Event::Terminate
             | Event::ToggleAct
             | Event::UpdateSelected
+            | Event::RebootSelected
             | Event::UpdateAll
             | Event::KubeAnswered { .. }
             | Event::AwaitAnswered { .. }
@@ -2099,6 +2106,7 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::TreeChecked { .. }
         | Event::FleetLockAnswered { .. }
         | Event::UpdateSelected
+        | Event::RebootSelected
         | Event::BuildSelected
         | Event::ShellSelected
         | Event::ConfirmAnswer(_)

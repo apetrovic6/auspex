@@ -70,6 +70,8 @@ pub enum Action {
     Build,
     /// ssh to the selected machine, with the terminal (act mode only).
     Shell,
+    /// Reboot the selected machine, after its name is typed (act mode only).
+    Reboot,
     /// Freeze the selected machine, or (asking first) unfreeze it. Works in observe mode: it
     /// only prevents changes.
     Freeze,
@@ -79,7 +81,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the help overlay lists them.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Down,
         Self::Up,
         Self::HalfPageDown,
@@ -99,6 +101,7 @@ impl Action {
         Self::UpdateAll,
         Self::Build,
         Self::Shell,
+        Self::Reboot,
         Self::Freeze,
         Self::Refresh,
         Self::Command,
@@ -132,6 +135,7 @@ impl Action {
             Self::UpdateAll => "update_all",
             Self::Build => "build",
             Self::Shell => "shell",
+            Self::Reboot => "reboot",
             Self::Freeze => "freeze",
             Self::Quit => "quit",
         }
@@ -163,6 +167,7 @@ impl Action {
             Self::UpdateAll => "update all that are pending (act mode)",
             Self::Build => "build its pending system here",
             Self::Shell => "ssh to the machine (act mode)",
+            Self::Reboot => "reboot it (act mode, type name)",
             Self::Freeze => "freeze the machine (asks to unfreeze)",
             Self::Quit => "quit",
         }
@@ -194,6 +199,7 @@ impl Action {
             Self::UpdateAll => &["U"],
             Self::Build => &["b"],
             Self::Shell => &["s"],
+            Self::Reboot => &["X"],
             Self::Freeze => &["f"],
             Self::Quit => &["q", "esc", "ctrl-c"],
         }

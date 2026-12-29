@@ -1432,6 +1432,8 @@ async fn the_shell_never_starts_clan_for_a_machine_frozen_in_the_file() {
         build_host: None,
         target: None,
         log: None,
+        wait_seconds: 0,
+        poll_seconds: 0,
     };
 
     // Control: nothing frozen, so it goes through.

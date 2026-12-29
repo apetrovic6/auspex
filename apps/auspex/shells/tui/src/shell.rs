@@ -47,6 +47,7 @@ use auspex_effects::deploylog::{
 use auspex_effects::fleetlock::{self, FleetLock};
 use auspex_effects::freeze::FreezeStore;
 use auspex_effects::nix::EvalItem;
+use auspex_effects::reboot::{Asked, RebootEnd};
 use auspex_effects::{CancellationToken, Cancelled};
 use crux_core::Request;
 use crux_core::capability::Operation;
@@ -1173,6 +1174,7 @@ impl Shell {
             kind: match op.kind {
                 ActionKind::Update => LoggedKind::Deploy,
                 ActionKind::Build => LoggedKind::Build,
+                ActionKind::Reboot => LoggedKind::Reboot,
             },
             machine: op.machine.clone(),
             fleet_commit: None,
@@ -1311,13 +1313,16 @@ impl Shell {
     ///
     /// Why the update must not start: the machine is frozen, or the state cannot be read.
     pub async fn freeze_gate(&self, machine: &str) -> Result<(), String> {
+        self.frozen_gate(machine, "updating").await
+    }
+
+    /// [`Self::freeze_gate`], saying what is not being done.
+    async fn frozen_gate(&self, machine: &str, doing: &str) -> Result<(), String> {
         match self.read_freezes().await {
-            Ok(set) if set.contains(machine) => {
-                Err(format!("{machine} is frozen; not updating it"))
-            }
+            Ok(set) if set.contains(machine) => Err(format!("{machine} is frozen; not {doing} it")),
             Ok(_) => Ok(()),
             Err(why) => Err(format!(
-                "could not read which machines are frozen ({why}); not updating {machine}"
+                "could not read which machines are frozen ({why}); not {doing} {machine}"
             )),
         }
     }
@@ -1445,6 +1450,21 @@ impl Shell {
         self.start_action(op, move |shell, end| shell.resolve(&mut request, end));
     }
 
+    /// The reboot's ssh and wait, each step of it a line of the Log tab.
+    async fn reboot(
+        &self,
+        op: &auspex_core::effects::ActionRequest,
+        token: &CancellationToken,
+        key: Option<u64>,
+    ) -> RebootEnd {
+        self.backend
+            .reboot(op, token, &|text| {
+                let text = auspex_domain::text::sanitize_line(text);
+                self.output.push_to(key, Stream::Note, &text);
+            })
+            .await
+    }
+
     /// Runs `op` and hands its end to `answer`: `Shell::run_action` without the core's
     /// request, so a test can ask for an update directly, as a core that is behind the file
     /// would.
@@ -1466,22 +1486,31 @@ impl Shell {
         self.output.push_to(key, Stream::Note, &op.start_note());
         let shell = Arc::clone(self);
         self.tasks.spawn(async move {
-            // An update is the one action that can lift nothing a freeze holds: asked again, here.
-            let gate = if op.kind == ActionKind::Update {
+            // What changes a machine can lift nothing a freeze holds: asked again, here.
+            let gate = if op.kind == ActionKind::Build {
+                Ok(())
+            } else {
                 // A panic reading the file is a refusal (nothing was done), not a lost answer.
-                match guarded(shell.freeze_gate(&op.machine)).await {
+                let doing = if op.kind == ActionKind::Reboot {
+                    "rebooting"
+                } else {
+                    "updating"
+                };
+                match guarded(shell.frozen_gate(&op.machine, doing)).await {
                     Ok(gate) => gate,
                     Err(Panicked(why)) => Err(internal_error(&why)),
                 }
-            } else {
-                Ok(())
             };
             // The row is written only for an action that starts: a refused one is not a deploy
             // that was tried.
             let gate_refused = gate.is_err();
             let started = AtomicBool::new(false);
             let (logged, ran) = if let Err(reason) = gate {
-                (None, Ok(Ok(Err(reason))))
+                (None, Ok(Did::Ran(Ok(Err(reason)))))
+            } else if op.kind == ActionKind::Reboot {
+                let logged = Some(shell.log_action(&op));
+                let ran = guarded(shell.reboot(&op, &token, key)).await;
+                (logged, ran.map(Did::Reboot))
             } else {
                 // A machine of an update of all has its row open already when it was drained, and
                 // closes it when its run ends (with the wait, the uncordon); a lone `u` or `b` has
@@ -1508,30 +1537,16 @@ impl Shell {
                     },
                 ))
                 .await;
-                (logged, ran)
+                (logged, ran.map(Did::Ran))
             };
             shell.forget(op.id);
-            // A panic in the call: before `clan` was started it is a refusal like any other (nothing
-            // was done to the machine); after, the machine may be half updated, so it is a failure,
-            // whatever kind of action it was, and the node stays cordoned.
             let started = started.load(Ordering::SeqCst);
             let end = match ran {
-                Ok(ran) => action_end(&shell.output, key, &op, gate_refused, started, ran),
-                Err(Panicked(why)) if started => {
-                    let end = ActionEnd::internal(&why);
-                    shell
-                        .output
-                        .push_to(key, Stream::Note, &end.summary.join(" "));
-                    end
+                Ok(Did::Ran(ran)) => {
+                    action_end(&shell.output, key, &op, gate_refused, started, ran)
                 }
-                Err(Panicked(why)) => action_end(
-                    &shell.output,
-                    key,
-                    &op,
-                    gate_refused,
-                    started,
-                    Ok(Err(internal_error(&why))),
-                ),
+                Ok(Did::Reboot(end)) => reboot_end(&shell.output, key, end),
+                Err(why) => panicked_end(&shell.output, key, &op, gate_refused, started, &why),
             };
             if key.is_none() {
                 shell.output.finish(&ended_line(&end));
@@ -1565,6 +1580,103 @@ impl Shell {
             }
             answer(&shell, end);
         });
+    }
+}
+
+/// The end of an action whose call panicked. Before `clan` was started that is a refusal like any
+/// other (nothing was done to the machine); after, the machine may be half updated, so it is a
+/// failure, whatever kind of action it was, and the node stays cordoned. A reboot's script may
+/// have been sent, and nothing here can tell.
+fn panicked_end(
+    output: &Output,
+    key: Option<u64>,
+    op: &auspex_core::effects::ActionRequest,
+    refused: bool,
+    started: bool,
+    Panicked(why): &Panicked,
+) -> ActionEnd {
+    let reboot = op.kind == ActionKind::Reboot;
+    if !started && !reboot {
+        let ran = Ok(Err(internal_error(why)));
+        return action_end(output, key, op, refused, started, ran);
+    }
+    let mut end = ActionEnd::internal(why);
+    if reboot {
+        end.summary
+            .push("the machine may be rebooting, so check it".to_owned());
+    }
+    output.push_to(key, Stream::Note, &end.summary.join(" "));
+    end
+}
+
+/// What an action's task got back.
+enum Did {
+    /// A program that ran, or did not.
+    Ran(Result<Result<ClanRun, String>, Cancelled>),
+    Reboot(RebootEnd),
+}
+
+/// How a reboot ended, in the words of the status bar, the Log tab and the action log.
+fn reboot_end(output: &Output, key: Option<u64>, end: RebootEnd) -> ActionEnd {
+    let (result, exit_code, why) = match end {
+        RebootEnd::Rebooted => (
+            ActionResult::Succeeded,
+            None,
+            "rebooted: it answers with a new boot id".to_owned(),
+        ),
+        RebootEnd::NotBack(why) => (
+            ActionResult::TimedOut,
+            None,
+            format!("the reboot was asked for, and it is not back: {why}"),
+        ),
+        RebootEnd::MayHaveBeenAsked(why) => (
+            ActionResult::TimedOut,
+            None,
+            format!(
+                "the reboot may or may not have been asked for, and no new boot id was seen, so \
+                 check it: {why}"
+            ),
+        ),
+        RebootEnd::Errored { code, why } => (
+            ActionResult::Failed,
+            Some(code),
+            format!(
+                "sudo or systemctl reported an error (exit {code}): {why}; if a shutdown was \
+                 already under way the machine may still reboot, so check it"
+            ),
+        ),
+        RebootEnd::Refused { code, why } => (
+            ActionResult::Failed,
+            Some(code),
+            format!(
+                "sudo or systemctl could not be run (exit {code}), so nothing was asked: {why}"
+            ),
+        ),
+        RebootEnd::NotAsked(why) => (
+            ActionResult::Failed,
+            None,
+            format!("the reboot was not asked for: {why}"),
+        ),
+        RebootEnd::Cancelled(asked) => (
+            ActionResult::Cancelled,
+            None,
+            match asked {
+                Asked::No => "cancelled: the reboot was not asked for",
+                Asked::Unknown => "cancelled: the machine may or may not reboot, so check it",
+                Asked::Yes => {
+                    "stopped waiting: the reboot was asked for and goes ahead all the same"
+                }
+            }
+            .to_owned(),
+        ),
+    };
+    let why = auspex_domain::text::sanitize_line(&why);
+    output.push_to(key, Stream::Note, &why);
+    ActionEnd {
+        result,
+        exit_code,
+        summary: vec![why],
+        explanation: None,
     }
 }
 
@@ -1961,6 +2073,8 @@ mod tests {
     #[test]
     fn a_stop_before_clan_was_spawned_is_a_refusal_only_in_a_roll() {
         let request = |kind, log| auspex_core::effects::ActionRequest {
+            wait_seconds: 0,
+            poll_seconds: 0,
             id: RequestId(1),
             kind,
             machine: "luna".to_owned(),

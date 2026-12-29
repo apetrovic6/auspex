@@ -11,7 +11,8 @@ use crate::text::{sanitize_line, sanitized_tail, single_quote};
 /// several lines, so older entries can drop out.
 pub const JOURNAL_LINES: usize = 200;
 
-/// The longest line shown, in characters; a longer one is cut and ends in `…`.
+/// The longest line shown, in characters; a longer one is cut there, and the `…` that says so
+/// is one character more.
 pub const MAX_JOURNAL_LINE: usize = 1000;
 
 /// The most leading blanks kept: a continuation line is indented under its message.
@@ -162,23 +163,21 @@ fn shown(line: &str) -> (String, bool) {
 pub fn parse_journal(stdout: &str, stderr: &str, head_cut: bool) -> Result<Journal, String> {
     let partial = permission_hint(stderr);
     let mut cut = head_cut;
-    let says = |l: &str| !l.trim().is_empty() && l.trim() != "-- No entries --";
+    // Judged as it will be shown: a line of control characters only says nothing.
+    let says = |l: &str| !sanitize_line(l).trim().is_empty() && l.trim() != "-- No entries --";
     // Blank lines after it do not count: they are not shown, and would leave "no lines".
     let only_line = !stdout.lines().skip(1).any(says);
     let mut lines: Vec<String> = stdout
         .lines()
         .enumerate()
         .filter(|(i, l)| says(l) && (!head_cut || *i > 0 || only_line))
-        .filter_map(|(i, l)| {
+        .map(|(i, l)| {
             let (mut line, shortened) = shown(l);
             cut |= shortened;
-            if line.trim().is_empty() {
-                return None;
-            }
             if head_cut && i == 0 {
                 line.insert(0, '…');
             }
-            Some(line)
+            line
         })
         .collect();
     if let Some(extra) = lines.len().checked_sub(JOURNAL_LINES).filter(|n| *n > 0) {
@@ -383,5 +382,16 @@ mod tests {
             "No journal files were opened due to insufficient permissions."
         ));
         assert!(!permission_hint("Failed to add match: Invalid argument"));
+    }
+
+    /// After a cut at the start, a following line that shows as nothing must not be the reason
+    /// the cut line is dropped.
+    #[test]
+    fn a_line_of_control_characters_does_not_count_after_a_cut() {
+        let got = parse_journal("tail of an entry\n\u{1b}[0m\u{7}\n", "", true).unwrap();
+        let Journal::Lines { lines, .. } = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(lines, ["…tail of an entry"]);
     }
 }

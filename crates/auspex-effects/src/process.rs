@@ -427,7 +427,8 @@ impl Head {
 /// "Host key verification failed.", nix's `error:` line), so stderr keeps its tail.
 #[derive(Debug)]
 pub struct Tail {
-    pub buf: Vec<u8>,
+    /// What is kept, and up to `cap` more: see [`Self::bytes`].
+    buf: Vec<u8>,
     scratch: Vec<u8>,
     cap: usize,
     pub done: bool,
@@ -459,13 +460,27 @@ impl Tail {
             Err(_) => self.done = true,
             Ok(n) => {
                 self.buf.extend_from_slice(&self.scratch[..n]);
-                if self.buf.len() > self.cap {
-                    let excess = self.buf.len() - self.cap;
-                    self.buf.drain(..excess);
-                    self.truncated = true;
+                self.truncated |= self.buf.len() > self.cap;
+                // Moving what is kept to the front on every read would copy the whole cap each
+                // time; twice the cap moves each byte about once.
+                if self.buf.len() > self.cap.saturating_mul(2) {
+                    self.buf.drain(..self.buf.len() - self.cap);
                 }
             }
         }
+    }
+
+    /// The last `cap` bytes read.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[self.buf.len().saturating_sub(self.cap)..]
+    }
+
+    /// [`Self::bytes`], taken.
+    #[must_use]
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        self.buf.drain(..self.buf.len().saturating_sub(self.cap));
+        self.buf
     }
 
     /// Reads an optional pipe; a missing one is already at EOF.
@@ -689,7 +704,10 @@ impl Stdout {
     fn finish(self) -> (Vec<u8>, bool, bool) {
         match self {
             Self::Head(h) => (h.buf, h.truncated, h.eof),
-            Self::Tail(t) => (t.buf, t.truncated, t.eof),
+            Self::Tail(t) => {
+                let (truncated, eof) = (t.truncated, t.eof);
+                (t.into_bytes(), truncated, eof)
+            }
         }
     }
 }
@@ -782,7 +800,7 @@ async fn run_keeping(
         stdout_truncated,
         stdout_eof,
         stdout,
-        stderr: err.buf,
+        stderr: err.into_bytes(),
     })
 }
 
@@ -1062,7 +1080,30 @@ mod tests {
         while !t.done {
             t.step(&mut r).await;
         }
-        assert_eq!(t.buf.len(), 100);
-        assert!(t.buf.ends_with(b"aend"));
+        assert_eq!(t.bytes().len(), 100);
+        assert!(t.bytes().ends_with(b"aend"));
+        assert!(t.truncated);
+    }
+
+    /// The kept bytes are moved only now and then, and what is read back is the same as if
+    /// they were moved on every read.
+    #[tokio::test]
+    async fn a_tail_compacts_rarely_and_keeps_exactly_the_end() {
+        let data: Vec<u8> = (0..5000u32)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let mut t = Tail::new(100);
+        let mut held = 0;
+        for (n, chunk) in data.chunks(7).enumerate() {
+            let mut r: &[u8] = chunk;
+            t.step(&mut r).await;
+            let read = data.len().min((n + 1) * 7);
+            assert_eq!(t.bytes(), &data[read.saturating_sub(100)..read], "read {n}");
+            assert_eq!(t.truncated, read > 100);
+            assert!(t.buf.len() <= 200, "{}", t.buf.len());
+            held = held.max(t.buf.len());
+        }
+        assert!(held > 150, "moved on every read: {held}");
+        assert_eq!(t.into_bytes(), data[data.len() - 100..]);
     }
 }

@@ -18,7 +18,7 @@ use auspex_core::effects::{
     PrometheusRequest, ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
 };
 use auspex_domain::behind::{BehindAnswer, BehindUnknown};
-use auspex_domain::fleet::ConnectTimeout;
+use auspex_domain::fleet::{ConnectTimeout, Target, is_plain_name};
 use auspex_domain::observe::ProbeOutcome;
 use auspex_domain::preflight::TreeState;
 use auspex_domain::runners::{ForgeAnswer, Scope};
@@ -30,6 +30,7 @@ use auspex_effects::forge::{self, Token};
 use auspex_effects::http::HttpClient;
 use auspex_effects::kube::{self, KubeParams};
 use auspex_effects::nix::{self, EvalItem, EvalMachine, EvalParams, FlakeRef};
+use auspex_effects::reboot::{self, RebootEnd, RebootWait};
 use auspex_effects::ssh::{self, ControlDir, ProbeParams};
 use auspex_effects::{
     CancellationToken, Cancelled, act, alertmanager, behind, dns, journal, narinfo, preflight,
@@ -388,6 +389,20 @@ impl Backend {
         }
     }
 
+    /// `Effect::RunAction` of a reboot: not a program of the fleet, so not [`Self::run_action`].
+    /// `say` gets a line at each step.
+    pub async fn reboot(
+        &self,
+        op: &ActionRequest,
+        cancel: &CancellationToken,
+        say: &(dyn Fn(&str) + Sync),
+    ) -> RebootEnd {
+        match self {
+            Self::Real(r) => r.reboot(op, cancel, say).await,
+            Self::Demo(d) => d.reboot(op, cancel, say).await,
+        }
+    }
+
     /// `Effect::Kube`: one call to the cluster; a drain's output goes to `sink`.
     ///
     /// # Errors
@@ -724,10 +739,10 @@ impl Real {
             .map(|p| (self.kubectl.clone(), p.clone()))
     }
 
-    /// These adapters with `ssh` and its control directory as given: for this crate's tests of
-    /// how long a journal query may take.
-    #[cfg(test)]
-    pub(crate) fn with_ssh(mut self, ssh: OsString, control_dir: &std::path::Path) -> Self {
+    /// These adapters with `ssh` and its control directory as given: for this crate's tests, which
+    /// run a journal query or a reboot against a fake `ssh`. Nothing but a test calls this.
+    #[must_use]
+    pub fn with_ssh(mut self, ssh: OsString, control_dir: &std::path::Path) -> Self {
         self.ssh = ssh;
         self.control_dir = ControlDir::prepare(control_dir).map_err(|e| e.0);
         self
@@ -1353,6 +1368,40 @@ impl Real {
         })
     }
 
+    /// The probe's ssh (control directory, approval, deadline) with the reboot script, once.
+    /// The name is checked again and the target parsed again: a request that fails either asks
+    /// nothing.
+    pub async fn reboot(
+        &self,
+        op: &ActionRequest,
+        cancel: &CancellationToken,
+        say: &(dyn Fn(&str) + Sync),
+    ) -> RebootEnd {
+        if !is_plain_name(&op.machine) {
+            return RebootEnd::NotAsked("refused: not a plain machine name".to_owned());
+        }
+        let target = match op.target.as_deref().map(Target::parse) {
+            Some(Ok(t)) => t,
+            Some(Err(e)) => return RebootEnd::NotAsked(format!("refused: {e}")),
+            None => return RebootEnd::NotAsked("refused: no usable ssh target".to_owned()),
+        };
+        let control_dir = match &self.control_dir {
+            Ok(d) => d,
+            Err(why) => return RebootEnd::NotAsked(format!("ssh cannot be used: {why}")),
+        };
+        let mut params = ProbeParams::new(control_dir);
+        params.ssh_program = &self.ssh;
+        params.connect_timeout = self.connect_timeout;
+        params.control_persist = self.control_persist;
+        params.approval_deadline = self.approval_deadline;
+        params.deadline = self.probe_deadline;
+        let wait = RebootWait {
+            timeout: Duration::from_secs(op.wait_seconds),
+            poll: Duration::from_secs(op.poll_seconds.max(1)),
+        };
+        reboot::reboot(&target, &params, wait, cancel, say).await
+    }
+
     /// `Update`: resolve the fleet's pinned `clan` (a build of `clan-cli` the first time, which
     /// can take minutes and is said in the output), then run it. `Build`: `nix build` here.
     ///
@@ -1410,6 +1459,10 @@ impl Real {
                 starting();
                 let work = act::update(&binary.path, &flake, &op.machine, &params, cancel, tx);
                 pump(work, &mut rx, &forward).await?
+            }
+            // [`Self::reboot`]: a reboot has no program here to run.
+            ActionKind::Reboot => {
+                return Ok(Err("refused: a reboot is not run this way".to_owned()));
             }
             ActionKind::Build => {
                 let local = clan::current_system();

@@ -358,7 +358,7 @@ Acceptance:
 ### Step 3: Health
 
 - **Full probe** per class, plus Alertmanager alerts.
-- **Badges `⚠` and `⟳`.** `J` opens a failed unit's journal; `R` reboots after typed
+- **Badges `⚠` and `⟳`.** `J` opens a failed unit's journal; `X` reboots after typed
   confirmation.
 - **"N commits behind"** (built), and how many of those commits touch files that machine
   imports (not built).
