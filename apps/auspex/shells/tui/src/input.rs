@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use auspex_core::{ConfirmKind, Event, Mode, Phase, ViewModel};
+use auspex_core::{ConfirmKind, Event, InspectEvent, Mode, Phase, ViewModel};
 use auspex_domain::text::sanitize_line;
 use crossterm::event::KeyCode;
 
@@ -99,6 +99,9 @@ pub struct Input {
     /// The vars tab's first visible row, set and clamped as [`Self::diff_scroll`] is. Whether
     /// the tab is open is the core's ([`Screen::vars`]).
     pub vars_scroll: usize,
+    /// What is typed and scrolled in the config inspector (`i`); whether it is open is the
+    /// core's ([`Screen::inspector`]).
+    pub inspector: crate::inspector::Inspector,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -121,6 +124,8 @@ pub struct Screen {
     pub history: bool,
     /// The core's vars tab is open.
     pub vars: bool,
+    /// The core's config inspector is open: it takes every key.
+    pub inspector: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -146,6 +151,7 @@ impl Screen {
             journal: view.journal.as_ref().map(crate::journal::read_from),
             history: view.history.is_some(),
             vars: view.vars.is_some(),
+            inspector: view.inspector.is_some(),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -199,6 +205,9 @@ impl Input {
             let yes = matches!(key.text(), Some('y' | 'Y'))
                 || (kind == ConfirmKind::Quit && key == Key::ctrl('c'));
             return vec![Event::ConfirmAnswer(yes)];
+        }
+        if screen.inspector {
+            return self.inspector.key(key, keymap);
         }
         if let Some(prompt) = self.prompt.take() {
             return self.prompt_key(prompt, key, screen);
@@ -331,6 +340,10 @@ impl Input {
             Action::Shell => vec![Event::ShellSelected],
             Action::Reboot => vec![Event::RebootSelected],
             Action::Freeze => vec![Event::ToggleFreeze],
+            Action::Inspect => {
+                self.inspector.reset();
+                vec![Event::Inspect(InspectEvent::Open)]
+            }
             Action::Down => vec![Event::MoveDown(n)],
             Action::Up => vec![Event::MoveUp(n)],
             // Counted: `n` half pages as one move of `n * max(page / 2, 1)` rows (the core's
@@ -487,7 +500,8 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
-            | Action::Freeze => {}
+            | Action::Freeze
+            | Action::Inspect => {}
         }
         Vec::new()
     }
@@ -574,7 +588,8 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
-            | Action::Freeze => {}
+            | Action::Freeze
+            | Action::Inspect => {}
         }
         Vec::new()
     }
@@ -618,7 +633,8 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
-            | Action::Freeze => {}
+            | Action::Freeze
+            | Action::Inspect => {}
         }
         Vec::new()
     }
@@ -682,7 +698,8 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
-            | Action::Freeze => {}
+            | Action::Freeze
+            | Action::Inspect => {}
         }
         Vec::new()
     }

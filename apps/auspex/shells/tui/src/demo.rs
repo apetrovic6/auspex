@@ -502,6 +502,8 @@ impl VarsRuns {
 /// own tests, to make the evaluator or Alertmanager misbehave in ways the shell must not hide.
 #[derive(Debug, Default)]
 pub struct Demo {
+    /// Run the config inspector's real adapter (with a fake `nix`) instead of the demo's tree.
+    pub inspect_with: Option<auspex_effects::inspect::Params>,
     /// Machines the evaluator finishes without a result for.
     pub omit_from_eval: Vec<String>,
     /// The evaluator's stream ends with no `Finished` at all.

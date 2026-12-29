@@ -417,6 +417,24 @@ impl Backend {
         }
     }
 
+    /// `Effect::Inspect`: the config inspector's evaluator, until `jobs` is closed or `cancel`
+    /// fires.
+    pub async fn inspect_session(
+        &self,
+        jobs: tokio::sync::mpsc::UnboundedReceiver<auspex_effects::inspect::Job>,
+        cancel: CancellationToken,
+    ) {
+        match self {
+            Self::Real(r) => r.inspect_session(jobs, cancel).await,
+            Self::Demo(d) => match &d.inspect_with {
+                Some(params) => {
+                    auspex_effects::inspect::session(params.clone(), jobs, cancel).await;
+                }
+                None => crate::demo_inspect::session(jobs, cancel).await,
+            },
+        }
+    }
+
     /// `Effect::Tree`: the state of the fleet repository, for the plan of an update of all.
     ///
     /// # Errors
@@ -987,6 +1005,19 @@ impl Real {
         params.deadline = self.probe_deadline;
         params.runner_glob = self.runner_glob.as_deref();
         ssh::probe(&op.target, op.class, &params, cancel).await
+    }
+
+    async fn inspect_session(
+        &self,
+        jobs: tokio::sync::mpsc::UnboundedReceiver<auspex_effects::inspect::Job>,
+        cancel: CancellationToken,
+    ) {
+        let params = auspex_effects::inspect::Params {
+            program: self.nix.clone(),
+            timeout: self.eval_timeout,
+            max_memory_mib: self.max_memory_mib,
+        };
+        auspex_effects::inspect::session(params, jobs, cancel).await;
     }
 
     async fn evaluate(

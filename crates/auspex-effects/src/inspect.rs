@@ -1,0 +1,549 @@
+//! The config inspector's evaluator: one long-lived `nix repl` child per inspector session.
+//!
+//! # How `nix repl` behaves on pipes (measured with nix 2.35)
+//!
+//! No prompt and no echo; each input line is answered as it arrives, so the pipes need no
+//! terminal. Values go to stdout, coloured with ANSI even under `NO_COLOR`; errors and `trace:`
+//! lines go to stderr, after a two-line banner. A printed string is one line: only `\`, `"`,
+//! newline, carriage return, tab and `${` are escaped, every other byte is raw. An error leaves
+//! the repl running.
+//!
+//! # Framing
+//!
+//! After each expression the line `builtins.trace "M" "M"` is sent, `M` random for that request.
+//! It puts `trace: M` on stderr and `"M"` on stdout, so both streams say where the answer ends
+//! and nothing a configuration prints can be taken for it: it cannot know `M`.
+//!
+//! # Limits
+//!
+//! A request has a time limit and its output a byte limit; past either, on cancellation and on
+//! exit the whole process group is killed and reaped, and the next request starts a new repl.
+//! The evaluator's heap is capped with `GC_MAXIMUM_HEAP_SIZE`, past which nix aborts with
+//! "out of memory". (Not an address-space limit: nix reserves far more than it uses, and macOS
+//! cannot set one.)
+//!
+//! Nothing an answer holds is logged here: not values, not error texts.
+
+use std::ffi::OsString;
+use std::hash::{BuildHasher as _, Hasher as _};
+use std::time::Duration;
+
+use auspex_domain::fleet::MachineClass;
+use auspex_domain::inspect::{
+    Answer, NAMES_SHOWN, Path, STRING_BYTES, Segment, Value, parse_answer,
+};
+use auspex_domain::text::sanitize_line;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
+
+use crate::Cancelled;
+use crate::nix::FlakeRef;
+use crate::process::{OnExit, PIPE_GRACE, Spawned, command, spawn};
+
+/// The most one request may print on stdout.
+pub const ANSWER_CAP: usize = 1024 * 1024;
+/// The stderr kept: its end, where the error is.
+const STDERR_KEPT: usize = 64 * 1024;
+/// How many lines of an error are kept.
+const ERROR_LINES: usize = 12;
+
+/// What the evaluator runs and how long it may take.
+#[derive(Debug, Clone)]
+pub struct Params {
+    /// The `nix` program.
+    pub program: OsString,
+    /// The bound on one request, the flake's loading included.
+    pub timeout: Duration,
+    /// The evaluator's largest heap, MiB.
+    pub max_memory_mib: u32,
+}
+
+/// One node to look at.
+#[derive(Debug)]
+pub struct Job {
+    pub flake: String,
+    pub machine: String,
+    pub class: MachineClass,
+    pub path: Path,
+    /// Whether a leaf's value may be sent.
+    pub reveal: bool,
+    /// Cancelling it ends the repl.
+    pub cancel: CancellationToken,
+    pub reply: oneshot::Sender<Result<Answer, Cancelled>>,
+}
+
+/// A Nix string literal holding `s`. Every `$` is escaped, so nothing in it can interpolate.
+#[must_use]
+pub fn nix_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The expression for `path` under `root`. Names are data: each is a string literal, and one
+/// with other control characters, which must not reach the repl's line, is built with
+/// `fromJSON`.
+#[must_use]
+pub fn path_expr(root: &str, path: &[Segment]) -> String {
+    let mut out = root.to_owned();
+    for segment in path {
+        out = match segment {
+            Segment::Index(i) => format!("(builtins.elemAt {out} {i})"),
+            Segment::Attr(a) if a.chars().any(|c| c.is_control() && !"\n\r\t".contains(c)) => {
+                let json = serde_json::Value::String(a.clone()).to_string();
+                // JSON leaves DEL and C1 raw.
+                let json: String = json
+                    .chars()
+                    .map(|c| {
+                        if c.is_control() {
+                            format!("\\u{:04x}", u32::from(c))
+                        } else {
+                            c.to_string()
+                        }
+                    })
+                    .collect();
+                format!(
+                    "(builtins.getAttr (builtins.fromJSON {}) {out})",
+                    nix_string(&json)
+                )
+            }
+            Segment::Attr(a) => format!("{out}.{}", nix_string(a)),
+        };
+    }
+    out
+}
+
+/// The function that looks at a node: one string, a JSON header, a newline and the payload.
+/// Strings are cut here and sent raw, so a cut through a character cannot fail the answer.
+fn describe_line() -> String {
+    format!(
+        "__auspex_d = reveal: v: let t = builtins.typeOf v; h = a: p: builtins.toJSON a + \"\\n\" + p; \
+         in if t == \"set\" && v ? type && (builtins.tryEval (v.type == \"derivation\")).value \
+         then h {{ t = \"drv\"; }} (if v ? name then toString v.name else \"?\") \
+         else if t == \"set\" then let names = builtins.attrNames v; n = builtins.length names; in \
+         h {{ t = \"set\"; inherit n; }} (builtins.toJSON (builtins.genList (builtins.elemAt names) \
+         (if n < {NAMES_SHOWN} then n else {NAMES_SHOWN}))) \
+         else if t == \"list\" then h {{ t = \"list\"; n = builtins.length v; }} \"\" \
+         else if t == \"lambda\" then h {{ t = \"function\"; }} \"\" \
+         else if !reveal then h {{ inherit t; hidden = true; }} \"\" \
+         else if t == \"string\" then h {{ t = \"string\"; n = builtins.stringLength v; }} \
+         (builtins.substring 0 {STRING_BYTES} v) \
+         else if t == \"path\" then h {{ inherit t; }} (toString v) \
+         else h {{ inherit t; }} (builtins.toJSON v)"
+    )
+}
+
+/// The line that asks which revision the flake is.
+const SOURCE_EXPR: &str = "builtins.toJSON { rev = __auspex_f.sourceInfo.shortRev or null; \
+                           dirty = __auspex_f.sourceInfo.dirtyShortRev or null; }";
+
+fn shown_source(json: &[u8]) -> String {
+    let value: serde_json::Value = serde_json::from_slice(json).unwrap_or_default();
+    let get = |k: &str| {
+        value
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_line)
+    };
+    match (get("rev"), get("dirty")) {
+        (Some(rev), _) => format!("rev {rev}"),
+        (None, Some(dirty)) => format!(
+            "rev {} + uncommitted changes",
+            dirty.trim_end_matches("-dirty")
+        ),
+        (None, None) => "not a git revision".to_owned(),
+    }
+}
+
+/// The string a printed line holds: inside the first and last quote, unescaped. Bytes, since
+/// a cut string need not be UTF-8.
+fn unquote(line: &[u8]) -> Option<Vec<u8>> {
+    let start = line.iter().position(|&b| b == b'"')?;
+    let end = line.iter().rposition(|&b| b == b'"')?;
+    let mut bytes = line.get(start + 1..end)?.iter().copied();
+    let mut out = Vec::with_capacity(end - start);
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        out.push(match bytes.next()? {
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            other => other,
+        });
+    }
+    Some(out)
+}
+
+/// The part of nix's stderr that says what went wrong.
+fn error_text(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<String> = text
+        .lines()
+        .map(sanitize_line)
+        .filter(|l| !l.is_empty() && !l.starts_with('…'))
+        .collect();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("error:"))
+        .unwrap_or_else(|| lines.len().saturating_sub(ERROR_LINES));
+    let mut kept: Vec<&str> = lines[from..]
+        .iter()
+        .take(ERROR_LINES)
+        .map(String::as_str)
+        .collect();
+    if kept.is_empty() {
+        kept.push("error: nix said nothing");
+    }
+    kept.join("\n")
+}
+
+fn marker() -> String {
+    // `RandomState` is seeded from the system; no dependency for one unguessable word.
+    let word = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    format!("auspex-{:016x}{:016x}", word(), word())
+}
+
+/// Why a request got no answer. The repl is dead or must be.
+enum Broken {
+    Cancelled,
+    Failed(String),
+}
+
+struct Repl {
+    child: Spawned,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    source: Option<String>,
+    /// What this repl was loaded with.
+    loaded: (String, String, MachineClass),
+}
+
+/// The lines before the answer's end, from each stream. `out` is `None` when nothing but
+/// blank lines was printed: the expression failed, and `err` says why.
+struct Said {
+    out: Option<Vec<u8>>,
+    err: Vec<u8>,
+}
+
+/// The offset of the line in `buf` that holds `needle`, once that line is whole.
+fn line_with(buf: &[u8], needle: &[u8]) -> Option<usize> {
+    let at = buf.windows(needle.len()).position(|w| w == needle)?;
+    buf[at..].contains(&b'\n').then(|| {
+        buf[..at]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |n| n + 1)
+    })
+}
+
+impl Repl {
+    fn start(params: &Params, job: &Job) -> Result<Self, String> {
+        let mut cmd = command(&params.program)
+            .map_err(|e| format!("cannot run {}: {e}", params.program.to_string_lossy()))?;
+        cmd.args([
+            "repl",
+            "--quiet",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "--option",
+            "debugger-on-trace",
+            "false",
+            "--option",
+            "accept-flake-config",
+            "false",
+        ])
+        .current_dir("/")
+        .env(
+            "GC_MAXIMUM_HEAP_SIZE",
+            (u64::from(params.max_memory_mib.max(1)) << 20).to_string(),
+        );
+        let mut child = spawn(cmd, true, OnExit::KillGroup, None)
+            .map_err(|e| format!("cannot start nix repl: {e}"))?;
+        let (Some(stdin), Some(stdout), Some(stderr)) = (
+            child.child.stdin.take(),
+            child.child.stdout.take(),
+            child.child.stderr.take(),
+        ) else {
+            return Err("cannot start nix repl: no pipes".to_owned());
+        };
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+            source: None,
+            loaded: (job.flake.clone(), job.machine.clone(), job.class),
+        })
+    }
+
+    /// Sends `lines` and reads up to the marker on both streams.
+    async fn ask(
+        &mut self,
+        lines: &str,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Said, Broken> {
+        let mark = marker();
+        let input = format!("{lines}\nbuiltins.trace \"{mark}\" \"{mark}\"\n");
+        let traced = format!("trace: {mark}");
+        let quoted = format!("\"{mark}\"");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut out_chunk, mut err_chunk) = (vec![0; 8192], vec![0; 8192]);
+        let (mut out_eof, mut err_eof, mut written) = (false, false, false);
+        let stdin = &mut self.stdin;
+        let write = async move {
+            // A broken pipe shows as the end of stdout, with the reason on stderr.
+            let _ = stdin.write_all(input.as_bytes()).await;
+            let _ = stdin.flush().await;
+        };
+        tokio::pin!(write);
+        let mut give_up = None;
+        loop {
+            if let (Some(o), Some(e)) = (
+                line_with(&out, quoted.as_bytes()),
+                line_with(&err, traced.as_bytes()),
+            ) {
+                let answer = out[..o]
+                    .split(|&b| b == b'\n')
+                    .rfind(|l| l.contains(&b'"'))
+                    .map(<[u8]>::to_vec);
+                err.truncate(e);
+                return Ok(Said { out: answer, err });
+            }
+            if out_eof && err_eof {
+                return Err(Broken::Failed(format!(
+                    "nix repl ended\n{}",
+                    error_text(&err)
+                )));
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(Broken::Cancelled),
+                () = sleep_until(deadline) => return Err(Broken::Failed(
+                    "the evaluation timed out; the next request starts a new nix repl".to_owned(),
+                )),
+                // Gone, but something still holds a pipe open.
+                () = sleep_until(give_up.unwrap_or(deadline)), if give_up.is_some() => {
+                    (out_eof, err_eof) = (true, true);
+                }
+                () = &mut write, if !written => written = true,
+                n = self.stdout.read(&mut out_chunk), if !out_eof => match n {
+                    Ok(0) | Err(_) => {
+                        out_eof = true;
+                        give_up = Some(Instant::now() + PIPE_GRACE);
+                    }
+                    Ok(n) => {
+                        out.extend_from_slice(&out_chunk[..n]);
+                        if out.len() > ANSWER_CAP {
+                            return Err(Broken::Failed(format!(
+                                "the answer is larger than {} KiB",
+                                ANSWER_CAP >> 10
+                            )));
+                        }
+                    }
+                },
+                n = self.stderr.read(&mut err_chunk), if !err_eof => match n {
+                    Ok(0) | Err(_) => err_eof = true,
+                    Ok(n) => {
+                        err.extend_from_slice(&err_chunk[..n]);
+                        if err.len() > 2 * STDERR_KEPT {
+                            err.drain(..err.len() - STDERR_KEPT);
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// Defines what every request uses, and finds the revision.
+    async fn load(
+        &mut self,
+        job: &Job,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<(), Broken> {
+        let flake = FlakeRef::new(&job.flake).map_err(|e| Broken::Failed(e.0))?;
+        let root = format!(
+            "__auspex_f.{}.{}.config",
+            job.class.flake_output(),
+            nix_string(&job.machine)
+        );
+        let lines = format!(
+            "__auspex_f = builtins.getFlake {}\n__auspex_c = {root}\n{}",
+            nix_string(flake.as_str()),
+            describe_line()
+        );
+        self.ask(&lines, deadline, cancel).await?;
+        let said = self.ask(SOURCE_EXPR, deadline, cancel).await?;
+        let Some(json) = said.out.as_deref().and_then(unquote) else {
+            return Err(Broken::Failed(error_text(&said.err)));
+        };
+        self.source = Some(shown_source(&json));
+        Ok(())
+    }
+
+    async fn look(
+        &mut self,
+        job: &Job,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Result<Value, String>, Broken> {
+        let line = format!(
+            "__auspex_d {} {}",
+            job.reveal,
+            path_expr("__auspex_c", &job.path)
+        );
+        let said = self.ask(&line, deadline, cancel).await?;
+        let Some(printed) = said.out.as_deref().and_then(unquote) else {
+            return Ok(Err(error_text(&said.err)));
+        };
+        let split = printed.iter().position(|&b| b == b'\n').unwrap_or(0);
+        let header = String::from_utf8_lossy(&printed[..split]);
+        let payload = String::from_utf8_lossy(printed.get(split + 1..).unwrap_or_default());
+        Ok(parse_answer(&header, &payload))
+    }
+}
+
+/// Answers `job` with `repl`, starting one if needed. `Err` when the repl must be ended.
+async fn run(
+    repl: &mut Option<Repl>,
+    params: &Params,
+    job: &Job,
+    cancel: &CancellationToken,
+) -> Result<Answer, Broken> {
+    let deadline = Instant::now() + params.timeout;
+    let wanted = (job.flake.clone(), job.machine.clone(), job.class);
+    if repl.as_ref().is_some_and(|r| r.loaded != wanted)
+        && let Some(mut old) = repl.take()
+    {
+        old.child.kill_and_reap().await;
+    }
+    if repl.is_none() {
+        let started = repl.insert(Repl::start(params, job).map_err(Broken::Failed)?);
+        started.load(job, deadline, cancel).await?;
+    }
+    let Some(repl) = repl.as_mut() else {
+        return Err(Broken::Failed("no nix repl".to_owned()));
+    };
+    let node = repl.look(job, deadline, cancel).await?;
+    Ok(Answer {
+        source: repl.source.clone(),
+        node,
+    })
+}
+
+/// One inspector session: answers `jobs` in order until the sender is dropped or `cancel`
+/// fires, and returns only once the repl and its process group are gone.
+pub async fn session(
+    params: Params,
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+    cancel: CancellationToken,
+) {
+    let mut repl: Option<Repl> = None;
+    loop {
+        let job = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            job = jobs.recv() => match job {
+                Some(job) => job,
+                None => break,
+            },
+        };
+        // The session's end cancels the job in hand too.
+        let stop = job.cancel.child_token();
+        let result = tokio::select! {
+            r = run(&mut repl, &params, &job, &stop) => r,
+            () = cancel.cancelled() => Err(Broken::Cancelled),
+        };
+        let answer = match result {
+            Ok(answer) => Ok(answer),
+            Err(broken) => {
+                if let Some(mut dead) = repl.take() {
+                    dead.child.kill_and_reap().await;
+                }
+                match broken {
+                    Broken::Cancelled => Err(Cancelled),
+                    Broken::Failed(why) => Ok(Answer::failed(why)),
+                }
+            }
+        };
+        let _ = job.reply.send(answer);
+    }
+    if let Some(mut repl) = repl {
+        repl.child.kill_and_reap().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_string_literals_that_cannot_interpolate() {
+        assert_eq!(nix_string("a\"b\\c\n"), r#""a\"b\\c\n""#);
+        assert_eq!(nix_string("${abort 1}"), r#""\${abort 1}""#);
+        assert_eq!(nix_string("$${x}"), r#""\$\${x}""#);
+        let path = [
+            Segment::Attr("a.b".to_owned()),
+            Segment::Index(2),
+            Segment::Attr("e\u{1b}".to_owned()),
+        ];
+        let expr = path_expr("c", &path);
+        assert_eq!(
+            expr,
+            r#"(builtins.getAttr (builtins.fromJSON "\"e\\u001b\"") (builtins.elemAt c."a.b" 2))"#
+        );
+        assert!(!expr.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn printed_strings_are_read_back() {
+        let line = b"\x1b[35;1m\"a\\\"b\\\\n\\n\\${x}\"\x1b[0m";
+        assert_eq!(unquote(line).unwrap(), b"a\"b\\n\n${x}");
+        assert_eq!(unquote(b"no quotes"), None);
+    }
+
+    #[test]
+    fn errors_keep_what_went_wrong() {
+        let stderr =
+            "banner\nerror:\n       … while evaluating\n       at x:\n\n       error: boom\n";
+        assert_eq!(error_text(stderr.as_bytes()), "error: boom");
+    }
+
+    #[test]
+    fn the_source_says_whether_the_tree_is_dirty() {
+        assert_eq!(shown_source(br#"{"rev":"abc","dirty":null}"#), "rev abc");
+        assert_eq!(
+            shown_source(br#"{"rev":null,"dirty":"abc-dirty"}"#),
+            "rev abc + uncommitted changes"
+        );
+    }
+
+    #[test]
+    fn markers_differ() {
+        assert_ne!(marker(), marker());
+    }
+}

@@ -380,6 +380,12 @@ pub fn internal_error(why: &str) -> String {
     format!("internal error: {why}")
 }
 
+impl Internal for auspex_domain::inspect::Answer {
+    fn internal(why: &str) -> Self {
+        Self::failed(internal_error(why))
+    }
+}
+
 impl<T> Internal for Result<T, String> {
     fn internal(why: &str) -> Self {
         Err(internal_error(why))

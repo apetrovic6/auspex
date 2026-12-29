@@ -54,6 +54,8 @@ pub struct ViewModel {
     pub history: Option<HistoryView>,
     /// The vars tab (`v`), while it is open.
     pub vars: Option<VarsView>,
+    /// The config inspector (`i`), while it is open.
+    pub inspector: Option<InspectorView>,
     /// The user asked to quit and nothing is left running. The shell exits once it has drawn
     /// this: every outstanding request has been cancelled, and an action that was running has
     /// been killed, reaped and answered.
@@ -134,6 +136,25 @@ pub enum VarsState {
     Read(VarsReport),
     /// Nothing could be asked, and why.
     Failed(String),
+}
+
+/// The config inspector: a machine's evaluated configuration as a tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectorView {
+    pub machine: String,
+    /// The flake attribute the tree is.
+    pub attribute: String,
+    /// The revision of the flake, once known.
+    pub source: Option<String>,
+    pub tree: auspex_domain::inspect::Rows,
+    /// The cursor's node, as a path.
+    pub selected: String,
+    /// The text names are filtered by.
+    pub filter: String,
+    /// The node being evaluated.
+    pub evaluating: Option<String>,
+    /// Nothing has been answered yet: the flake is still being loaded.
+    pub loading: bool,
 }
 
 /// The journal view: a failed unit of the selected machine.

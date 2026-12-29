@@ -289,7 +289,7 @@ impl Shell {
     fn absorb(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::Render(_) => {}
+                Effect::Render(_) | Effect::Inspect(_) => {}
                 Effect::Inventory(r) => {
                     self.issued.push(r.operation.id);
                     self.inventory.push(r);

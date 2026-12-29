@@ -35,6 +35,7 @@ use auspex_domain::eval::EvalOutcome;
 pub use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::{Machine, MachineClass, Target};
 use auspex_domain::history::{Generations, Timeline};
+pub use auspex_domain::inspect::Answer as InspectAnswer;
 use auspex_domain::journal::{Journal, UnitName};
 use auspex_domain::observe::{ProbeOutcome, PromSample, StorePath};
 use auspex_domain::preflight::TreeState;
@@ -520,6 +521,37 @@ pub type VarsAnswer = Result<VarsReport, String>;
 
 impl Operation for VarsRequest {
     type Output = VarsAnswer;
+}
+
+/// The config inspector's evaluator: one long-lived `nix repl` per `session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectRequest {
+    /// This request.
+    pub id: RequestId,
+    /// Which inspector this is: each has an evaluator of its own.
+    pub session: u64,
+    pub op: InspectOp,
+}
+
+/// What the evaluator is asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectOp {
+    /// Look at one node of `<class's outputs>.<machine>.config`, starting the evaluator if
+    /// there is none.
+    Eval {
+        flake: String,
+        machine: String,
+        class: MachineClass,
+        path: auspex_domain::inspect::Path,
+        /// Whether a leaf's value may be sent. False for a name that looks secret.
+        reveal: bool,
+    },
+    /// End the evaluator. Not answered.
+    Close,
+}
+
+impl Operation for InspectRequest {
+    type Output = InspectAnswer;
 }
 
 /// Resolve hostname targets to addresses, for the shared-IP lint. Targets that are already
@@ -1159,4 +1191,6 @@ pub enum Effect {
     FleetUnlock(FleetUnlockRequest),
     /// [`TreeRequest`]: the state of the fleet repository, for the plan.
     Tree(TreeRequest),
+    /// [`InspectRequest`]: the config inspector's evaluator.
+    Inspect(InspectRequest),
 }

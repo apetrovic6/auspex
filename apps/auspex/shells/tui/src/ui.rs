@@ -133,7 +133,8 @@ impl Ui {
                 vec![Event::ConfirmAnswer(false)]
             };
         }
-        if self.input.prompt.is_none() {
+        if self.input.prompt.is_none() && !(view.inspector.is_some() && self.input.inspector.typing)
+        {
             return Vec::new();
         }
         let mut events = Vec::new();
@@ -280,6 +281,16 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     }
     if view.help_open {
         draw_help(frame, main, ctx);
+    }
+    // The whole screen but the status row, which still says what an action is doing.
+    if let Some(inspector) = &view.inspector {
+        let over = Rect {
+            height: main.height + prompt_row.height,
+            ..main
+        };
+        ui.input
+            .inspector
+            .draw(frame, over, inspector, theme, ui.frame, ctx.now);
     }
     // A question counts as drawn only if all of it fitted; one that did not (a small pane, a
     // resize that shrank it) starts its dwell afresh when it does.

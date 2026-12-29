@@ -61,6 +61,7 @@ mod act;
 mod files;
 mod freeze;
 mod history;
+mod inspect;
 mod journal;
 mod notify;
 mod roll;
@@ -86,6 +87,7 @@ use auspex_domain::status::{Badge, MachineFacts, NarCache, Outstanding, machine_
 use crux_core::render::render;
 use crux_core::{App, Command};
 pub use history::{GENERATIONS_TIMEOUT_SECONDS, TIMELINE_TIMEOUT_SECONDS};
+pub use inspect::InspectEvent;
 pub use journal::JOURNAL_TIMEOUT_SECONDS;
 
 use crate::config::{Config, SavedFreezes};
@@ -368,6 +370,8 @@ pub enum Event {
         /// What it answered.
         answer: GenerationsAnswer,
     },
+    /// The config inspector (`i`): see `app/inspect.rs`.
+    Inspect(InspectEvent),
     /// Down `n` rows, clamped (`j`, `5j`). The shell sends 1 when no count was typed.
     MoveDown(usize),
     /// Up `n` rows, clamped (`k`, `5k`).
@@ -738,6 +742,8 @@ pub struct Model {
     deployed: BTreeMap<String, history::Awaited>,
     /// The vars tab, while it is open (`app/vars.rs`).
     vars: Option<vars::Open>,
+    /// The config inspector, while it is open (`app/inspect.rs`).
+    inspect: Option<inspect::Open>,
     /// Which machines are frozen: the config's and the saved ones (`app/freeze.rs`). Set by
     /// [`Event::Start`]; kept across refreshes.
     freeze: freeze::Freezes,
@@ -1069,6 +1075,7 @@ impl App for Auspex {
             journal: journal::view(model),
             history: history::view(model),
             vars: vars::view(model),
+            inspector: inspect::view(model),
             quit: model.view.quit,
             mode,
             action,
@@ -1262,6 +1269,7 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
             id,
             answer,
         } => vars::answered(model, generation, id, answer),
+        Event::Inspect(event) => inspect::event(model, event),
         Event::ToggleFreeze => freeze::toggle(model),
         Event::FreezeSaved { id, answer } => freeze::saved(model, id, answer),
         Event::FreezesLoaded { id, answer } => freeze::loaded(model, id, answer),
@@ -2276,6 +2284,7 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::VarsAnswered { .. }
         | Event::Vars
         | Event::VarsClose
+        | Event::Inspect(_)
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll

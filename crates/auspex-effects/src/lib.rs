@@ -28,6 +28,7 @@
 //! - [`behind`]: how many commits a deployed revision is behind `HEAD` of the fleet checkout.
 //! - [`files`]: the files a machine imports, as `nix -v` names them, and how many commits touch
 //!   them.
+//! - [`inspect`]: the config inspector's evaluator, one long-lived `nix repl` per session.
 //! - [`journal`]: a failed unit's journal, read over ssh.
 //! - [`reboot`]: `systemctl reboot` over ssh, asked for once, and the wait for a new boot id.
 //! - [`preflight`]: what the checks before an update look up: `git status` of the fleet repository
@@ -136,6 +137,7 @@ pub mod forge;
 pub mod freeze;
 pub mod history;
 pub mod http;
+pub mod inspect;
 pub mod journal;
 pub mod kube;
 pub mod narinfo;

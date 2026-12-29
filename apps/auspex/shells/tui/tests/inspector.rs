@@ -1,0 +1,258 @@
+//! The config inspector (`i`) on screen: the demo's tree at 80x24, its keys, secrets kept out
+//! of every log, and no `nix` left behind after Esc or quit.
+//!
+//! The expected frames are in `tests/fixtures/snapshots/`; set `AUSPEX_UPDATE_SNAPSHOTS=1`
+//! to rewrite them after a deliberate change, and review the diff.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use auspex_core::{Event, InspectorView};
+use auspex_tui::demo::Demo;
+use auspex_tui::headless;
+use auspex_tui::keymap::{Key, Keymap};
+use auspex_tui::shell::Shell;
+use auspex_tui::ui::Ui;
+use common::{
+    PATIENT, expect_file, press, render, settled_demo, settled_demo_with, tempdir, tools,
+    type_keys, wait_for_pids,
+};
+use crossterm::event::KeyCode;
+
+/// The made-up value behind the demo's `hashedPassword`.
+const SECRET: &str = "not-a-real-hash";
+
+struct View {
+    shell: Arc<Shell>,
+    ui: Ui,
+    keymap: Keymap,
+}
+
+impl View {
+    /// The inspector, open on the first machine of the demo.
+    async fn open() -> Self {
+        let mut view = Self {
+            shell: settled_demo().await,
+            ui: Ui::default(),
+            keymap: Keymap::defaults(),
+        };
+        view.keys("i").await;
+        view
+    }
+
+    /// Lets the demo answer everything it was asked (time is paused).
+    async fn answered(&self) {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(self.inspector().evaluating, None);
+    }
+
+    async fn keys(&mut self, keys: &str) {
+        type_keys(&self.shell, &mut self.ui, &self.keymap, keys);
+        if self.shell.view().inspector.is_some() {
+            self.answered().await;
+        }
+    }
+
+    async fn key(&mut self, code: KeyCode) {
+        press(&self.shell, &mut self.ui, &self.keymap, Key::plain(code));
+        if self.shell.view().inspector.is_some() {
+            self.answered().await;
+        }
+    }
+
+    fn inspector(&self) -> InspectorView {
+        self.shell.view().inspector.expect("the inspector is open")
+    }
+
+    /// Puts the cursor on the node at `path` (as shown) by moving down to it.
+    async fn go(&mut self, path: &str) {
+        self.key(KeyCode::Home).await;
+        for _ in 0..200 {
+            if self.inspector().selected == path {
+                return;
+            }
+            self.key(KeyCode::Down).await;
+        }
+        panic!("no {path} on screen");
+    }
+
+    fn frame(&mut self) -> String {
+        render(&self.shell.view(), &mut self.ui, &self.keymap, &[], 80, 24)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_tree_an_error_and_a_hidden_value_at_80x24() {
+    let shell = settled_demo().await;
+    let (mut ui, keymap) = (Ui::default(), Keymap::defaults());
+    type_keys(&shell, &mut ui, &keymap, "i");
+    let loading = render(&shell.view(), &mut ui, &keymap, &[], 80, 24);
+    assert!(loading.contains("loading the flake"), "{loading}");
+    drop(shell);
+
+    let mut v = View::open().await;
+    let top = v.frame();
+    assert!(top.contains("rev 9f3c2a1 + uncommitted changes"), "{top}");
+    expect_file("snapshots", "inspector_80.txt", &top);
+
+    v.go("config.services").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.services.nginx").await;
+    v.key(KeyCode::Right).await;
+    v.go("config.services.nginx.virtualHosts").await;
+    let error = v.frame();
+    assert!(error.contains("was accessed but has no value"), "{error}");
+    expect_file("snapshots", "inspector_error_80.txt", &error);
+
+    v.go("config.users").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.users.users").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.users.users.root").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.users.users.root.hashedPassword").await;
+    let hidden = v.frame();
+    assert!(!hidden.contains(SECRET), "{hidden}");
+    // Looked at directly: `Debug` leaves values out, so it would prove nothing here.
+    let fetched = v
+        .inspector()
+        .tree
+        .rows
+        .iter()
+        .any(|r| r.summary.contains(SECRET) || r.detail.iter().any(|l| l.contains(SECRET)));
+    assert!(!fetched, "the value is not even fetched");
+    expect_file("snapshots", "inspector_hidden_80.txt", &hidden);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revealed_secret_is_shown_and_reaches_no_log() {
+    let shell = settled_demo().await;
+    let dir = tempdir();
+    let log = dir.path().join("log.sqlite");
+    shell.set_action_log(auspex_effects::deploylog::OpenParams::new(
+        log,
+        auspex_effects::deploylog::Identity::current("test"),
+        dir.path().to_path_buf(),
+    ));
+    let mut v = View {
+        shell,
+        ui: Ui::default(),
+        keymap: Keymap::defaults(),
+    };
+    v.keys("i").await;
+    for name in ["users", "users.users", "users.users.root"] {
+        v.go(&format!("config.{name}")).await;
+        v.key(KeyCode::Enter).await;
+    }
+    v.go("config.users.users.root.hashedPassword").await;
+    v.keys("v").await;
+    let shown = v.frame();
+    assert!(shown.contains(SECRET), "{shown}");
+
+    let view = v.shell.view();
+    assert!(!headless::json(&view.report).contains(SECRET));
+    assert!(!format!("{:?}", view.inspector).contains(SECRET));
+    v.keys("v").await;
+    assert!(!v.frame().contains(SECRET));
+    v.shell.terminate().await;
+    let lines = v.shell.log.lines().join("\n");
+    assert!(!lines.contains(SECRET), "{lines}");
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(
+            !bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()),
+            "the action log holds the value"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lists_filter_close_and_leave() {
+    let mut v = View::open().await;
+    let selected = v.shell.view().selected;
+    v.go("config.environment").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.environment.systemPackages").await;
+    v.key(KeyCode::Enter).await;
+    v.key(KeyCode::PageDown).await;
+    assert!(v.frame().contains("«derivation demo-package-"));
+    v.key(KeyCode::End).await;
+    assert_eq!(v.inspector().selected, "config.users");
+    for _ in 0..4 {
+        v.key(KeyCode::Up).await;
+    }
+    let cut = v.frame();
+    assert!(cut.contains("… 1000 more not shown"), "{cut}");
+
+    // Typed into the filter, not taken as keys.
+    v.keys("/syst").await;
+    assert_eq!(v.inspector().filter, "syst");
+    let filtered = v.frame();
+    assert!(filtered.contains("filter: syst_"), "{filtered}");
+    assert!(!filtered.contains("users"), "{filtered}");
+    v.keys("\n").await;
+    v.key(KeyCode::Esc).await;
+    assert_eq!(v.inspector().filter, "", "Esc clears the filter first");
+
+    v.go("config.environment").await;
+    v.key(KeyCode::Left).await;
+    assert!(!v.frame().contains("systemPackages  ["));
+
+    // Keys of the list behind do nothing.
+    v.keys("AufX").await;
+    assert_eq!(v.shell.view().selected, selected);
+    assert!(v.shell.view().confirm.is_none());
+    v.key(KeyCode::Esc).await;
+    assert_eq!(v.shell.view().inspector, None);
+    assert!(!v.shell.view().quit);
+}
+
+#[tokio::test(start_paused = true)]
+async fn q_leaves_and_ctrl_c_quits() {
+    let mut v = View::open().await;
+    v.keys("q").await;
+    assert_eq!(v.shell.view().inspector, None);
+    assert!(!v.shell.view().quit);
+    v.keys("i").await;
+    press(&v.shell, &mut v.ui, &v.keymap, Key::ctrl('c'));
+    assert!(v.shell.view().quit);
+}
+
+/// Real time: the children are real processes.
+#[tokio::test(flavor = "multi_thread")]
+async fn esc_and_quit_leave_no_nix_behind() {
+    let Some(tools) = tools(&["sleep"]) else {
+        return;
+    };
+    let dir = tempdir();
+    // Never answers, with a child of its own in its group.
+    let nix = tools.script(
+        dir.path(),
+        "nix",
+        "echo $$ >> '@dir@/pids'\n'@sleep@' 150 &\necho $! >> '@dir@/pids'\nwait",
+    );
+    let demo = Demo {
+        inspect_with: Some(auspex_effects::inspect::Params {
+            program: nix.into_os_string(),
+            timeout: PATIENT,
+            max_memory_mib: 256,
+        }),
+        ..Demo::default()
+    };
+    let shell = settled_demo_with(demo).await;
+    let pids = dir.path().join("pids");
+
+    let (mut ui, keymap) = (Ui::default(), Keymap::defaults());
+    type_keys(&shell, &mut ui, &keymap, "i");
+    let first = wait_for_pids(&pids, 2);
+    type_keys(&shell, &mut ui, &keymap, "\u{1b}");
+    assert_eq!(common::still_alive_after_wait(&first), [0i32; 0]);
+
+    type_keys(&shell, &mut ui, &keymap, "i");
+    let second = wait_for_pids(&pids, 4);
+    shell.send(Event::Quit);
+    shell.shutdown().await;
+    assert_eq!(common::still_alive_after_wait(&second), [0i32; 0]);
+}
