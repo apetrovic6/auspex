@@ -24,7 +24,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use common::pty::{
-    CURSOR_HIDE, CURSOR_SHOW, ENTER_ALT, LEAVE_ALT, PASTE_OFF, PASTE_ON, Pty, count, spawn, state,
+    CURSOR_HIDE, CURSOR_SHOW, ENTER_ALT, FOCUS_OFF, FOCUS_ON, LEAVE_ALT, PASTE_OFF, PASTE_ON, Pty,
+    count, spawn, state,
 };
 use common::{Tools, alive, auspex, tempdir, tools, wait_for_pids};
 use rustix::process::Signal;
@@ -197,6 +198,11 @@ impl Run {
             "{when}: paste on"
         );
         assert_eq!(
+            state(&raw, FOCUS_ON, FOCUS_OFF),
+            Some(true),
+            "{when}: focus reporting on"
+        );
+        assert_eq!(
             state(&raw, CURSOR_HIDE, CURSOR_SHOW),
             Some(true),
             "{when}: cursor hidden"
@@ -216,6 +222,11 @@ impl Run {
             state(&raw, PASTE_ON, PASTE_OFF),
             Some(false),
             "{when}: paste off"
+        );
+        assert_eq!(
+            state(&raw, FOCUS_ON, FOCUS_OFF),
+            Some(false),
+            "{when}: focus reporting off"
         );
         assert_eq!(
             state(&raw, CURSOR_HIDE, CURSOR_SHOW),

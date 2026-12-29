@@ -86,6 +86,12 @@ let
       stale_after = 60;
     };
     alertmanager.url = "http://alertmanager.example:9093";
+    ntfy = {
+      url = "https://ntfy.example.org";
+      topic = "fleet-example";
+      token_file = "/home/me/.config/auspex/ntfy-token";
+    };
+    notify.desktop = false;
     cache.url = "https://ncps.example";
     machines.terra = {
       target = "root@192.168.1.10";
@@ -494,6 +500,28 @@ let
     && builtins.any (
       a: !a.assertion && lib.hasInfix "world-readable" a.message
     ) storeTokenFile.assertions;
+  # The ntfy token file is expanded and refused in the store as the forge's is, and `url` and
+  # `topic` come together.
+  withNtfy =
+    ntfy:
+    (evaluate {
+      programs.auspex.settings.ntfy = ntfy;
+    }).config;
+  ntfyPair = {
+    url = "https://ntfy.example.org";
+    topic = "fleet-example";
+  };
+  tildeNtfy = withNtfy (ntfyPair // { token_file = "~/.config/auspex/ntfy-token"; });
+  ntfyOK =
+    assertionsHold tildeNtfy
+    && assertionsHold (withNtfy ntfyPair)
+    && !assertionsHold (withNtfy (removeAttrs ntfyPair [ "topic" ]))
+    && !assertionsHold (withNtfy (removeAttrs ntfyPair [ "url" ]))
+    && !assertionsHold (withNtfy (ntfyPair // { token_file = "${pkgs.hello}/token"; }))
+    && !(builtins.tryEval (
+      builtins.deepSeq (withNtfy (ntfyPair // { topic = "a/b"; })).programs.auspex.settings.ntfy.topic
+        true
+    )).success;
   # `forge.url` is https without credentials and `forge.repo` is owner/name: anything else is
   # refused at evaluation, so a home-manager switch fails rather than auspex.
   forgeOK =
@@ -847,6 +875,14 @@ in
   );
   auspex-diff-types = check "diff-types" diffEnabledOK;
   auspex-behind-types = check "behind-types" behindFilesOK;
+  auspex-ntfy = check "ntfy" ntfyOK;
+  auspex-ntfy-token-path =
+    compareToml "ntfy-token" tildeNtfy.xdg.configFile."auspex/config.toml".source
+      {
+        ntfy = ntfyPair // {
+          token_file = "/home/test/.config/auspex/ntfy-token";
+        };
+      };
   auspex-public-type = check "public-type" publicOK;
   auspex-rolling-empty-tag = compareToml "rolling-empty-tag" emptyTag {
     rolling = {

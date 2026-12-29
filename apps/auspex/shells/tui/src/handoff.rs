@@ -8,7 +8,7 @@
 //!
 //! 1. [`TerminalEvents::stop`]: the loop's reader thread is stopped and joined, because a reader
 //!    still alive when ssh starts would take keys that are ssh's;
-//! 2. [`leave_terminal`]: bracketed paste off, raw mode off, the alternate screen left, the
+//! 2. [`leave_terminal`]: bracketed paste and focus reporting off, raw mode off, the alternate screen left, the
 //!    cursor shown, so ssh starts on the screen the operator started auspex from;
 //! 3. [`run`]: ssh in the foreground, until it exits or auspex is told to terminate;
 //! 4. unless that was a termination, [`enter_terminal`] (what `ratatui::init` did, again), a
@@ -66,7 +66,9 @@ use std::time::Duration;
 use auspex_core::ShellEnd;
 use auspex_effects::Termination;
 use crossterm::cursor::Show;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+};
 use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
@@ -207,7 +209,7 @@ impl Drop for TerminalEvents {
 /// ([`Hooks::lend`]), so from here until [`enter_terminal`] succeeds a panic writes nothing into it.
 pub fn leave_terminal(hooks: &Hooks) {
     hooks.lend();
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     let _ = execute!(std::io::stdout(), Show);
     let _ = std::io::stdout().flush();
@@ -231,6 +233,7 @@ pub fn enter_terminal(terminal: &mut DefaultTerminal, hooks: &Hooks) -> std::io:
         std::io::stdout(),
         EnterAlternateScreen,
         EnableBracketedPaste,
+        EnableFocusChange,
         Clear(ClearType::All)
     )?;
     // Whatever was typed while ssh had the terminal and ssh did not read is not for auspex.

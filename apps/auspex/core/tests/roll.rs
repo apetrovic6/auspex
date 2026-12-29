@@ -17,6 +17,7 @@ use auspex_core::{
     Config, ConfirmKind, Event, FreezeConfig, Mode, Phase, RollState, RollStatus, RollingConfig,
     SavedFreezes,
 };
+use auspex_domain::notify::{Counts, Message};
 use auspex_domain::preflight::{Edits, TreeState};
 use auspex_domain::roll::{ClusterId, EtcdPod, Node, RollRule};
 use auspex_domain::status::Badge;
@@ -2255,4 +2256,46 @@ fn a_turn_that_cannot_fingerprint_the_changes_the_plan_could_refuses_the_machine
         other => panic!("{other:?}"),
     }
     assert!(actions(&s).is_empty(), "nothing was updated");
+}
+
+// ---------------------------------------------------------------------------------------
+// The one notification of an update of all
+// ---------------------------------------------------------------------------------------
+
+fn told(s: &Shell) -> Vec<Message> {
+    s.notifications.iter().map(|n| n.message.clone()).collect()
+}
+
+#[test]
+fn a_whole_roll_is_told_once_with_its_counts() {
+    let mut s = settled(config_with(k8s(), 2));
+    start(&mut s, healthy_cluster());
+    pass_checks(&mut s, "luna");
+    let mut a = take_action(&mut s, "luna");
+    s.resolve(&mut a, ended(ActionResult::TimedOut));
+    finish_machine(&mut s, "alfrost");
+    assert!(told(&s).is_empty(), "nothing per machine");
+    finish_machine(&mut s, "cerberus");
+    let counts = Counts {
+        done: 2,
+        failed: 1,
+        skipped: 3,
+        ..Counts::default()
+    };
+    assert_eq!(told(&s), [Message::Rollout(counts)]);
+    assert!(s.notifications[0].since.is_some(), "timed from its start");
+}
+
+#[test]
+fn a_roll_the_operator_stopped_is_not_told() {
+    let mut s = settled(config_with(k8s(), 2));
+    start(&mut s, healthy_cluster());
+    finish_machine(&mut s, "alfrost");
+    s.send(Event::Quit);
+    s.send(Event::ConfirmAnswer(true));
+    while !s.preflights.is_empty() {
+        s.preflights.remove(0);
+    }
+    assert!(s.view().quit, "the roll is over");
+    assert!(told(&s).is_empty(), "{:?}", told(&s));
 }

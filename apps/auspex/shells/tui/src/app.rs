@@ -32,10 +32,11 @@ use auspex_core::{
 use auspex_domain::runners::RunnersConfig;
 use auspex_effects::Termination;
 use auspex_effects::deploylog::{self, Identity, OpenParams};
+use auspex_effects::desktop::DEFAULT_NOTIFY_SEND;
 use auspex_effects::freeze::{self, FreezeStore};
 use clap::Parser as _;
 
-use crate::backend::{Backend, Real};
+use crate::backend::{Backend, Real, program};
 use crate::cli::{Args, Mode};
 use crate::config::{self, FlakeSource, Settings};
 use crate::demo::{self, Demo};
@@ -43,6 +44,7 @@ use crate::handoff::{self, TerminalEvents};
 use crate::headless;
 use crate::keymap::{Key, Keymap};
 use crate::log::{Log, say};
+use crate::notify::Sink;
 use crate::panics::{self, Hooks};
 use crate::shell::Shell;
 use crate::theme::{self, Theme};
@@ -357,6 +359,15 @@ impl Run {
         if !self.args.demo {
             shell.expect_machines(self.settings.machines.keys().cloned().collect());
         }
+        // Headless runs tell nobody; the demo only says what it would have told.
+        if mode == Mode::Tui {
+            shell.set_notifier(if self.args.demo {
+                Sink::Demo
+            } else {
+                let program = program("AUSPEX_NOTIFY_SEND", DEFAULT_NOTIFY_SEND.into());
+                Sink::real(&self.settings, program)
+            });
+        }
         if !self.args.demo && mode == Mode::Tui {
             if let Some(path) = deploylog::default_path() {
                 shell.set_action_log(OpenParams::new(
@@ -558,6 +569,8 @@ async fn tui(
                 }
             }
             event = events.next() => match event {
+                Some(Ok(crossterm::event::Event::FocusGained)) => shell.set_focus(Some(true)),
+                Some(Ok(crossterm::event::Event::FocusLost)) => shell.set_focus(Some(false)),
                 Some(Ok(event)) => {
                     let view = shell.view();
                     if view.refresh.generation != refresh.0 {
@@ -594,6 +607,8 @@ async fn tui(
                 // The reader is stopped before ssh starts, or it would take ssh's keys.
                 events.stop();
                 handoff::leave_terminal(&hooks);
+                // Nothing reports the focus until the terminal is taken back.
+                shell.set_focus(None);
                 let session = handoff::run(&request.program, &request.args, term).await;
                 if let Some(signal) = session.stopped_by {
                     // ssh is gone and the terminal is already the shell's: leave it so.
@@ -696,11 +711,16 @@ pub async fn wind_down(
     (code, lines)
 }
 
-/// Asks the terminal to deliver a paste as one `Event::Paste` instead of typed keys.
+/// Asks the terminal to deliver a paste as one `Event::Paste` instead of typed keys, and to say
+/// when the window gains or loses the focus (for the desktop notifications).
 ///
 /// Without it a paste arrives as keystrokes: pasted `Ayuy` would turn on act mode and start an
 /// update. See [`Ui::paste`] for what a paste may do. Undone at exit, and by a panic on the loop
 /// thread (see [`panics`]), which would otherwise leave the operator's shell with bracketed paste on.
 fn enter_bracketed_paste() {
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::EnableBracketedPaste,
+        crossterm::event::EnableFocusChange
+    );
 }

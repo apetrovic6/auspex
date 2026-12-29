@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::{Method, Request, StatusCode, header};
-use http_body_util::{BodyExt as _, Empty, Limited};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Bytes;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
@@ -25,7 +25,7 @@ use crate::Cancelled;
 /// A shared HTTP(S) client.
 #[derive(Clone, Debug)]
 pub struct HttpClient {
-    inner: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+    inner: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
 
 impl HttpClient {
@@ -85,6 +85,16 @@ impl HttpClient {
         call: &Call<'_>,
         cancel: &CancellationToken,
     ) -> Result<Result<(StatusCode, Bytes), String>, Cancelled> {
+        self.send_body(call, None, cancel).await
+    }
+
+    /// [`Self::send_call`] with a request body and its content type.
+    pub(crate) async fn send_body(
+        &self,
+        call: &Call<'_>,
+        content: Option<(header::HeaderValue, Bytes)>,
+        cancel: &CancellationToken,
+    ) -> Result<Result<(StatusCode, Bytes), String>, Cancelled> {
         let Call {
             method,
             url,
@@ -107,8 +117,15 @@ impl HttpClient {
             if let Some(value) = authorization {
                 builder = builder.header(header::AUTHORIZATION, (*value).clone());
             }
+            let body = match content {
+                Some((content_type, body)) => {
+                    builder = builder.header(header::CONTENT_TYPE, content_type);
+                    body
+                }
+                None => Bytes::new(),
+            };
             let req = builder
-                .body(Empty::<Bytes>::new())
+                .body(Full::new(body))
                 .map_err(|e| format!("bad request: {e}"))?;
             let resp = self.inner.request(req).await.map_err(|e| chain(&e))?;
             let status = resp.status();

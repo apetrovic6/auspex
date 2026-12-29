@@ -14,6 +14,7 @@
 //! - [`packages`]: the package preview as text, for the detail panel and the `d` view.
 //! - [`journal`]: the `J` view as text.
 //! - [`headless`]: `--plain` and `--json`.
+//! - [`notify`]: ntfy and desktop notifications.
 //! - [`app`]: putting it together, signals included.
 //!
 //! A library and a thin binary, so the integration tests reach the pieces directly.
@@ -30,6 +31,7 @@ pub mod input;
 pub mod journal;
 pub mod keymap;
 pub mod log;
+pub mod notify;
 pub mod output;
 pub mod packages;
 pub mod panics;

@@ -32,6 +32,8 @@ pub const ENTER_ALT: &[u8] = b"\x1b[?1049h";
 pub const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
 pub const PASTE_ON: &[u8] = b"\x1b[?2004h";
 pub const PASTE_OFF: &[u8] = b"\x1b[?2004l";
+pub const FOCUS_ON: &[u8] = b"\x1b[?1004h";
+pub const FOCUS_OFF: &[u8] = b"\x1b[?1004l";
 pub const CURSOR_SHOW: &[u8] = b"\x1b[?25h";
 pub const CURSOR_HIDE: &[u8] = b"\x1b[?25l";
 

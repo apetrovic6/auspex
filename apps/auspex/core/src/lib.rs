@@ -45,7 +45,7 @@ pub use effects::{
     ActionEnd, ActionKind, ActionRequest, ActionResult, AwaitAnswer, AwaitRequest, BehindAnswer,
     BehindRequest, Effect, FilesAnswer, FilesRequest, ForgeHeadAnswer, ForgeHeadRequest,
     ForgeStatusAnswer, ForgeStatusRequest, Generation, JournalAnswer, JournalRequest, KubeAnswer,
-    KubeOp, KubeReply, KubeRequest, LogOp, LogRequest, PreflightAnswer, PreflightRequest,
+    KubeOp, KubeReply, KubeRequest, LogOp, LogRequest, NotifyRequest, PreflightAnswer, PreflightRequest,
     RequestId, RunnersRequest, ShellEnd, ShellRequest,
 };
 pub use view::{

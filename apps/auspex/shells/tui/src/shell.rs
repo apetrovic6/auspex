@@ -59,6 +59,7 @@ use crate::backend::Backend;
 use crate::cordon::{Cordons, LAST_RESORT_BOUND};
 use crate::handoff::Handoff;
 use crate::log::Log;
+use crate::notify::{Notifier, Sink};
 use crate::output::{Output, Stream};
 use crate::panics::{self, Internal, Panicked, guarded, internal_error};
 
@@ -116,8 +117,10 @@ pub struct Shell {
     /// The parent of every token: cancelled on quit and on a termination signal.
     root: CancellationToken,
     tasks: TaskTracker,
-    /// The log (stderr or the TUI's list).
-    pub log: Log,
+    /// The log (stderr or the TUI's list). Shared with the notifications' tasks.
+    pub log: Arc<Log>,
+    /// ntfy and desktop notifications; sends nothing until told where.
+    notifier: Notifier,
     /// Signalled after every change to the core's state, for headless mode's wait.
     changed: Notify,
     /// `timeouts.settle`.
@@ -197,7 +200,8 @@ impl Shell {
             tokens: Mutex::new(HashMap::new()),
             root: CancellationToken::new(),
             tasks: TaskTracker::new(),
-            log,
+            log: Arc::new(log),
+            notifier: Notifier::default(),
             changed: Notify::new(),
             settle,
             preview_grace: Mutex::new(None),
@@ -441,6 +445,16 @@ impl Shell {
         self.changed.notify_one();
     }
 
+    /// Where notifications go from now on.
+    pub fn set_notifier(&self, sink: Sink) {
+        self.notifier.set(sink);
+    }
+
+    /// What the terminal said about its focus (`None`: it has not, or ssh has it).
+    pub fn set_focus(&self, focused: Option<bool>) {
+        self.notifier.set_focus(focused);
+    }
+
     /// Sends `event` to the core and fulfils whatever it asks for.
     pub fn send(self: &Arc<Self>, event: Event) {
         if let Some(effects) = self.core_call(|core| core.process_event(event)) {
@@ -506,6 +520,8 @@ impl Shell {
             self.log
                 .line("some adapter calls did not finish within the grace period");
         }
+        // After the rest: an action's end may have sent one just now.
+        self.notifier.drain().await;
     }
 
     fn fulfil_all(self: &Arc<Self>, effects: Vec<Effect>) {
@@ -719,6 +735,7 @@ impl Shell {
             }
             Effect::Log(request) => self.log_run(request.operation),
             Effect::Cancel(request) => self.cancel(request.operation.id),
+            Effect::Notify(request) => self.notifier.tell(&request.operation, &self.log),
         }
     }
 
@@ -1382,6 +1399,9 @@ impl Shell {
         let key = Some(op.run.0);
         match op.op {
             LogOp::Begin { title, group } => {
+                if group {
+                    self.notifier.started(op.run);
+                }
                 self.output.begin_run(key, &sanitize_line(&title), group);
             }
             LogOp::Line { text } => self
@@ -1487,6 +1507,7 @@ impl Shell {
         // `b` begins (and ends) its own.
         let key = op.log.map(|k| k.0);
         if key.is_none() {
+            self.notifier.started(op.id);
             self.output
                 .begin(&format!("{} {}", op.kind.label(), op.machine));
         }

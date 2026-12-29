@@ -5,7 +5,7 @@ list (`nix eval`), the evaluation (`nix-eval-jobs`), the eval cache, which `clan
 the fleet pins (`clan`: built from its lock, never taken from `PATH`) and running it, the two actions
 (`act`: `clan machines update` for one validated machine, and a local `nix build`, both streamed),
 a failed unit's journal over ssh (`journal`), a reboot over ssh, asked for once, and the wait for a new boot id (`reboot`), Prometheus, the alerts Alertmanager says are firing (`alertmanager`), the forge's combined commit status (the CI badge: `forge`) and its runners and queue (`runners`), the narinfo
-"cached" badge, DNS, and the local action log (`deploylog`, a SQLite database whose schema is a
+"cached" badge, DNS, an ntfy message (`ntfy`) and a `notify-send` (`desktop`), and the local action log (`deploylog`, a SQLite database whose schema is a
 documented contract: see "The action log" below). This crate is the only one in auspex with tokio.
 
 **Admission rule:** a function belongs here when it *obtains* something: it runs a process,

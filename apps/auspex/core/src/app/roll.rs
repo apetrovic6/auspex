@@ -56,6 +56,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
+use auspex_domain::notify::Counts;
 use auspex_domain::preflight::TreeState;
 use auspex_domain::roll::{self, Candidate, ClusterId, EtcdPod, Group, Member, Node};
 use auspex_domain::text::shell_quote;
@@ -241,24 +242,42 @@ impl Roll {
             .any(|e| e.member.uses_cluster() && !matches!(e.step, Step::Queued | Step::Ended(_)))
     }
 
-    fn counts(&self) -> String {
-        let mut done = 0;
-        let (mut refused, mut failed, mut skipped, mut cancelled) = (0, 0, 0, 0);
+    fn tally(&self) -> Counts {
+        let mut n = Counts::default();
         for e in self.entries.values() {
             if let Step::Ended(o) = &e.step {
                 match o {
-                    Outcome::Done => done += 1,
-                    Outcome::Refused(_) => refused += 1,
-                    Outcome::Failed(_) => failed += 1,
-                    Outcome::Skipped(_) => skipped += 1,
-                    Outcome::Cancelled => cancelled += 1,
+                    Outcome::Done => n.done += 1,
+                    Outcome::Refused(_) => n.refused += 1,
+                    Outcome::Failed(_) => n.failed += 1,
+                    Outcome::Skipped(_) => n.skipped += 1,
+                    Outcome::Cancelled => n.cancelled += 1,
                 }
             }
         }
+        n
+    }
+
+    fn counts(&self) -> String {
+        let Counts {
+            done,
+            refused,
+            failed,
+            skipped,
+            cancelled,
+        } = self.tally();
         format!(
             "{done} done, {refused} refused, {failed} failed, {skipped} skipped, \
              {cancelled} cancelled"
         )
+    }
+
+    /// The machines whose turn has come, while the roll runs: their state is auspex's doing.
+    pub(super) fn touched(&self) -> impl Iterator<Item = String> + '_ {
+        self.entries
+            .iter()
+            .filter(|(_, e)| self.active() && e.step != Step::Queued)
+            .map(|(name, _)| name.clone())
     }
 
     /// The `kubectl` words that name the cluster the roll works in, for the command that gives a
@@ -1197,6 +1216,7 @@ fn advance(model: &mut Model, roll: &mut Roll, out: &mut Vec<Command<Effect, Eve
 
 fn finish(model: &mut Model, roll: &mut Roll, out: &mut Vec<Command<Effect, Event>>) {
     let quit = matches!(roll.status, Status::Stopping { quit: true });
+    let stopped = roll.stopping();
     roll.status = Status::Ended;
     let totals = roll.counts();
     let mut text = format!("update all over: {totals}");
@@ -1211,6 +1231,9 @@ fn finish(model: &mut Model, roll: &mut Roll, out: &mut Vec<Command<Effect, Even
         },
     ));
     out.push(Command::notify_shell(FleetUnlockRequest { id: roll.lock }).into());
+    if !stopped {
+        out.extend(super::notify::rolled(roll.tally(), roll.log));
+    }
     if quit {
         model.view.quit = true;
     } else {

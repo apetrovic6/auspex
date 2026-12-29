@@ -88,6 +88,9 @@ let
   # `flake` is; one that is already a store path is refused below.
   hasTokenFile = (pruned.forge or { }) ? token_file;
   tokenFilePath = if hasTokenFile then toString pruned.forge.token_file else "";
+  # The ntfy token: the same as the forge's.
+  hasNtfyTokenFile = (pruned.ntfy or { }) ? token_file;
+  ntfyTokenFilePath = if hasNtfyTokenFile then toString pruned.ntfy.token_file else "";
   # `forge.repo` is `owner/name` as `auspex_domain::ci::parse_repo` reads it: letters, digits, `.`,
   # `_` and `-`, each part 1 to 100 bytes and not `.` or `..` (POSIX ERE has no lookahead, so the
   # three ways a part can start without being a dot-only name are spelled out).
@@ -119,6 +122,11 @@ let
     // lib.optionalAttrs hasTokenFile {
       forge = pruned.forge // {
         token_file = expandHome tokenFilePath;
+      };
+    }
+    // lib.optionalAttrs hasNtfyTokenFile {
+      ntfy = pruned.ntfy // {
+        token_file = expandHome ntfyTokenFilePath;
       };
     }
     // lib.optionalAttrs hasRunnerForges {
@@ -172,6 +180,14 @@ in
         };
         alertmanager = section {
           url = optional types.str "Alertmanager URL; its firing alerts are shown on each machine. Omit it and nothing is asked or shown.";
+        };
+        ntfy = section {
+          url = optional types.str "ntfy server URL (http or https, no credentials). With `ntfy.topic`, a message is published when an update or an update of all ends and when a machine stops answering. Set both or neither; without them nothing is ever sent.";
+          topic = optional (types.strMatching "[A-Za-z0-9_-]{1,64}") "The ntfy topic, 1 to 64 of letters, digits, `_` and `-`. Anyone who knows it can read the messages (machine names and results), and it is written to config.toml and so to the Nix store.";
+          token_file = optional (types.either types.str types.path) "A file holding an ntfy access token, sent as `Authorization: Bearer …`, read at each message (mode 0600, yours; a leading ~/ is your home directory; never the token itself; refused in the Nix store). The URL must then be https or this machine.";
+        };
+        notify = section {
+          desktop = optional types.bool "Whether to show a desktop notification with notify-send when auspex's window is not focused (default true). Not on macOS.";
         };
         cache = section {
           url = optional types.str "Binary cache URL for the cached badge.";
@@ -275,6 +291,14 @@ in
           {
             assertion = !hasTokenFile || !lib.hasPrefix "${builtins.storeDir}/" tokenFilePath;
             message = "programs.auspex.settings.forge.token_file is a ${builtins.storeDir} path, which is world-readable (a relative path literal in a flake is evaluated from the flake's store copy, and so is a token file added to the flake). Use a path outside the store that only you can read, such as \"~/.config/auspex/forge-token\" or a secrets manager's runtime path.";
+          }
+          {
+            assertion = (pruned.ntfy or { }) ? url == (pruned.ntfy or { }) ? topic;
+            message = "programs.auspex.settings.ntfy.url and ntfy.topic must be set together or not at all: auspex refuses the file.";
+          }
+          {
+            assertion = !hasNtfyTokenFile || !lib.hasPrefix "${builtins.storeDir}/" ntfyTokenFilePath;
+            message = "programs.auspex.settings.ntfy.token_file is a ${builtins.storeDir} path, which is world-readable. Use a path outside the store that only you can read, such as \"~/.config/auspex/ntfy-token\".";
           }
           {
             assertion = builtins.all (p: !lib.hasPrefix "${builtins.storeDir}/" p) runnerTokenFiles;

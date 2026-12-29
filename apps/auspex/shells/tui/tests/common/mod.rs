@@ -364,6 +364,9 @@ pub fn auspex(home: &Path) -> Command {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_RUNTIME_DIR", home.join("run"))
         .env_remove("CLAN_DIR")
+        // No test may reach the real desktop: no bus, and no `notify-send` but a fake one.
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("AUSPEX_NOTIFY_SEND", home.join("no-notify-send"))
         .env_remove("AUSPEX_SSH")
         .env_remove("AUSPEX_NIX")
         .env_remove("AUSPEX_NIX_STORE")

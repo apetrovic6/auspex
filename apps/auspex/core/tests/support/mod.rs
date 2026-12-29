@@ -13,7 +13,7 @@ use auspex_core::effects::{
     ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
     DeployedClosureRequest, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest,
     ForgeHeadRequest, ForgeStatusRequest, InventoryRequest, JournalRequest, KubeRequest,
-    LoadFreezesRequest, LogRequest, PendingClosureRequest, PreflightRequest, ProbeRequest,
+    LoadFreezesRequest, LogRequest, NotifyRequest, PendingClosureRequest, PreflightRequest, ProbeRequest,
     PrometheusRequest, ResolveRequest, RunnersRequest, SaveFreezeRequest, ShellRequest,
     TreeRequest,
 };
@@ -206,6 +206,8 @@ pub struct Shell {
     /// Hold the fleet-lock requests instead of answering them at once.
     pub hold_lock: bool,
     pub held_locks: Vec<Request<FleetLockRequest>>,
+    /// Everything the core has asked to be told to the operator, in order.
+    pub notifications: Vec<NotifyRequest>,
     /// Every cancel the core has emitted, in order.
     pub cancels: Vec<RequestId>,
     /// Every request id the core has issued, in order.
@@ -255,6 +257,7 @@ impl Shell {
             trees: Vec::new(),
             hold_lock: false,
             held_locks: Vec::new(),
+            notifications: Vec::new(),
             cancels: Vec::new(),
             issued: Vec::new(),
         }
@@ -405,6 +408,7 @@ impl Shell {
                     }
                 }
                 Effect::Cancel(r) => self.cancels.push(r.operation.id),
+                Effect::Notify(r) => self.notifications.push(r.operation),
             }
         }
     }
