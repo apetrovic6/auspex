@@ -175,8 +175,15 @@ fn words(name: &str) -> Vec<String> {
 #[must_use]
 pub fn looks_secret(name: &str) -> bool {
     let words = words(name);
-    // `pass` only as a word of its own: `passthru`, `bypass` and `compass` are not secrets.
-    if words.iter().any(|w| w == "pass") {
+    // `pass` as a word or the end of one (`dbpass`): `passthru`, `bypass`, `compass` and
+    // `trespass` are not secrets.
+    let pass = |w: &String| {
+        w.ends_with("pass")
+            && !["bypass", "compass", "trespass"]
+                .iter()
+                .any(|not| w.ends_with(not))
+    };
+    if words.iter().any(|w| w == "pw" || pass(w)) {
         return true;
     }
     let plain = words.concat();
@@ -1204,6 +1211,12 @@ mod tests {
             "smtpPass",
             "smtp_pass",
             "SMTP-PASS",
+            "userpass",
+            "dbpass",
+            "dbPassFile",
+            "pw",
+            "userPw",
+            "root_pw",
         ] {
             assert!(looks_secret(name), "{name}");
         }
@@ -1217,6 +1230,10 @@ mod tests {
             "publicKey",
             "access",
             "keyFile",
+            "trespass",
+            "bypass_cache",
+            "pwd",
+            "pwm",
         ] {
             assert!(!looks_secret(name), "{name}");
         }

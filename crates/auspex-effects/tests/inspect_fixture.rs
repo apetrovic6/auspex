@@ -166,7 +166,7 @@ async fn the_fixture_with_a_real_nix_repl() {
         ("neighbour", "attribute 'missing' missing"),
         ("typed", "expected a list but found a string: …"),
         ("multi", "the message is hidden"),
-        ("nested", "inner \"…\" failed"),
+        ("nested", "inner \"…\""),
     ] {
         let why = ask(&[name], true).await.node.unwrap_err();
         assert!(why.contains(said), "{name}: {why}");

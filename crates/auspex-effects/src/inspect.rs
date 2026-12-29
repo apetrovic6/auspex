@@ -339,7 +339,7 @@ impl Repl {
             if out_eof && err_eof {
                 return Err(Broken::Failed(format!(
                     "nix repl ended\n{}",
-                    clean::error_text(&err)
+                    clean::error_text(&err, true)
                 )));
             }
             tokio::select! {
@@ -402,7 +402,7 @@ impl Repl {
         self.ask(&lines, deadline, cancel).await?;
         let said = self.ask(SOURCE_EXPR, deadline, cancel).await?;
         let Some(json) = said.out.as_deref().and_then(unquote) else {
-            return Err(Broken::Failed(clean::error_text(&said.err)));
+            return Err(Broken::Failed(clean::error_text(&said.err, false)));
         };
         self.source = Some(shown_source(&json));
         self.loaded_as.fingerprint = fingerprint(&json);
@@ -422,7 +422,7 @@ impl Repl {
         );
         let said = self.ask(&line, deadline, cancel).await?;
         let Some(printed) = said.out.as_deref().and_then(unquote) else {
-            return Ok(Err(clean::error_text(&said.err)));
+            return Ok(Err(clean::error_text(&said.err, false)));
         };
         let split = printed.iter().position(|&b| b == b'\n').unwrap_or(0);
         let header = String::from_utf8_lossy(&printed[..split]);

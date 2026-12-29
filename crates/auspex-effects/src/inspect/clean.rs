@@ -2,9 +2,10 @@
 //!
 //! Kept: the message on the final error's first line and the `file:line:column` positions.
 //! Dropped: source excerpts, traces and what they quote, the lines a message runs on to,
-//! `Definition values` and all after it, a value printed after `but found`, `cannot coerce` or
-//! `values are`, and what is inside quotes unless it is an option path, a name or a file path.
-//! When it is not clear which line is the message, none is.
+//! `Definition values` and all after it, what nix's own messages print bare ([`VALUE_AFTER`]),
+//! and what is inside quotes unless it is a file path or follows the words that precede a name,
+//! with all after it. When it is not clear which line is the message, none is; when quotes do not
+//! pair up cleanly, all from the first one goes.
 
 use auspex_domain::text::sanitize_line;
 
@@ -14,38 +15,60 @@ const INDENT: usize = 7;
 const MESSAGE_CHARS: usize = 300;
 const POSITIONS: usize = 3;
 
-/// Roots of the option paths worth showing inside quotes.
-const OPTION_ROOTS: [&str; 18] = [
-    "assertions",
-    "boot",
-    "clan",
-    "documentation",
-    "environment",
-    "fileSystems",
-    "fonts",
-    "hardware",
-    "networking",
-    "nix",
-    "nixpkgs",
-    "programs",
-    "security",
-    "services",
-    "system",
-    "systemd",
-    "users",
-    "virtualisation",
+/// Where nix's messages print a value or a source bare or in quotes that the value can break out
+/// of (nix 2.35's formats): all after the words is dropped. A trailing quote only says that one
+/// follows.
+const VALUE_AFTER: [&str; 23] = [
+    "integer overflow in ",
+    "called with index ",
+    "list of size ",
+    "negative value given for ",
+    "json number ",
+    "NixInt argument ",
+    "integer '",
+    "string '",
+    "string \"",
+    "boolean '",
+    "with value ",
+    "of value ",
+    "external value ",
+    "attribute set '",
+    "attribute name '",
+    "values are ",
+    "last read: ",
+    "assertion ",
+    "regular expression ",
+    "unable to download ",
+    "invalid derivation name: ",
+    "invalid store path name",
+    "while parsing TOML: ",
 ];
 
-/// The part of nix's stderr that says what went wrong, safe to show.
+/// Where a value follows the kind of thing it is: the kind stays.
+const VALUE_AFTER_KIND: [&str; 3] = ["but found ", "not a function but ", "cannot coerce "];
+
+/// Formats that end in a bare text of their own.
+const DETAIL_AFTER: [&str; 3] = [
+    "JSON serialization error: ",
+    "Bad String Context element",
+    "not an absolute path: ",
+];
+
+/// The part of nix's stderr that says what went wrong, safe to show. `died` is when nix ended
+/// before it had answered: then a trace line cannot be told from an error of its own.
 #[must_use]
-pub fn error_text(stderr: &[u8]) -> String {
+pub fn error_text(stderr: &[u8], died: bool) -> String {
     let text = String::from_utf8_lossy(stderr);
     // The bar keeps `sanitize_line` from trimming the indentation.
     let lines: Vec<String> = text
         .lines()
         .map(|l| sanitize_line(&format!("|{l}")).split_off(1))
         .collect();
-    let Some(start) = lines.iter().rposition(|l| l.starts_with("error:")) else {
+    let start = lines
+        .iter()
+        .rposition(|l| l.starts_with("error:"))
+        .filter(|&at| !died || !lines[..at].iter().any(|l| l.starts_with("trace: ")));
+    let Some(start) = start else {
         return if text.contains("out of memory") {
             "error: out of memory".to_owned()
         } else {
@@ -108,7 +131,10 @@ fn is_position(line: &str) -> bool {
         && number(parts.next())
         && parts
             .next()
-            .is_some_and(|p| p.starts_with(['/', '«']) && !p.contains(' '))
+            // `«string»` is auspex's own expression.
+            .is_some_and(|p| {
+                p.starts_with(['/', '«']) && !p.starts_with("«string»") && !p.contains(' ')
+            })
 }
 
 /// Cuts the values out of a message.
@@ -117,19 +143,20 @@ fn redact(message: &str) -> String {
     if let Some(at) = text.find("Definition values:") {
         text.truncate(at);
     }
-    // What follows these is a value, printed bare.
-    for (phrase, until) in [
-        ("but found ", ": "),
-        ("cannot coerce ", ": "),
-        ("values are ", ""),
-    ] {
-        if let Some(at) = text.find(phrase) {
-            let from = at + phrase.len();
-            if let Some(cut) = text[from..].find(until) {
-                text.truncate(from + cut);
-                text.push_str(if until.is_empty() { "…" } else { ": …" });
-            }
-        }
+    // The earliest place a value can start, and what to say there.
+    let after_kind = VALUE_AFTER_KIND.iter().filter_map(|p| {
+        let from = text.find(p)? + p.len();
+        Some((from + text[from..].find(": ")?, ": …"))
+    });
+    let after = VALUE_AFTER
+        .iter()
+        .filter_map(|p| Some((text.find(p)? + p.trim_end_matches(['\'', '"']).len(), "…")));
+    let detail = DETAIL_AFTER
+        .iter()
+        .filter_map(|p| Some((text.find(p)? + p.len(), "…")));
+    if let Some((at, ellipsis)) = after_kind.chain(after).chain(detail).min_by_key(|c| c.0) {
+        text.truncate(at);
+        text.push_str(ellipsis);
     }
     let quoted = unquoted(text.trim_end());
     match quoted.char_indices().nth(MESSAGE_CHARS) {
@@ -138,50 +165,82 @@ fn redact(message: &str) -> String {
     }
 }
 
-/// `text` with what is inside quotes replaced by `…`, unless it may be shown.
-fn unquoted(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
+/// A quoted part of a message: the places of its two quotes.
+struct Quoted {
+    open: usize,
+    close: usize,
+}
+
+/// The quoted parts of `chars`, or, when the quotes do not pair up as nix writes them, the place
+/// of the first one.
+fn pairs(chars: &[char]) -> Result<Vec<Quoted>, usize> {
+    let quote = |c: char| matches!(c, '"' | '\'' | '`');
+    let at = |i: usize| chars.get(i).copied();
+    // The apostrophe in "doesn't" and "nix's".
+    let apostrophe = |i: usize| {
+        chars[i] == '\''
+            && i > 0
+            && chars[i - 1].is_alphabetic()
+            && matches!(at(i + 1), Some('t' | 's'))
+            && !at(i + 2).is_some_and(|c| c.is_alphanumeric() || quote(c))
+    };
+    let mut found = Vec::new();
+    let mut first = None;
     let mut i = 0;
-    while let Some(&c) = chars.get(i) {
-        out.push(c);
-        i += 1;
-        let opens = match c {
-            '"' => true,
-            // Not the apostrophe in "doesn't".
-            '\'' | '`' => i < 2 || matches!(chars[i - 2], ' ' | '(' | '[' | ':' | '='),
-            _ => false,
-        };
-        if !opens {
+    while i < chars.len() {
+        let c = chars[i];
+        if !quote(c) || apostrophe(i) {
+            i += 1;
             continue;
         }
-        let close = if c == '"' { '"' } else { '\'' };
+        let start = *first.get_or_insert(i);
+        // `'` and a backtick open only where a word could start.
+        if c != '"' && i > 0 && !matches!(chars[i - 1], ' ' | '(' | '[' | ':' | '=') {
+            return Err(start);
+        }
+        let want = if c == '"' { '"' } else { '\'' };
         let mut escaped = false;
-        let end = (i..chars.len()).find(|&j| {
-            let here = chars[j] == close
-                && !escaped
-                && (c == '"' || !chars.get(j + 1).is_some_and(|n| n.is_alphanumeric()));
+        let close = (i + 1..chars.len()).find(|&j| {
+            let here = chars[j] == want && !escaped && !(want == '\'' && apostrophe(j));
             escaped = c == '"' && chars[j] == '\\' && !escaped;
             here
         });
-        let Some(end) = end else {
-            out.push('…');
-            break;
+        let Some(close) = close else {
+            return Err(start);
         };
-        let inside: String = chars[i..end].iter().collect();
-        if may_show(&out[..out.len() - c.len_utf8()], &inside) {
-            out.push_str(&inside);
-        } else {
-            out.push('…');
+        // What nix writes after a closing quote. Not a letter, a symbol or another quote.
+        if !matches!(
+            at(close + 1),
+            None | Some(' ' | ',' | '.' | ':' | ';' | ')' | ']' | '}' | '?')
+        ) {
+            return Err(start);
         }
-        out.push(chars[end]);
-        i = end + 1;
+        found.push(Quoted { open: i, close });
+        i = close + 1;
     }
-    out
+    Ok(found)
 }
 
-/// Whether quoted text is a file path, an option path or a name, going by it and by the words
-/// before it.
+/// `text` up to its first quoted part that may not be shown, which becomes `…` and ends it.
+fn unquoted(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let take = |to: usize| chars[..to].iter().collect::<String>();
+    match pairs(&chars) {
+        Err(first) => format!("{}…", take(first)),
+        Ok(found) => {
+            for Quoted { open, close } in found {
+                let inside: String = chars[open + 1..close].iter().collect();
+                if !may_show(&take(open), &inside) {
+                    return format!("{}…{}", take(open + 1), chars[close]);
+                }
+            }
+            text.to_owned()
+        }
+    }
+}
+
+/// Whether quoted text is a file path, going by itself, or a name or a type, going by the words
+/// nix and the module system write before one.
 fn may_show(before: &str, inside: &str) -> bool {
     let file = !inside.contains(char::is_whitespace)
         && (inside.starts_with("/nix/store/")
@@ -189,23 +248,24 @@ fn may_show(before: &str, inside: &str) -> bool {
                 && std::path::Path::new(inside)
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("nix"))));
-    let name = !inside.is_empty()
+    let before = before.trim_end();
+    let named = !inside.is_empty()
         && inside
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-.'<>*\"".contains(c));
-    let option = name
-        && inside
-            .split_once('.')
-            .is_some_and(|(root, _)| OPTION_ROOTS.contains(&root));
-    let before = before.trim_end();
-    let named = name
-        && ["option", "attribute", "variable", "argument"]
-            .iter()
-            .any(|w| before.ends_with(w));
+            .all(|c| c.is_ascii_alphanumeric() || "_-.'<>*\"".contains(c))
+        && [
+            "option",
+            "definition of",
+            "attribute",
+            "variable",
+            "argument",
+        ]
+        .iter()
+        .any(|w| before.ends_with(w));
     let kind = before.ends_with("of type")
         && inside.len() <= 80
         && inside.chars().all(|c| c.is_ascii_lowercase() || c == ' ');
-    file || option || named || kind
+    file || named || kind
 }
 
 #[cfg(test)]
@@ -241,7 +301,7 @@ mod tests {
     #[test]
     fn a_definition_of_the_wrong_type_shows_no_value() {
         assert_eq!(
-            error_text(TYPED.as_bytes()),
+            error_text(TYPED.as_bytes(), false),
             "error: A definition for option `my.db.password' is not of type `string'.\n\
              at /nix/store/abc-source/lib/modules.nix:1254:9:"
         );
@@ -250,7 +310,7 @@ mod tests {
     #[test]
     fn source_excerpts_are_dropped() {
         assert_eq!(
-            error_text(NEIGHBOUR.as_bytes()),
+            error_text(NEIGHBOUR.as_bytes(), false),
             "error: attribute 'missing' missing\nat /tmp/x/cases.nix:9:55:"
         );
     }
@@ -265,7 +325,7 @@ mod tests {
             ),
             (
                 "error:\n\n       error: aborted with: 'HUNTER-a\n       HUNTER-b'",
-                "aborted with: '…",
+                "aborted with: …",
             ),
             // A trace value, before the error and inside its trace.
             (
@@ -278,7 +338,7 @@ mod tests {
             ),
             (
                 "error:\n       … while doing \"HUNTER-ctx\"\n\n       error: inner \"HUNTER-q\" failed",
-                "inner \"…\" failed",
+                "inner \"…\"",
             ),
             (
                 "error: cannot coerce a set to a string: { dbPassword = \"HUNTER\"; }",
@@ -289,32 +349,64 @@ mod tests {
                 "expected a list but found an integer: …",
             ),
             (
+                "error: attempt to call something which is not a function but a set: { pin = 4711; }",
+                "attempt to call something which is not a function but a set: …",
+            ),
+            (
+                "error: attempt to call something which is not a function but a path: /srv/HUNTER",
+                "attempt to call something which is not a function but a path: …",
+            ),
+            (
+                "error: integer overflow in adding 9223372036854775807 + 4711",
+                "integer overflow in …",
+            ),
+            (
+                "error: list index: called with index 4711",
+                "list index: called with index …",
+            ),
+            (
                 "error: string '\"HUNTER\"' is not equal to string '\"y\"'",
-                "string '…' is not equal to string '…'",
+                "string …",
             ),
             (
                 "error: [json.exception] invalid string; last read: '\"HUNTER-json'",
-                "[json.exception] invalid string; last read: '…'",
+                "[json.exception] invalid string; last read: …",
             ),
+            // The reviewer's values, with quotes of their own.
             (
-                "error: string 'HUNTER-rel' doesn't represent an absolute path",
-                "string '…' doesn't represent an absolute path",
+                "error: string 'pa'$HUNTER2x' doesn't represent an absolute path",
+                "string …",
             ),
+            ("error: odd: 'pa'$HUNTER2x' is wrong", "odd: …"),
+            ("error: odd: 'pa' HUNTER2x' is wrong", "odd: …"),
+            ("error: odd: 'pa' HUNTER 'b' is wrong", "odd: '…'"),
+            ("error: odd: \"pa\"HUNTER\" is wrong", "odd: …"),
+            ("error: odd: 'pa\"HUNTER' is wrong", "odd: '…'"),
+            ("error: odd: `pa`HUNTER' is wrong", "odd: `…'"),
+            ("error: odd: 'pa`HUNTER` is wrong", "odd: …"),
+            ("error: odd: 'pa''HUNTER' is wrong", "odd: …"),
+            ("error: odd: ''HUNTER'' is wrong", "odd: …"),
+            ("error: odd: x'HUNTER' is wrong", "odd: x…"),
             (
-                "error: bad \"a\\\"HUNTER\" and \"HUNTER",
-                "bad \"…\" and \"…",
+                "error: A definition for option `a.b' is not of type `one of \"a'b\", \"HUNTER\"'.",
+                "A definition for option …",
             ),
             (
                 "error: cannot compare a string with an integer; values are \"HUNTER\" and 4",
                 "cannot compare a string with an integer; values are …",
             ),
+            // An option root does not make a value an option.
             (
-                "error: path '/nix/store/x-y' and \"services.nginx.enable\" but 'hunter.2'",
-                "path '/nix/store/x-y' and \"services.nginx.enable\" but '…'",
+                "error: path '/nix/store/x-y' is not 'services.HUNTER'",
+                "path '/nix/store/x-y' is not '…'",
+            ),
+            (
+                "error: The option `services.nginx.enable' and a definition of `my.x' doesn't",
+                "The option `services.nginx.enable' and a definition of `my.x' doesn't",
             ),
         ] {
             assert_eq!(
-                error_text(said.as_bytes()),
+                error_text(said.as_bytes(), false),
                 format!("error: {kept}"),
                 "{said}"
             );
@@ -322,8 +414,49 @@ mod tests {
     }
 
     #[test]
-    fn without_an_error_line_nothing_nix_said_is_kept() {
-        assert_eq!(error_text(b"HUNTER\n"), "error: nix gave no error message");
-        assert_eq!(error_text(b"GC: out of memory\n"), "error: out of memory");
+    fn without_an_error_line_of_nix_s_own_nothing_it_said_is_kept() {
+        let none = "error: nix gave no error message";
+        assert_eq!(error_text(b"HUNTER\n", true), none);
+        assert_eq!(error_text(b"trace: x\nerror: HUNTER\n", true), none);
+        assert_eq!(
+            error_text(b"GC: out of memory\n", true),
+            "error: out of memory"
+        );
+    }
+
+    #[test]
+    fn positions_in_auspex_s_own_expression_are_dropped() {
+        let said = "error: boom\n at «string»:1:95:\n at /a.nix:1:1:\n at «string»:1:121:";
+        assert_eq!(
+            error_text(said.as_bytes(), false),
+            "error: boom\nat /a.nix:1:1:"
+        );
+    }
+
+    #[test]
+    fn a_quoted_marker_never_comes_out() {
+        const PIECES: [&str; 22] = [
+            "'", "\"", "`", "''", " ", " ", " ", " ", "a", "value", "is", "not", "t", "s", ": ",
+            "(", ")", ".", ",", "=", "\\", "$",
+        ];
+        // Xorshift: the same texts on every run.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % n as u64).unwrap_or_default()
+        };
+        for _ in 0..200_000 {
+            let mut pieces: Vec<&str> = (0..below(12))
+                .map(|_| PIECES[below(PIECES.len())])
+                .collect();
+            let quote = ["'", "\"", "`", "''"][below(4)];
+            let marker = format!("{quote}MARKER{quote}");
+            pieces.insert(below(pieces.len() + 1), &marker);
+            let said = format!("error: {}", pieces.concat());
+            let shown = error_text(said.as_bytes(), false);
+            assert!(!shown.contains("MARKER"), "{said:?} gave {shown:?}");
+        }
     }
 }

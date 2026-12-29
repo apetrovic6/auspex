@@ -1009,17 +1009,23 @@ function says so, and long strings (2000 bytes), lists (200 elements) and sets (
 with the cut shown. Trees are opened to 64 levels.
 
 **Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
-token, private or preshared key (`psk`), API or access key, credential, cookie, or has `pass` as a
-word (`passFile`, `smtpPass`) shows `hidden` and is not even read from the evaluator until you press
+token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,
+or a word ending in `pass` (`passFile`, `smtpPass`, `dbpass`; not `bypass`, `compass`, `trespass`) shows `hidden` and is not even read from the evaluator until you press
 `v` on it. An error of such a node says only that it is hidden. That is by name only: a secret under an innocent name is shown like any value, on your own
 terminal. Values never reach the action log, any other log, `--json` or a notification, and auspex
 never reads a file the configuration points to (a path is shown as text).
 
 **Error texts.** nix itself may print a value in an error, or the source lines around it. auspex
-drops that on arrival, for every node: it keeps the message's first line and the `file:line` positions,
-and cuts source excerpts, traces, definition values, printed values and quoted text that is not an
-option path, a name or a file path. There is no switch for the raw text; run `nix eval` yourself to
-see it. A value a configuration writes bare into its own `throw` message is shown.
+cuts that down on arrival, for every node: it keeps the message's first line and the `file:line`
+positions, and drops source excerpts, traces, definition values, the values nix's own messages print,
+and quoted text that is not a file path or a name, with all that follows it. When quotes do not pair
+up, all from the first one goes. What can still show:
+
+- a value the configuration's own `throw`, `abort` or `assertMsg` writes **without quotes**;
+- a **name**: what is quoted after words such as `option` or `attribute`, or a `/nix/store/…` or
+  `.nix` file path, even where a configuration put a value there.
+
+There is no switch for the raw text; run `nix eval` yourself to see it.
 
 **The evaluator** is one `nix repl` child per view, started by `i` and killed, with its process group,
 on leaving, on quit, and when a request passes `timeouts.eval` (300 s) or prints more than 1 MiB; the
