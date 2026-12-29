@@ -605,15 +605,11 @@ async fn a_crashed_evaluator_leaves_no_workers() {
     let pids = wait_for_pids(&dir.path().join("pids"), 1);
     let left = still_alive_within(&pids, PATIENT);
     cleanup(&pids);
-    // Back before the worker would have exited by itself: a crashed evaluator whose group is left
-    // alive holds its stdout open, and the run waits for it (AUS-47: told from a slow run by a
-    // worker that outlives `PATIENT`, not by a number of seconds).
+    // Back before the deadline: a crashed evaluator whose group is left alive holds its stdout
+    // open, and the run waits for it until then. Compared with the deadline and not with a
+    // number of seconds, which a loaded machine spends on a run with nothing wrong (AUS-51:
+    // 3.98 s against 2 s).
     assert!(took < PATIENT, "waited for the worker: {took:?}");
-    assert_within(
-        took,
-        slack(),
-        "a crashed evaluator's group is killed at once",
-    );
     let items = collect(&mut rx).await;
     assert!(
         matches!(items.last(), Some(EvalItem::Finished { error: Some(e) }) if e.contains("signal 11")),
