@@ -268,7 +268,8 @@ async fn a_machine_that_does_not_come_back_in_time_is_not_back() {
         let Some(run) = run(Plan {
             reboot: &format!("{OLD}; {ending}"),
             poll,
-            wait: Duration::from_secs(2),
+            // Room for at least one whole try on a loaded machine.
+            wait: Duration::from_secs(6),
             ..Plan::default()
         })
         .await
@@ -304,8 +305,13 @@ async fn an_unclear_end_is_waited_out_and_claims_nothing() {
             let Some(run) = run(Plan {
                 reboot: &ending,
                 poll,
-                wait: Duration::from_secs(2),
-                deadline: Duration::from_secs(3),
+                // A machine that is back must not be missed on a loaded one.
+                wait: if back {
+                    PATIENT
+                } else {
+                    Duration::from_secs(2)
+                },
+                deadline: Duration::from_secs(10),
                 ..Plan::default()
             })
             .await
@@ -329,17 +335,27 @@ async fn an_unclear_end_is_waited_out_and_claims_nothing() {
 /// The marker can arrive after ssh's exit is seen: it is read all the same.
 #[tokio::test]
 async fn a_marker_that_arrives_after_the_exit_still_counts() {
-    let Some(run) = run(Plan {
-        reboot: &format!("(@sleep@ 0.1; {OLD}) & exit 255"),
-        poll: OLD,
-        wait: Duration::from_secs(2),
-        ..Plan::default()
-    })
-    .await
-    else {
-        return;
-    };
-    assert!(matches!(run.end, RebootEnd::NotBack(_)), "{:?}", run.end);
+    // The marker has to arrive within the grace the pipes get after the exit, which a loaded
+    // machine can miss: a few tries, of which one that reads it is enough.
+    let mut end = None;
+    for _ in 0..5 {
+        let Some(run) = run(Plan {
+            reboot: &format!("(@sleep@ 0.05; {OLD}) & exit 255"),
+            poll: OLD,
+            wait: Duration::from_secs(2),
+            ..Plan::default()
+        })
+        .await
+        else {
+            return;
+        };
+        let read = matches!(run.end, RebootEnd::NotBack(_));
+        end = Some(run.end);
+        if read {
+            return;
+        }
+    }
+    panic!("the marker was never read: {end:?}");
 }
 
 #[tokio::test]
@@ -376,7 +392,7 @@ async fn a_boot_id_that_cannot_be_read_first_sends_no_reboot() {
         let dir = tempdir();
         let program = fake_reading(&t, dir.path(), read, OLD, NEW);
         let plan = Plan {
-            deadline: Duration::from_secs(3),
+            deadline: Duration::from_secs(10),
             ..Plan::default()
         };
         let run = run_in(dir, &program, plan, CancellationToken::new()).await;

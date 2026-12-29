@@ -324,6 +324,7 @@ async fn await_new_boot(
 ) -> Waited {
     let deadline = Instant::now() + wait.timeout;
     let mut last = "no try was made".to_owned();
+    let mut heard = false;
     loop {
         tokio::select! {
             biased;
@@ -340,9 +341,17 @@ async fn await_new_boot(
         let until = deadline.min(Instant::now() + params.approval_deadline);
         match boot_id(target, params, Via::Own, until, cancel).await {
             Ok(Some(id)) if id != old => return Waited::Back,
-            Ok(Some(_)) => "it answers, still on the old boot".clone_into(&mut last),
+            Ok(Some(_)) => {
+                "it answers, still on the old boot".clone_into(&mut last);
+                heard = true;
+            }
             Ok(None) => return Waited::Cancelled,
-            Err(why) => last = why,
+            // A try cut off by the end of the wait says less than the one before it.
+            Err(_) if heard && Instant::now() >= deadline => {}
+            Err(why) => {
+                last = why;
+                heard = true;
+            }
         }
     }
 }

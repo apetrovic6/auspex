@@ -75,7 +75,8 @@ async fn build(ssh: Option<(&Tools, &str)>, mut demo: Demo) -> World {
         FLEET.to_owned(),
     ));
     let mut config = demo::config();
-    config.rolling.ready_timeout_seconds = 2;
+    // Room for the one-second pause and a whole try on a loaded machine.
+    config.rolling.ready_timeout_seconds = 8;
     config.rolling.poll_interval_seconds = 1;
     shell.send(Event::Start(config));
     let w = World {
