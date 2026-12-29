@@ -9,7 +9,7 @@
 //!
 //! The list is cached beside the evaluation, under the evaluation's key, and only when the tree
 //! did not change during the run (see [`crate::cache`]). The history is then read with
-//! `git log --name-only` and intersected with the list here: no path is ever given to git.
+//! `git log --raw` and intersected with the list here: no path is ever given to git.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -375,6 +375,8 @@ enum Stop {
     Unfinished,
     TimedOut,
     TooMany,
+    /// More on stdout than [`STDOUT_CAP`].
+    TooMuchOutput,
     Cancelled,
     Failed(std::io::Error),
 }
@@ -413,6 +415,12 @@ async fn run(
             sp.kill_and_reap().await;
             return Ok(Err(FilesUnknown::TooManyFiles));
         }
+        Stop::TooMuchOutput => {
+            sp.kill_and_reap().await;
+            return failed(format!(
+                "{what} printed more than {STDOUT_CAP} bytes to stdout"
+            ));
+        }
         Stop::Failed(e) => {
             sp.kill_and_reap().await;
             return failed(format!("waiting for {what} failed: {e}"));
@@ -423,10 +431,13 @@ async fn run(
     if !status.success() {
         let text = said.other.make_contiguous().join("\n");
         let mut why = reason(&text).unwrap_or_default();
-        if out_of_memory(&text, status) && memory_limit(params).is_some() {
+        if out_of_memory(&text, status)
+            && let Some(limit) = memory_limit(params)
+        {
+            // The limit applied, which this process's own may have put below the configured.
             why = format!(
-                "out of memory under eval.max_memory_mb ({} MiB): {why}",
-                params.max_memory_mib
+                "out of memory under a limit of {} MiB (eval.max_memory_mb or lower): {why}",
+                limit >> 20
             );
         }
         return failed(format!("{what} {}: {why}", describe_status(Some(status))));
@@ -501,12 +512,16 @@ async fn pump(
         if said.too_many {
             break Stop::TooMany;
         }
+        // Nothing more is read, so nix would block on the pipe until the time limit.
+        if out.truncated {
+            break Stop::TooMuchOutput;
+        }
         if let Some(status) = exited
             && out_done
             && err_done
         {
             // A line past the end of a pipe that failed would be a file not counted.
-            let whole = lines.as_ref().is_some_and(|l| l.eof) && out.eof && !out.truncated;
+            let whole = lines.as_ref().is_some_and(|l| l.eof) && out.eof;
             break if whole || !std::process::ExitStatus::success(&status) {
                 Stop::Exited(status)
             } else {

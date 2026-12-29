@@ -398,8 +398,12 @@ impl MachineReport {
     #[must_use]
     pub fn with_commits_touching_files(mut self, answer: &FilesAnswer) -> Self {
         match answer {
-            Ok(count) => self.commits_touching_files = Some(*count),
+            Ok(count) => {
+                self.commits_touching_files = Some(*count);
+                self.commits_touching_files_unknown = None;
+            }
             Err(why) => {
+                self.commits_touching_files = None;
                 self.commits_touching_files_unknown = Some(sanitize_line(&why.to_string()));
             }
         }
@@ -514,5 +518,37 @@ pub fn fleet_report(
         fleet_ci: fleet.fleet_ci,
         runners: fleet.runners.rows,
         runner_forges: fleet.runners.forges,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::FilesUnknown;
+    use crate::fleet::{MachineClass, resolve_target};
+
+    #[test]
+    fn a_count_of_touching_commits_and_why_there_is_none_replace_each_other() {
+        let machine = Machine {
+            name: "luna".to_owned(),
+            class: MachineClass::Nixos,
+            tags: Vec::new(),
+            target_host: None,
+            build_host: None,
+        };
+        let report = machine_report(
+            &machine,
+            &resolve_target(&machine, None),
+            &MachineFacts::default(),
+            Health::default(),
+            &[],
+        );
+        let counted = report.with_commits_touching_files(&Ok(2));
+        let unknown = counted.with_commits_touching_files(&Err(FilesUnknown::NotComputed));
+        assert_eq!(unknown.commits_touching_files, None);
+        assert!(unknown.commits_touching_files_unknown.is_some());
+        let again = unknown.with_commits_touching_files(&Ok(0));
+        assert_eq!(again.commits_touching_files, Some(0));
+        assert_eq!(again.commits_touching_files_unknown, None);
     }
 }

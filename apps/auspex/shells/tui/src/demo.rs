@@ -673,7 +673,7 @@ impl Demo {
                 behind,
                 not_in_head,
                 dirty: op.commit.dirty(),
-                head: "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40".to_owned(),
+                head: REVISION.to_owned(),
             })
         };
         Ok(match op.machine.as_str() {

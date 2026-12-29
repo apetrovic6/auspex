@@ -1753,6 +1753,12 @@ pub(crate) async fn store_files(
         files: files.clone(),
     })
     .map_err(|e| format!("cannot encode the list of files: {e}"))?;
+    // [`lookup_files`] would not read it back.
+    if bytes.len() as u64 > MAX_FILES_ENTRY_BYTES {
+        return Err(format!(
+            "the list of files is over {MAX_FILES_ENTRY_BYTES} bytes, too large for the files cache"
+        ));
+    }
     let (dir, key, name) = (
         cache_dir.to_path_buf(),
         tree.key.clone(),
@@ -1761,7 +1767,7 @@ pub(crate) async fn store_files(
     tokio::task::spawn_blocking(move || write_atomically(&dir, &key, &name, &bytes))
         .await
         .map_err(|e| format!("cache write task failed: {e}"))?
-        .map_err(|e| format!("cannot write the eval cache: {e}"))
+        .map_err(|e| format!("cannot write the files cache: {e}"))
 }
 
 /// The version of [`FilesEntry`]'s format.

@@ -339,6 +339,7 @@ fn nothing_is_listed_beside_a_running_update_and_its_machine_is_counted_again() 
         (None, None),
         "the old count is gone"
     );
+    assert_eq!(live(&shell), Vec::<&str>::new());
     shell.files.clear();
     scan_luna_again(&mut shell);
     assert_eq!(take(&mut shell).operation.machine, "luna");

@@ -527,13 +527,96 @@ async fn a_name_that_cannot_be_read_back_makes_the_run_unknown() {
     assert!(why.contains("not UTF-8"), "{why}");
 }
 
+/// More than the 64 KiB kept and a pipe buffer besides: a fake that nobody reads from blocks.
 #[tokio::test]
-async fn output_not_read_to_the_end_is_not_a_list() {
+async fn too_much_on_stdout_is_answered_at_once() {
     let Some(w) = world() else { return };
     let base = fleet(&w);
-    fs::write(w.dir.path().join("before"), "printf '%070000d' 0").unwrap();
-    let why = w.fresh(&base).await.unwrap_err().to_string();
+    fs::write(w.dir.path().join("before"), "printf '%0300000d' 0").unwrap();
+    let mut p = w.params();
+    p.cache_dir = None;
+    p.timeout = PATIENT;
+    let began = std::time::Instant::now();
+    let why = w.ask_with(&p, &base, true).await.unwrap_err().to_string();
+    assert!(began.elapsed() < PATIENT / 2, "{:?}", began.elapsed());
+    assert!(why.contains("more than 65536 bytes to stdout"), "{why}");
+}
+
+/// A process outside the fake's group holds its pipes open after it has exited.
+#[tokio::test]
+async fn output_not_read_to_the_end_is_not_a_list() {
+    let (Some(w), Some(t)) = (world(), tools(&["setsid", "sleep"])) else {
+        return;
+    };
+    let base = fleet(&w);
+    let holder = w.dir.path().join("holder");
+    fs::write(
+        w.dir.path().join("before"),
+        format!(
+            "'{setsid}' /bin/sh -c 'echo $$ > \"$1\"; exec \"$2\" {OUTLIVES_PATIENT}' sh '{pid}' \
+             '{sleep}' &\nwhile [ ! -s '{pid}' ]; do '{sleep}' 0.02; done",
+            setsid = t.get("setsid").display(),
+            sleep = t.get("sleep").display(),
+            pid = holder.display(),
+        ),
+    )
+    .unwrap();
+    let mut p = w.params();
+    p.cache_dir = None;
+    // The refusal comes when this passes with the pipes still open.
+    p.timeout = common::scaled(Duration::from_secs(5));
+    let why = w.ask_with(&p, &base, true).await.unwrap_err().to_string();
+    cleanup(&wait_for_pids(&holder, 1));
     assert!(why.contains("not read to the end"), "{why}");
+}
+
+/// Written, such an entry would take the space and never be read back.
+#[tokio::test]
+async fn a_list_too_large_to_read_back_is_not_cached() {
+    let Some(w) = world() else { return };
+    let base = fleet(&w);
+    let largest = || {
+        let mut dirs = vec![w.cache.clone()];
+        let mut largest = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).into_iter().flatten() {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                if meta.is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    largest = largest.max(meta.len());
+                }
+            }
+        }
+        largest
+    };
+    // 5,000 names of 3,500 bytes: over 16 MiB.
+    let long = "x".repeat(3500);
+    let names: Vec<String> = (0..5000).map(|i| format!("{i}/{long}")).collect();
+    w.says(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(w.ask(&base).await, Ok(0));
+    assert!(largest() < 16 * 1024 * 1024, "{}", largest());
+    // The same cache does keep a list of an ordinary size.
+    w.commit("mod/a.nix", "2");
+    w.says(&["mod/a.nix"]);
+    assert_eq!(w.ask(&base).await, Ok(1));
+    assert_eq!(w.ask(&base).await, Ok(1));
+    assert_eq!(w.runs(), 2);
+}
+
+/// git never tracks a path through a link, and nix names the path the link resolves to, so a
+/// change below a symlinked directory is counted under the name both use.
+#[tokio::test]
+async fn a_change_below_a_symlinked_directory_is_counted() {
+    let Some(w) = world() else { return };
+    w.write("flake.nix", "{}");
+    w.write("mod/a.nix", "1");
+    std::os::unix::fs::symlink("mod", w.repo.join("linked")).unwrap();
+    let base = w.commit_all("base");
+    w.says(&["flake.nix", "mod/a.nix"]);
+    w.commit("linked/a.nix", "2");
+    assert_eq!(w.fresh(&base).await, Ok(1));
 }
 
 #[cfg(target_os = "linux")]

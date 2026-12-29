@@ -39,6 +39,7 @@ fn the_home_manager_contract_fixture_loads_whole() {
     assert_eq!(s.timeouts.diff, 120);
     // The fixture says `false`, the opposite of the default, so a key never read fails here.
     assert!(!s.diff.enabled);
+    assert!(!s.behind.files);
     assert_eq!(
         s.prometheus,
         Some(PrometheusSettings {

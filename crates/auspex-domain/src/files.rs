@@ -107,7 +107,7 @@ fn link_entry(meta: &[u8]) -> Option<bool> {
     Some(link)
 }
 
-/// How many commits change a file in `files`.
+/// How many commits change a file in `files`, whose names are relative to the repository's top.
 ///
 /// `None` when a commit changes a symlink or a submodule. Nix names what a link points at and
 /// the files inside a submodule, git names the link and the submodule, so such a commit cannot
