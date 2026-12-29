@@ -344,11 +344,12 @@ impl Default for GitParams<'_> {
     }
 }
 
-/// Whether a failed git looks like it ran into [`GIT_MEMORY_LIMIT`]: git's own "Out of
+/// Whether a failed command looks like it ran into its address-space limit: git's own "Out of
 /// memory" or `ENOMEM` messages, or a crash (a failed `mmap` of a stack or library).
-fn out_of_memory(stderr: &str, status: std::process::ExitStatus) -> bool {
+pub(crate) fn out_of_memory(stderr: &str, status: std::process::ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt as _;
     stderr.contains("Out of memory")
+        || stderr.contains("out of memory")
         || stderr.contains("Cannot allocate memory")
         || matches!(status.signal(), Some(6 | 7 | 11))
 }
@@ -449,8 +450,8 @@ const GIT_OFFLINE_ENV: &[(&str, &str)] = &[
 /// ([`GIT_OFFLINE_ENV`]).
 ///
 /// The address-space limit is the hint's ([`hint_memory`]): set on Linux, absent where nothing
-/// can set it, so that the count of commits behind works there. These commands print one short
-/// line and are bounded in time.
+/// can set it, so that the counts of commits behind work there. Their output is capped (a line,
+/// or the log of the commits' changes) and they are bounded in time.
 pub(crate) async fn git_offline(
     params: &GitParams<'_>,
     dir: &Path,
@@ -1690,7 +1691,7 @@ pub(crate) async fn tree_key<'c>(
 /// key is the same **and** nothing the key read was written in between.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeKey {
-    key: CacheKey,
+    pub(crate) key: CacheKey,
     guard: Guard,
 }
 

@@ -11,23 +11,26 @@
 //! did not change during the run (see [`crate::cache`]). The history is then read with
 //! `git log --name-only` and intersected with the list here: no path is ever given to git.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use auspex_domain::behind::DeployedCommit;
 use auspex_domain::files::{
-    FilesAnswer, FilesUnknown, count_touching, evaluating_path, under_root,
+    FilesAnswer, FilesUnknown, count_touching, evaluating_path, is_cut_off, under_root,
 };
 use auspex_domain::text::sanitize_line;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::Cancelled;
+use crate::behind::HEAD_COMMIT;
 use crate::cache::{
-    CacheParams, GitFailure, GitParams, TreeKey, git_offline, lookup_files, store_files, tree_key,
+    CacheParams, GitFailure, GitParams, TreeKey, git_offline, lookup_files, out_of_memory,
+    store_files, tree_key,
 };
 use crate::nix::{EvalMachine, FlakeRef, eval_machines_json};
 use crate::process::{
@@ -91,10 +94,24 @@ pub struct FilesParams<'a> {
     pub max_files: usize,
     /// [`MAX_LOG_BYTES`], lowered by tests.
     pub max_log_bytes: usize,
+    /// `eval.max_memory_mb`: the evaluation's address space, where it can be limited (Linux).
+    pub max_memory_mib: u32,
+    /// What is remembered between the machines and the refreshes of one run.
+    pub session: Option<&'a Session>,
+}
+
+/// What one run of auspex remembers of its listings.
+#[derive(Debug, Default)]
+pub struct Session {
+    /// Listings that failed, by cache key and machine: the same tree would fail again, and a
+    /// refresh must not pay for it twice.
+    failures: Mutex<HashMap<(String, String), FilesUnknown>>,
+    /// The one tree key of a headless run, which evaluates nothing: its lookups share it.
+    tree: tokio::sync::OnceCell<Option<(PathBuf, TreeKey)>>,
 }
 
 impl FilesParams<'_> {
-    /// `nix-instantiate` from `PATH`, 5 minutes, `git` from `PATH`, no cache.
+    /// `nix-instantiate` from `PATH`, 5 minutes, 4096 MiB, `git` from `PATH`, no cache.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -104,6 +121,8 @@ impl FilesParams<'_> {
             cache_dir: None,
             max_files: MAX_FILES,
             max_log_bytes: MAX_LOG_BYTES,
+            max_memory_mib: 4096,
+            session: None,
         }
     }
 }
@@ -124,6 +143,8 @@ pub fn files_argv(flake: &FlakeRef, machine: &EvalMachine) -> Vec<OsString> {
         "--json",
         // Instantiating, as the evaluation does: import-from-derivation needs it.
         "--read-write-mode",
+        // As the scan: a `pure-eval` in `nix.conf` must not refuse the fleet's reference.
+        "--impure",
         "-v",
         "--log-format",
         "raw",
@@ -141,7 +162,10 @@ pub fn files_argv(flake: &FlakeRef, machine: &EvalMachine) -> Vec<OsString> {
     .collect()
 }
 
-/// How many commits of `commit..HEAD` touch a file `machine` imports, or `flake.lock`.
+/// How many commits of `commit..head` touch a file `machine` imports, or `flake.lock`.
+///
+/// `head` is what the commits behind were counted against; a checkout that is no longer there,
+/// or that moves meanwhile, is [`FilesUnknown::CheckoutChanged`].
 ///
 /// With `evaluate` false (a headless run) nix is never run: a cached list, or
 /// [`FilesUnknown::NotComputed`].
@@ -153,7 +177,7 @@ pub async fn commits_touching_files(
     params: &FilesParams<'_>,
     flake: &FlakeRef,
     machine: &EvalMachine,
-    commit: &DeployedCommit,
+    (commit, head): (&DeployedCommit, &str),
     evaluate: bool,
     cancel: &CancellationToken,
 ) -> Result<FilesAnswer, Cancelled> {
@@ -163,18 +187,24 @@ pub async fn commits_touching_files(
             "the fleet is not a local git repository".to_owned(),
         )));
     };
+    if let Err(why) = still_at(params, &dir, head, cancel).await? {
+        return Ok(Err(why));
+    }
     let mut files = match files_of(params, flake, &dir, machine, evaluate, cancel).await? {
         Ok(files) => files,
         Err(why) => return Ok(Err(why)),
     };
     files.insert(lock_file(&dir, top));
-    let range = format!("{}..HEAD", commit.id());
+    let range = format!("{}..{head}", commit.id());
     let args = [
         "log",
         "-z",
-        "--name-only",
+        // The modes, to see symlinks and submodules.
+        "--raw",
         // A rename is its two names: the new one is in the list.
         "--no-renames",
+        // A setting of the operator's must not hide a submodule that moved.
+        "--ignore-submodules=none",
         "--no-ext-diff",
         "--no-textconv",
         // The operator's settings that would add words or change the names.
@@ -186,10 +216,33 @@ pub async fn commits_touching_files(
         &range,
         "--",
     ];
+    let log = git_offline(&params.git, &dir, &args, params.max_log_bytes, cancel).await?;
+    if let Err(why) = still_at(params, &dir, head, cancel).await? {
+        return Ok(Err(why));
+    }
+    Ok(match log {
+        Ok(log) => match count_touching(&log, &files) {
+            Ok(Some(count)) => Ok(count),
+            Ok(None) => Err(FilesUnknown::LinkChanged),
+            Err(why) => Err(FilesUnknown::Git(why)),
+        },
+        Err(GitFailure::TooLarge(_)) => Err(FilesUnknown::HistoryTooLarge),
+        Err(e) => Err(FilesUnknown::Git(short(&e.into_message()))),
+    })
+}
+
+/// Whether `HEAD` of the checkout in `dir` is still `head`.
+async fn still_at(
+    params: &FilesParams<'_>,
+    dir: &Path,
+    head: &str,
+    cancel: &CancellationToken,
+) -> Result<Result<(), FilesUnknown>, Cancelled> {
+    let args = ["rev-parse", "--verify", "--quiet", HEAD_COMMIT];
     Ok(
-        match git_offline(&params.git, &dir, &args, params.max_log_bytes, cancel).await? {
-            Ok(log) => count_touching(&log, &files).map_err(FilesUnknown::Git),
-            Err(GitFailure::TooLarge(_)) => Err(FilesUnknown::HistoryTooLarge),
+        match git_offline(&params.git, dir, &args, 4096, cancel).await? {
+            Ok(out) if out.strip_suffix(b"\n") == Some(head.as_bytes()) => Ok(()),
+            Ok(_) => Err(FilesUnknown::CheckoutChanged),
             Err(e) => Err(FilesUnknown::Git(short(&e.into_message()))),
         },
     )
@@ -222,7 +275,15 @@ async fn files_of(
         flake_dir: dir,
         git: params.git,
     };
-    let before: Option<(&Path, TreeKey)> = tree_key(flake, &cache, cancel).await?.ok();
+    let key = || async {
+        let key = tree_key(flake, &cache, cancel).await?;
+        Ok::<_, Cancelled>(key.ok().map(|(dir, tree)| (dir.to_path_buf(), tree)))
+    };
+    let before = match params.session {
+        // A run that evaluates nothing looks every machine up under one key.
+        Some(session) if !evaluate => session.tree.get_or_try_init(key).await?.clone(),
+        _ => key().await?,
+    };
     if let Some((cache_dir, tree)) = &before
         && let Some(files) = lookup_files(cache_dir, tree, &machine.name).await
     {
@@ -231,22 +292,46 @@ async fn files_of(
     if !evaluate {
         return Ok(Err(FilesUnknown::NotComputed));
     }
-    let files = match run(params, flake, machine, cancel).await? {
-        Ok(files) => files,
-        Err(why) => return Ok(Err(why)),
-    };
-    if let Some((cache_dir, tree)) = before {
+    let failed_before = params
+        .session
+        .zip(before.as_ref())
+        .map(|(session, (_, tree))| {
+            let id = (tree.key.as_str().to_owned(), machine.name.clone());
+            (session, id)
+        });
+    if let Some((session, id)) = &failed_before
+        && let Some(why) = session
+            .failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+    {
+        return Ok(Err(why.clone()));
+    }
+    let listed = run(params, flake, machine, cancel).await?;
+    if let Some((cache_dir, tree)) = &before {
         // As for the evaluation: a tree that was written during the run may have been read
         // half old and half new.
-        match tree_key(flake, &cache, cancel).await? {
-            Ok((_, after)) if after == tree => {
-                // A failed write costs the next run an evaluation, and nothing else.
-                let _ = store_files(cache_dir, &tree, &machine.name, &files).await;
+        if key().await?.is_none_or(|(_, after)| after != *tree) {
+            return Ok(Err(FilesUnknown::CheckoutChanged));
+        }
+        match &listed {
+            // A failed write costs the next run an evaluation, and nothing else.
+            Ok(files) => {
+                let _ = store_files(cache_dir, tree, &machine.name, files).await;
             }
-            _ => return Ok(Err(FilesUnknown::TreeChanged)),
+            Err(why) => {
+                if let Some((session, id)) = failed_before {
+                    session
+                        .failures
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(id, why.clone());
+                }
+            }
         }
     }
-    Ok(Ok(files))
+    Ok(listed)
 }
 
 /// What one run of nix said.
@@ -255,12 +340,15 @@ struct Said {
     /// Every store file it named.
     named: BTreeSet<Vec<u8>>,
     too_many: bool,
+    /// A name it did not print whole.
+    cut_off: bool,
     other: VecDeque<String>,
 }
 
 impl Said {
     fn line(&mut self, line: Line, max_files: usize) {
         let Line::Full(bytes) = line else { return };
+        self.cut_off |= is_cut_off(&bytes);
         match evaluating_path(&bytes) {
             Some(path) if path.starts_with(b"/nix/store/") => {
                 if self.named.len() >= max_files && !self.named.contains(path) {
@@ -302,7 +390,7 @@ async fn run(
     let what = "nix-instantiate";
     let spawned = command(params.program).and_then(|mut cmd| {
         cmd.args(files_argv(flake, machine));
-        spawn(cmd, false, OnExit::KillGroup, None)
+        spawn(cmd, false, OnExit::KillGroup, memory_limit(params))
     });
     let mut sp = match spawned {
         Ok(s) => s,
@@ -334,7 +422,13 @@ async fn run(
     };
     if !status.success() {
         let text = said.other.make_contiguous().join("\n");
-        let why = reason(&text).unwrap_or_default();
+        let mut why = reason(&text).unwrap_or_default();
+        if out_of_memory(&text, status) && memory_limit(params).is_some() {
+            why = format!(
+                "out of memory under eval.max_memory_mb ({} MiB): {why}",
+                params.max_memory_mib
+            );
+        }
         return failed(format!("{what} {}: {why}", describe_status(Some(status))));
     }
     let Ok([_, root]) = serde_json::from_slice::<[String; 2]>(&out.buf) else {
@@ -354,11 +448,24 @@ async fn run(
             }
         };
     }
-    Ok(if files.is_empty() {
+    Ok(if said.cut_off {
+        Err(FilesUnknown::Unreadable)
+    } else if files.is_empty() {
         Err(FilesUnknown::Unnamed)
     } else {
         Ok(files)
     })
+}
+
+/// The address space the evaluation may have: `eval.max_memory_mb`, or this process's own hard
+/// limit when that is lower (it cannot be raised). `None` where no limit can be set.
+fn memory_limit(params: &FilesParams<'_>) -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let wanted = u64::from(params.max_memory_mib.max(1)) << 20;
+    let hard = rustix::process::getrlimit(rustix::process::Resource::As).maximum;
+    Some(hard.map_or(wanted, |hard| wanted.min(hard)))
 }
 
 /// The listing is the least urgent thing auspex does: it yields the CPU to everything else.

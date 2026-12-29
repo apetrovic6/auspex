@@ -96,10 +96,11 @@ pub(super) fn schedule(model: &mut Model) -> Vec<Command<Effect, Event>> {
             return None;
         };
         let commit = DeployedCommit::parse(observed.configuration_revision.as_deref()?)?;
+        let head = row.behind.as_ref()?.as_ref().ok()?.head.clone();
         row.files = Some(Err(FilesUnknown::Computing));
-        Some((row.machine.name.clone(), row.machine.class, commit))
+        Some((row.machine.name.clone(), row.machine.class, commit, head))
     });
-    let Some((machine, class, commit)) = next else {
+    let Some((machine, class, commit, head)) = next else {
         return Vec::new();
     };
     let generation = model.generation;
@@ -113,6 +114,7 @@ pub(super) fn schedule(model: &mut Model) -> Vec<Command<Effect, Event>> {
             flake,
             commit,
             evaluate: files.evaluate,
+            head,
         })
         .then_send(move |answer| Event::FilesAnswered {
             generation,
@@ -132,10 +134,33 @@ pub(super) fn answered(
     match model.accept(generation, id, |p| matches!(p, Pending::Files(_))) {
         Some(Pending::Files(name)) => {
             if let Some(row) = model.row_mut(&name) {
-                row.files = Some(answer);
+                let behind = row.behind.as_ref().and_then(|b| b.as_ref().ok());
+                let most = behind.map_or(0, |c| c.behind);
+                // The same commits: more of them than there are means they were not.
+                row.files = Some(match answer {
+                    Ok(n) if n > most => Err(FilesUnknown::CheckoutChanged),
+                    answer => answer,
+                });
             }
             render()
         }
         _ => Command::done(),
     }
+}
+
+/// The shell will not wait longer: every machine still to be listed is unknown.
+pub(super) fn deadline(model: &mut Model, generation: Generation) -> Command<Effect, Event> {
+    if generation != model.generation || !model.counts_files() {
+        return Command::done();
+    }
+    let mut commands = model.cancel_where(|p| matches!(p, Pending::Files(_)));
+    for row in &mut model.rows {
+        let waiting = matches!(row.files, None | Some(Err(FilesUnknown::Computing)));
+        let listed = matches!(row.eval, Some(EvalOutcome::Success(_)));
+        if waiting && listed && row.is_behind() {
+            row.files = Some(Err(FilesUnknown::NotComputed));
+        }
+    }
+    commands.push(render());
+    Command::all(commands)
 }

@@ -27,7 +27,7 @@ use auspex_domain::status::NarCache;
 use auspex_effects::cache::{self, CacheParams, GitParams};
 use auspex_effects::clan::{self, ClanLine, ClanLocator, ClanRun, ResolveParams, RunParams};
 use auspex_effects::closure::{self, PendingParams};
-use auspex_effects::files::{self, FilesParams};
+use auspex_effects::files::{self, FilesParams, Session};
 use auspex_effects::forge::{self, Token};
 use auspex_effects::http::HttpClient;
 use auspex_effects::kube::{self, KubeParams};
@@ -585,6 +585,8 @@ pub struct Real {
     flake_source: FlakeSource,
     /// Which `clan` each fleet pins, found once and kept for the run.
     clan: ClanLocator,
+    /// What the listings of machines' files remember for this run.
+    files_session: Session,
     /// An explicit path to `clan`, set only by [`Self::for_actions`] (the tests' fake): wins over
     /// resolution. A real run always resolves the fleet's pinned `clan` from its lock.
     clan_path: Option<PathBuf>,
@@ -672,6 +674,7 @@ impl Real {
             cache_dir: cache::default_dir(),
             flake_source,
             clan: ClanLocator::new(),
+            files_session: Session::default(),
             // Never from the environment: an inherited variable (a profile, a wrapper, a
             // leftover from debugging) would change which binary deploys. Only the tests'
             // constructor, `for_actions`, sets it.
@@ -740,6 +743,7 @@ impl Real {
             cache_dir: None,
             flake_source: FlakeSource::Default,
             clan: ClanLocator::new(),
+            files_session: Session::default(),
             clan_path,
             kubectl: OsString::from(kube::DEFAULT_KUBECTL),
             kubeconfig: Err(off()),
@@ -1016,12 +1020,21 @@ impl Real {
         params.git.program = &self.git;
         params.git.timeout = self.http_timeout;
         params.cache_dir = self.cache_dir.as_deref();
+        params.max_memory_mib = self.max_memory_mib;
+        params.session = Some(&self.files_session);
         let machine = EvalMachine {
             name: op.machine.clone(),
             class: op.class,
         };
-        files::commits_touching_files(&params, &flake, &machine, &op.commit, op.evaluate, cancel)
-            .await
+        files::commits_touching_files(
+            &params,
+            &flake,
+            &machine,
+            (&op.commit, &op.head),
+            op.evaluate,
+            cancel,
+        )
+        .await
     }
 
     /// `Effect::Runners`: the runners and the queue of one forge entry, with its token.

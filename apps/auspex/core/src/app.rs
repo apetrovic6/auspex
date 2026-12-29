@@ -54,7 +54,8 @@
 //! The core does not rely on the shell for that. A shell that knows `timeouts.diff` also
 //! sends [`Event::PreviewDeadlinePassed`] at `timeouts.settle + timeouts.diff`: the core then
 //! cancels any preview still outstanding and marks it `failed` ("timed out"), so the fleet
-//! settles even if an adapter task never answers. Headless worst case: `settle + diff`.
+//! settles even if an adapter task never answers. Headless worst case: `settle + diff`, then the shell's own
+//! wait for the cached counts of files, ended by [`Event::FilesDeadlinePassed`].
 
 mod act;
 mod files;
@@ -235,6 +236,12 @@ pub enum Event {
         id: RequestId,
         /// What it answered.
         answer: BehindAnswer,
+    },
+    /// A headless shell has waited as long as it will for the counts of commits touching
+    /// files: what is still to be listed is "not computed".
+    FilesDeadlinePassed {
+        /// The refresh the wait belongs to.
+        generation: Generation,
     },
     /// [`FilesRequest`](crate::effects::FilesRequest) answered. Built by the core.
     FilesAnswered {
@@ -1074,6 +1081,7 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
             id,
             answer,
         } => files::answered(model, generation, id, answer),
+        Event::FilesDeadlinePassed { generation } => files::deadline(model, generation),
         Event::ForgeStatusAnswered {
             generation,
             id,
@@ -2148,6 +2156,7 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::ForgeStatusAnswered { .. }
         | Event::BehindAnswered { .. }
         | Event::FilesAnswered { .. }
+        | Event::FilesDeadlinePassed { .. }
         | Event::RunnersAnswered { .. }
         | Event::CacheAnswered { .. }
         | Event::DeployedClosureAnswered { .. }

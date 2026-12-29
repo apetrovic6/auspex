@@ -492,6 +492,8 @@ pub struct Demo {
     pub hang_alerts: Option<Arc<AtomicBool>>,
     /// Counts of commits behind never answer, as with a hung `git`; counts those started.
     pub hang_behind: Option<Arc<AtomicUsize>>,
+    /// The listings of a machine's files never answer and ignore their cancel.
+    pub hang_files: bool,
     /// Run `u` and `b` for real, with these adapters (fake `clan` and `nix` programs), over the
     /// scripted fleet. `None`: actions are scripted too and touch nothing.
     pub real_actions: Option<Box<crate::backend::Real>>,
@@ -671,6 +673,7 @@ impl Demo {
                 behind,
                 not_in_head,
                 dirty: op.commit.dirty(),
+                head: "6a2f1c0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a40".to_owned(),
             })
         };
         Ok(match op.machine.as_str() {
@@ -688,6 +691,10 @@ impl Demo {
         op: &FilesRequest,
         cancel: &CancellationToken,
     ) -> Result<FilesAnswer, Cancelled> {
+        if self.hang_files {
+            // Not even a cancel ends it.
+            std::future::pending::<()>().await;
+        }
         after(100, cancel).await?;
         Ok(Ok(match op.machine.as_str() {
             "cypramundi" => 4,

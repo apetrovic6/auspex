@@ -81,6 +81,13 @@ impl Git {
 }
 
 async fn ask(params: &GitParams<'_>, repo: &Path, revision: &str) -> BehindAnswer {
+    ask_whole(params, repo, revision).await.map(|mut c| {
+        c.head.clear();
+        c
+    })
+}
+
+async fn ask_whole(params: &GitParams<'_>, repo: &Path, revision: &str) -> BehindAnswer {
     commits_behind(
         params,
         &FlakeRef::new(repo.to_str().unwrap()).unwrap(),
@@ -91,11 +98,13 @@ async fn ask(params: &GitParams<'_>, repo: &Path, revision: &str) -> BehindAnswe
     .unwrap()
 }
 
+/// An answer as [`ask`] gives it: the `HEAD` it was counted against is checked in one test.
 const fn counts(behind: u64, not_in_head: u64) -> CommitsBehind {
     CommitsBehind {
         behind,
         not_in_head,
         dirty: false,
+        head: String::new(),
     }
 }
 
@@ -108,13 +117,18 @@ async fn up_to_date_behind_diverged_and_dirty() {
     let third = g.commit(&repo, "three");
     assert_eq!(g.ask(&repo, &third).await, Ok(counts(0, 0)));
     assert_eq!(g.ask(&repo, &first).await, Ok(counts(2, 0)));
+    let mut params = common::patient_git();
+    params.program = g.program.as_os_str();
+    let whole = ask_whole(&params, &repo, &first).await.unwrap();
+    assert_eq!(whole.head, third, "what the counts were taken against");
     assert_eq!(g.ask(&repo, &second).await, Ok(counts(1, 0)));
     assert_eq!(
         g.ask(&repo, &format!("{first}-dirty")).await,
         Ok(CommitsBehind {
             behind: 2,
             not_in_head: 0,
-            dirty: true
+            dirty: true,
+            head: String::new()
         })
     );
     // Uncommitted changes in the checkout are not commits.
@@ -285,10 +299,11 @@ async fn the_commands_are_constant_but_for_the_id_and_kept_off_the_network() {
         format!(
             "-c core.fsmonitor=false rev-parse --is-shallow-repository\n\
              -c core.fsmonitor=false rev-parse --verify --quiet {SOME_ID}^{{commit}}\n\
-             -c core.fsmonitor=false rev-list --count --left-right {SOME_ID}...HEAD --\n"
+             -c core.fsmonitor=false rev-parse --verify --quiet HEAD^{{commit}}\n\
+             -c core.fsmonitor=false rev-list --count --left-right {SOME_ID}...{SOME_ID} --\n"
         )
     );
-    assert_eq!(lines("env"), "1||1|/dev/null\n".repeat(3));
+    assert_eq!(lines("env"), "1||1|/dev/null\n".repeat(4));
 
     // Output that is not two counts is not read as one.
     let program = t.script(

@@ -55,7 +55,7 @@ impl DeployedCommit {
 ///
 /// A struct rather than a number so that a count of the commits touching the machine's own
 /// files can be added beside these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitsBehind {
     /// Commits `HEAD` has that the deployed commit does not.
     pub behind: u64,
@@ -63,6 +63,10 @@ pub struct CommitsBehind {
     pub not_in_head: u64,
     /// Deployed with uncommitted changes: both counts are about the commit it was built from.
     pub dirty: bool,
+    /// The `HEAD` the counts were taken against, so that a later look at the same commits can
+    /// tell that the checkout moved. Not part of the report.
+    #[serde(skip)]
+    pub head: String,
 }
 
 /// Why the count is unknown. The `Display` text is what the report and the panel say.
@@ -254,6 +258,7 @@ mod tests {
             behind,
             not_in_head,
             dirty: false,
+            head: String::new(),
         };
         let say = |counts: CommitsBehind| describe(Some(ID), Some(&counts), None, None).unwrap();
         assert_eq!(say(c(0, 0)), "up to date with HEAD");

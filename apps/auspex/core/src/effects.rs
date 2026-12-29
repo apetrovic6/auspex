@@ -302,6 +302,8 @@ pub struct FilesRequest {
     pub commit: DeployedCommit,
     /// Whether nix may be run when no list is cached.
     pub evaluate: bool,
+    /// The `HEAD` the machine's commits behind were counted against.
+    pub head: String,
 }
 
 impl Operation for FilesRequest {

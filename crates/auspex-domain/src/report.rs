@@ -243,7 +243,8 @@ pub struct MachineReport {
     pub commits_behind_unknown: Option<String>,
     /// Of the `commits_behind.behind` commits, how many touch a Nix file this machine imports,
     /// or `flake.lock`. `null` means unknown, never 0, and `commits_touching_files_unknown`
-    /// says why (both are `null` when the machine is not behind, or `behind.files` is off).
+    /// says why. Both are `null` when the machine is not behind, when `behind.files` is off,
+    /// and while a machine waits its turn: they are listed one at a time.
     /// Added to version 1; a report without it reads as `null`.
     #[serde(default)]
     pub commits_touching_files: Option<u64>,
@@ -381,7 +382,7 @@ impl MachineReport {
     pub fn with_commits_behind(mut self, answer: &BehindAnswer) -> Self {
         match answer {
             Ok(counts) => {
-                self.commits_behind = Some(*counts);
+                self.commits_behind = Some(counts.clone());
                 self.commits_behind_unknown = None;
             }
             Err(why) => {

@@ -15,7 +15,7 @@ use std::time::Duration;
 use auspex_domain::behind::DeployedCommit;
 use auspex_domain::files::{FilesAnswer, FilesUnknown};
 use auspex_domain::fleet::MachineClass;
-use auspex_effects::files::{FILES_EXPR, FilesParams, commits_touching_files, files_argv};
+use auspex_effects::files::{FILES_EXPR, FilesParams, Session, commits_touching_files, files_argv};
 use auspex_effects::nix::{EvalMachine, FlakeRef};
 use auspex_effects::{CancellationToken, Cancelled};
 use common::{
@@ -136,6 +136,10 @@ impl World {
         p
     }
 
+    fn head(&self) -> String {
+        self.git(&["rev-parse", "HEAD"])
+    }
+
     fn runs(&self) -> usize {
         fs::read_to_string(self.dir.path().join("runs")).map_or(0, |s| s.lines().count())
     }
@@ -145,7 +149,7 @@ impl World {
             params,
             &FlakeRef::new(self.repo.to_str().unwrap()).unwrap(),
             &machine("luna"),
-            &DeployedCommit::parse(since).unwrap(),
+            (&DeployedCommit::parse(since).unwrap(), &self.head()),
             evaluate,
             &CancellationToken::new(),
         )
@@ -251,7 +255,7 @@ async fn a_nested_flake_s_lock_is_the_one_beside_it() {
             &p,
             &nested,
             &machine("luna"),
-            &DeployedCommit::parse(&base).unwrap(),
+            (&DeployedCommit::parse(&base).unwrap(), &w.head()),
             true,
             &CancellationToken::new(),
         )
@@ -350,7 +354,7 @@ async fn a_tree_written_during_the_run_is_unknown_and_not_stored() {
         format!("echo 9 > '{0}'; echo -n 2 > '{0}'", file.display()),
     )
     .unwrap();
-    assert_eq!(w.ask(&base).await, Err(FilesUnknown::TreeChanged));
+    assert_eq!(w.ask(&base).await, Err(FilesUnknown::CheckoutChanged));
     assert_eq!(
         w.ask_with(&w.params(), &base, false).await,
         Err(FilesUnknown::NotComputed),
@@ -402,7 +406,8 @@ async fn a_cancel_kills_the_whole_group() {
     let commit = DeployedCommit::parse(&base).unwrap();
     let luna = machine("luna");
     let cancel = CancellationToken::new();
-    let call = commits_touching_files(&params, &flake, &luna, &commit, true, &cancel);
+    let head = w.head();
+    let call = commits_touching_files(&params, &flake, &luna, (&commit, &head), true, &cancel);
     let stop = async {
         let pids = pids.clone();
         let found = tokio::task::spawn_blocking(move || wait_for_pids(&pids, 2))
@@ -433,6 +438,177 @@ fn the_name_is_data_in_the_argv() {
     assert_eq!(argv.last(), Some(&FILES_EXPR));
     assert!(!FILES_EXPR.contains("pwned"));
     assert!(argv.contains(&"-v"));
+    assert!(argv.contains(&"--impure"), "as the scan");
+}
+
+#[tokio::test]
+async fn a_head_that_moved_is_unknown_before_during_and_after() {
+    let Some(w) = world() else { return };
+    let base = fleet(&w);
+    let counted = w.commit("mod/a.nix", "2");
+    w.commit("mod/a.nix", "3");
+    let flake = FlakeRef::new(w.repo.to_str().unwrap()).unwrap();
+    let commit = DeployedCommit::parse(&base).unwrap();
+    let mut p = w.params();
+    p.cache_dir = None;
+    let ask = async |p: &FilesParams<'_>, head: &str| {
+        let luna = machine("luna");
+        let cancel = CancellationToken::new();
+        commits_touching_files(p, &flake, &luna, (&commit, head), true, &cancel)
+            .await
+            .unwrap()
+    };
+    // Since the count.
+    assert_eq!(ask(&p, &counted).await, Err(FilesUnknown::CheckoutChanged));
+    assert_eq!(w.runs(), 0);
+    // While nix ran (no cache key to notice it).
+    let head = w.head();
+    fs::write(
+        w.dir.path().join("before"),
+        format!(
+            "'{}' -C '{}' -c user.name=a -c user.email=a@invalid commit -q --allow-empty -m x",
+            w.git.display(),
+            w.repo.display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(ask(&p, &head).await, Err(FilesUnknown::CheckoutChanged));
+    // While the log was read.
+    fs::remove_file(w.dir.path().join("before")).unwrap();
+    let late = w.tools.script(
+        w.dir.path(),
+        "git-late",
+        &format!(
+            "case \" $* \" in\n\
+             *' log '*) '{git}' \"$@\"; '{git}' -c user.name=a -c user.email=a@invalid commit -q --allow-empty -m late;;\n\
+             *) exec '{git}' \"$@\";;\n\
+             esac",
+            git = w.git.display()
+        ),
+    );
+    let head = w.head();
+    p.git.program = late.as_os_str();
+    assert_eq!(ask(&p, &head).await, Err(FilesUnknown::CheckoutChanged));
+}
+
+#[tokio::test]
+async fn a_changed_symlink_or_submodule_is_not_a_count() {
+    let Some(w) = world() else { return };
+    fleet(&w);
+    std::os::unix::fs::symlink("a.nix", w.repo.join("mod/link.nix")).unwrap();
+    let base = w.commit_all("a link");
+    w.commit("mod/a.nix", "2");
+    assert_eq!(w.fresh(&base).await, Ok(1));
+    fs::remove_file(w.repo.join("mod/link.nix")).unwrap();
+    std::os::unix::fs::symlink("unused.nix", w.repo.join("mod/link.nix")).unwrap();
+    w.commit_all("the link points elsewhere");
+    assert_eq!(w.fresh(&base).await, Err(FilesUnknown::LinkChanged));
+    let base = w.head();
+    let entry = format!("160000,{base},sm");
+    w.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    w.git(&["commit", "-q", "-m", "a submodule"]);
+    w.git(&["config", "diff.ignoreSubmodules", "all"]);
+    assert_eq!(w.fresh(&base).await, Err(FilesUnknown::LinkChanged));
+}
+
+#[tokio::test]
+async fn a_name_that_cannot_be_read_back_makes_the_run_unknown() {
+    let Some(w) = world() else { return };
+    let base = fleet(&w);
+    let stderr = w.dir.path().join("stderr");
+    let text =
+        format!("evaluating file '{ROOT}/mod/a.nix'\nevaluating file '{ROOT}/mod/b\nc.nix'\n");
+    fs::write(&stderr, text).unwrap();
+    assert_eq!(w.fresh(&base).await, Err(FilesUnknown::Unreadable));
+    let mut bytes = format!("evaluating file '{ROOT}/mod/").into_bytes();
+    bytes.extend_from_slice(b"\xff.nix'\n");
+    fs::write(&stderr, bytes).unwrap();
+    let why = w.fresh(&base).await.unwrap_err().to_string();
+    assert!(why.contains("not UTF-8"), "{why}");
+}
+
+#[tokio::test]
+async fn output_not_read_to_the_end_is_not_a_list() {
+    let Some(w) = world() else { return };
+    let base = fleet(&w);
+    fs::write(w.dir.path().join("before"), "printf '%070000d' 0").unwrap();
+    let why = w.fresh(&base).await.unwrap_err().to_string();
+    assert!(why.contains("not read to the end"), "{why}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_evaluation_is_niced_and_its_memory_bounded() {
+    let Some(w) = world() else { return };
+    let base = fleet(&w);
+    let dir = w.dir.path().display().to_string();
+    fs::write(
+        w.dir.path().join("before"),
+        format!(
+            "'{}' 1; read -r s < /proc/$$/stat; echo \"$s\" > '{dir}/stat'; ulimit -v > '{dir}/as'",
+            w.tools.get("sleep").display()
+        ),
+    )
+    .unwrap();
+    let mut p = w.params();
+    p.cache_dir = None;
+    p.max_memory_mib = 512;
+    assert_eq!(w.ask_with(&p, &base, true).await, Ok(0));
+    assert_eq!(
+        fs::read_to_string(w.dir.path().join("as")).unwrap().trim(),
+        "524288"
+    );
+    let stat = fs::read_to_string(w.dir.path().join("stat")).unwrap();
+    // Field 19; the state, after the parenthesised name, is field 3.
+    let nice = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(16);
+    assert_eq!(nice, Some("19"), "{stat}");
+}
+
+#[tokio::test]
+async fn a_failure_is_remembered_under_its_key() {
+    let Some(w) = world() else { return };
+    let base = fleet(&w);
+    fs::write(
+        w.dir.path().join("before"),
+        "echo 'error: boom' >&2; exit 1",
+    )
+    .unwrap();
+    let session = Session::default();
+    let mut p = w.params();
+    p.session = Some(&session);
+    let first = w.ask_with(&p, &base, true).await;
+    assert!(first.is_err());
+    assert_eq!(w.ask_with(&p, &base, true).await, first);
+    assert_eq!(w.runs(), 1, "a refresh does not pay again");
+    w.commit("mod/a.nix", "2");
+    fs::remove_file(w.dir.path().join("before")).unwrap();
+    assert_eq!(w.ask_with(&p, &base, true).await, Ok(1), "a new key");
+}
+
+#[tokio::test]
+async fn a_headless_run_computes_one_tree_key_for_all_machines() {
+    let Some(w) = world() else { return };
+    let base = fleet(&w);
+    let logged = w.tools.script(
+        w.dir.path(),
+        "git-logged",
+        &format!(
+            "echo \"$*\" >> '@dir@/gitlog'\nexec '{}' \"$@\"",
+            w.git.display()
+        ),
+    );
+    let session = Session::default();
+    let mut p = w.params();
+    p.git.program = logged.as_os_str();
+    p.session = Some(&session);
+    for _ in 0..3 {
+        assert_eq!(
+            w.ask_with(&p, &base, false).await,
+            Err(FilesUnknown::NotComputed)
+        );
+    }
+    let log = fs::read_to_string(w.dir.path().join("gitlog")).unwrap();
+    assert_eq!(log.matches("ls-files").count(), 1, "{log}");
 }
 
 /// The one thing no fake can show: that this nix still names the files it evaluates, under the

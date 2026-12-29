@@ -462,3 +462,27 @@ async fn quitting_during_the_backstop_window_does_not_wait_for_the_timer() {
         before.elapsed()
     );
 }
+
+/// A headless run's one wait for the counts of files ends even when the adapter's call never
+/// does: what was not listed is "not computed".
+#[tokio::test(start_paused = true)]
+async fn the_headless_wait_for_files_is_bounded() {
+    let shell = Shell::new(
+        Backend::Demo(Demo {
+            hang_files: true,
+            ..Demo::default()
+        }),
+        Log::memory(),
+        Duration::from_secs(120),
+    );
+    shell.send(Event::Start(demo::config()));
+    settle(&shell).await;
+    assert!(shell.view().refresh.files_pending);
+    let start = Instant::now();
+    auspex_tui::app::wait_for_files(&shell, Duration::from_secs(30)).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    let view = shell.view();
+    assert!(!view.refresh.files_pending);
+    let why = row(&view, "luna").commits_touching_files_unknown.clone();
+    assert!(why.unwrap().starts_with("not computed"));
+}

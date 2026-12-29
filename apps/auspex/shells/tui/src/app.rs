@@ -388,6 +388,24 @@ impl Run {
     }
 }
 
+/// How long `--plain` and `--json` wait, after the scan has settled, for the cached counts of
+/// commits touching machines' files.
+pub const HEADLESS_FILES_WAIT: Duration = Duration::from_secs(30);
+
+/// Waits for the counts of files, at most `limit` in all: past it the core is told, and what is
+/// still to be listed is "not computed", whether or not the adapter ever answers.
+pub async fn wait_for_files(shell: &Arc<Shell>, limit: Duration) {
+    let answered = async {
+        while shell.view().refresh.files_pending {
+            shell.changed().await;
+        }
+    };
+    if tokio::time::timeout(limit, answered).await.is_err() {
+        let generation = shell.view().refresh.generation;
+        shell.send(Event::FilesDeadlinePassed { generation });
+    }
+}
+
 async fn headless(
     shell: &Arc<Shell>,
     config: Config,
@@ -399,18 +417,19 @@ async fn headless(
     // `refresh.settled` always becomes true: the deadline marks whatever is still pending,
     // and the previews, which it leaves running, have the core's backstop `timeouts.diff` later
     // (so the worst case is `settle + diff`). The counts of commits touching files are not
-    // part of `settled`; here they are cached lists only, bounded by git's own timeouts.
-    while {
-        let refresh = shell.view().refresh;
-        !refresh.settled || refresh.files_pending
-    } {
-        tokio::select! {
-            () = shell.changed() => {}
-            signal = term.recv() => {
-                shell.log.line(&format!("{signal}: stopping"));
-                shell.shutdown().await;
-                return ExitCode::from(signal_exit(signal));
-            }
+    // part of `settled`: they get [`HEADLESS_FILES_WAIT`] more, in all.
+    let done = async {
+        while !shell.view().refresh.settled {
+            shell.changed().await;
+        }
+        wait_for_files(shell, HEADLESS_FILES_WAIT).await;
+    };
+    tokio::select! {
+        () = done => {}
+        signal = term.recv() => {
+            shell.log.line(&format!("{signal}: stopping"));
+            shell.shutdown().await;
+            return ExitCode::from(signal_exit(signal));
         }
     }
     let view = shell.view();
