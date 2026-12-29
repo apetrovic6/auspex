@@ -13,7 +13,7 @@
 │ ✓    mechanicus-forge-wo… in sync                  ││failed    none                                                  │
 │ ✓    phobos               in sync                  ││alerts    none                                                  │
 │›↑◆   sol                  update pending           ││revision  6a2f1c0e9d8b · diverged: 1 commit behind HEAD, 2 not  │
-│ ✓⚠   terra                in sync                  ││          in HEAD                                               │
+│ ✓⚠   terra                in sync                  ││          in HEAD; none touch files this machine imports        │
 │ ✓    titan                in sync                  ││uptime    14d 0h (prometheus)                                   │
 │ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
 │ !    vulcan               eval error               ││          (prometheus)                                          │

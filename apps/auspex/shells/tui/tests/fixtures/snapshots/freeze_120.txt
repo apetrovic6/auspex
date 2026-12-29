@@ -13,17 +13,17 @@
 │ ✓    mechanicus-forge-wo… in sync                  ││systemd   running                                               │
 │ ✓    phobos               in sync                  ││failed    none                                                  │
 │ ↑◆   sol                  update pending           ││alerts    none                                                  │
-│ ✓⚠   terra                in sync                  ││revision  6a2f1c0e9d8b · 3 commits behind HEAD                  │
-│ ✓    titan                in sync                  ││uptime    14d 0h (prometheus)                                   │
-│ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
-│ !    vulcan               eval error               ││          (prometheus)                                          │
+│ ✓⚠   terra                in sync                  ││revision  6a2f1c0e9d8b · 3 commits behind HEAD; 1 touches files │
+│ ✓    titan                in sync                  ││          this machine imports                                  │
+│ ✗    triton               unreachable              ││uptime    14d 0h (prometheus)                                   │
+│ !    vulcan               eval error               ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│                                                    ││          (prometheus)                                          │
 │                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      linux 6.12.38 → 6.12.41, +3 −2 ~12                    │
 │                                                    ││critical  linux 6.12.38 → 6.12.41, systemd 256.10 → 257.2, glibc│
 │                                                    ││          2.40-66 → 2.40-77, nix rebuilt                        │
 │                                                    ││counts    4 other major-version changes; +3 −2 ~12  1 rebuilt … │
-│                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 fleet demo:omnissiah

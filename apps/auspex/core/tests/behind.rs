@@ -21,12 +21,13 @@ const fn counts(behind: u64) -> CommitsBehind {
         behind,
         not_in_head: 0,
         dirty: false,
+        head: String::new(),
     }
 }
 
 fn said(row: &MachineReport) -> (Option<u64>, Option<&str>) {
     (
-        row.commits_behind.map(|c| c.behind),
+        row.commits_behind.as_ref().map(|c| c.behind),
         row.commits_behind_unknown.as_deref(),
     )
 }

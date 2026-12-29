@@ -55,7 +55,7 @@ impl DeployedCommit {
 ///
 /// A struct rather than a number so that a count of the commits touching the machine's own
 /// files can be added beside these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitsBehind {
     /// Commits `HEAD` has that the deployed commit does not.
     pub behind: u64,
@@ -63,6 +63,10 @@ pub struct CommitsBehind {
     pub not_in_head: u64,
     /// Deployed with uncommitted changes: both counts are about the commit it was built from.
     pub dirty: bool,
+    /// The `HEAD` the counts were taken against, so that a later look at the same commits can
+    /// tell that the checkout moved. Not part of the report.
+    #[serde(skip)]
+    pub head: String,
 }
 
 /// Why the count is unknown. The `Display` text is what the report and the panel say.
@@ -133,6 +137,7 @@ pub fn describe(
     revision: Option<&str>,
     counts: Option<&CommitsBehind>,
     unknown: Option<&str>,
+    files: Option<&str>,
 ) -> Option<String> {
     let commits = |n: u64| if n == 1 { "commit" } else { "commits" };
     let mut text = match (counts, unknown) {
@@ -149,6 +154,11 @@ pub fn describe(
         (None, Some(why)) => format!("unknown: {}", sanitize_line(why)),
         (None, None) => return None,
     };
+    // [`crate::files::describe`]'s words, about the same commits.
+    if let Some(files) = files {
+        text.push_str("; ");
+        text.push_str(files);
+    }
     if counts.is_some_and(|c| c.dirty)
         || revision
             .and_then(DeployedCommit::parse)
@@ -248,8 +258,9 @@ mod tests {
             behind,
             not_in_head,
             dirty: false,
+            head: String::new(),
         };
-        let say = |counts: CommitsBehind| describe(Some(ID), Some(&counts), None).unwrap();
+        let say = |counts: CommitsBehind| describe(Some(ID), Some(&counts), None, None).unwrap();
         assert_eq!(say(c(0, 0)), "up to date with HEAD");
         assert_eq!(say(c(1, 0)), "1 commit behind HEAD");
         assert_eq!(say(c(3, 0)), "3 commits behind HEAD");
@@ -262,21 +273,32 @@ mod tests {
             "diverged: 0 commits behind HEAD, 1 not in HEAD"
         );
         assert_eq!(
-            describe(None, None, Some("why\u{1b}[2J")).unwrap(),
+            describe(None, None, Some("why\u{1b}[2J"), None).unwrap(),
             "unknown: why"
         );
-        assert_eq!(describe(Some(ID), None, None), None);
+        assert_eq!(describe(Some(ID), None, None, None), None);
+        assert_eq!(
+            describe(
+                Some(&format!("{ID}-dirty")),
+                Some(&c(3, 0)),
+                None,
+                Some("x")
+            )
+            .unwrap(),
+            "3 commits behind HEAD; x; deployed with uncommitted changes"
+        );
         // Dirty is said with a count, and without one.
         let dirty = format!("{ID}-dirty");
         for text in [
-            describe(Some(&dirty), Some(&c(0, 0)), None),
-            describe(Some(&dirty), None, Some("why")),
+            describe(Some(&dirty), Some(&c(0, 0)), None, None),
+            describe(Some(&dirty), None, Some("why"), None),
             describe(
                 None,
                 Some(&CommitsBehind {
                     dirty: true,
                     ..c(2, 0)
                 }),
+                None,
                 None,
             ),
         ] {

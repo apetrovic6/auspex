@@ -159,6 +159,9 @@ in
         diff = section {
           enabled = optional types.bool "Whether a machine with an update pending gets a package preview (default true). When false no closure is queried and package_diff stays null.";
         };
+        behind = section {
+          files = optional types.bool "Whether a machine that is behind also shows how many of those commits touch a file it imports (default true). It costs one more evaluation per machine that is behind, after each change of the fleet, at low priority, after the scan, limited on Linux to eval.max_memory_mb.";
+        };
         eval = section {
           workers = optional types.ints.positive "Number of nix-eval-jobs workers.";
           max_memory_mb = optional types.ints.positive "Memory limit per evaluation worker in MiB.";

@@ -344,11 +344,12 @@ impl Default for GitParams<'_> {
     }
 }
 
-/// Whether a failed git looks like it ran into [`GIT_MEMORY_LIMIT`]: git's own "Out of
+/// Whether a failed command looks like it ran into its address-space limit: git's own "Out of
 /// memory" or `ENOMEM` messages, or a crash (a failed `mmap` of a stack or library).
-fn out_of_memory(stderr: &str, status: std::process::ExitStatus) -> bool {
+pub(crate) fn out_of_memory(stderr: &str, status: std::process::ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt as _;
     stderr.contains("Out of memory")
+        || stderr.contains("out of memory")
         || stderr.contains("Cannot allocate memory")
         || matches!(status.signal(), Some(6 | 7 | 11))
 }
@@ -359,7 +360,9 @@ pub(crate) enum GitFailure {
     /// git ran and exited non-zero (out of memory aside). `code` is its exit status, which a few
     /// commands give a meaning (`git remote get-url` exits 2 for "no such remote").
     Exited { code: Option<i32>, message: String },
-    /// Anything else: it could not be run, timed out, printed too much, or ran out of memory.
+    /// It printed more than the cap, so nothing of its output is an answer.
+    TooLarge(String),
+    /// Anything else: it could not be run, timed out, or ran out of memory.
     Other(String),
 }
 
@@ -367,7 +370,9 @@ impl GitFailure {
     /// One line on why.
     pub(crate) fn into_message(self) -> String {
         match self {
-            Self::Exited { message, .. } | Self::Other(message) => message,
+            Self::Exited { message, .. } | Self::TooLarge(message) | Self::Other(message) => {
+                message
+            }
         }
     }
 }
@@ -445,8 +450,8 @@ const GIT_OFFLINE_ENV: &[(&str, &str)] = &[
 /// ([`GIT_OFFLINE_ENV`]).
 ///
 /// The address-space limit is the hint's ([`hint_memory`]): set on Linux, absent where nothing
-/// can set it, so that the count of commits behind works there. These commands print one short
-/// line and are bounded in time.
+/// can set it, so that the counts of commits behind work there. Their output is capped (a line,
+/// or the log of the commits' changes) and they are bounded in time.
 pub(crate) async fn git_offline(
     params: &GitParams<'_>,
     dir: &Path,
@@ -533,7 +538,7 @@ async fn git_run(
             "{what} timed out after {:?}",
             params.timeout
         ))),
-        End::Overflow => Err(GitFailure::Other(format!(
+        End::Overflow => Err(GitFailure::TooLarge(format!(
             "{what} printed more than {cap} bytes"
         ))),
         // Only an output read to its end and within the cap is git's answer: the exit can
@@ -541,7 +546,7 @@ async fn git_run(
         // tracked files out of the key (PR #9, fix round 1).
         End::Exited(s) if s.success() => match ran.whole_stdout() {
             Ok(_) => Ok(ran.stdout),
-            Err(true) => Err(GitFailure::Other(format!(
+            Err(true) => Err(GitFailure::TooLarge(format!(
                 "{what} printed more than {cap} bytes"
             ))),
             Err(false) => Err(GitFailure::Other(format!(
@@ -720,7 +725,7 @@ async fn key_and_top_in(
                 "not a git repository, or one git cannot open ({e})"
             )));
         }
-        Err(GitFailure::Other(e)) => return Ok(Err(e)),
+        Err(GitFailure::TooLarge(e) | GitFailure::Other(e)) => return Ok(Err(e)),
     };
     let top = {
         use std::os::unix::ffi::OsStrExt as _;
@@ -1637,13 +1642,16 @@ pub async fn evaluate_cached(
     evaluate_with(flake, machines, eval, cache, cancel, tx, keyed).await
 }
 
-/// The key and the cache directory, or why there is no caching for this run.
-async fn cache_key_or_why<'c>(
+/// The key of the tree as it is now, with the run guard, or why there is no caching.
+///
+/// # Errors
+///
+/// [`Cancelled`] when `cancel` fired; any running git has been killed and reaped.
+pub(crate) async fn tree_key<'c>(
     flake: &FlakeRef,
     cache: &CacheParams<'c>,
     cancel: &CancellationToken,
-    tx: &UnboundedSender<EvalItem>,
-) -> Result<Result<(&'c Path, CacheKey, Guard), String>, Cancelled> {
+) -> Result<Result<(&'c Path, TreeKey), String>, Cancelled> {
     Ok(match cache.cache_dir {
         None => Err("no cache directory".to_owned()),
         Some(_) if flake.has_query() => Err(
@@ -1661,39 +1669,144 @@ async fn cache_key_or_why<'c>(
         {
             Err("the cache flake directory does not match the evaluated worktree".to_owned())
         }
-        Some(dir) => {
-            // A child token also handles a dropped receiver: git is killed and reaped;
-            // blocking hashing notices cancellation at its next chunk. A filesystem
-            // call already in progress can outlive this future.
-            let key_cancel = cancel.child_token();
-            let keying = key_and_top(cache.flake_dir, &cache.git, &key_cancel);
-            tokio::pin!(keying);
-            tokio::select! {
-                biased;
-                () = tx.closed() => {
-                    key_cancel.cancel();
-                    let _ = keying.await;
-                    return Err(Cancelled);
-                }
-                k = &mut keying => match k? {
-                    // The reference nix evaluates was built by `FlakeRef::new` from the first
-                    // ancestor with a `.git`; the key from git's own discovery. Where they
-                    // disagree (a ceiling, a `.git` that is not a repository, `core.worktree`)
-                    // the two describe different trees, so there is no caching.
-                    Ok(Keyed { key, top, guard, .. })
-                        if std::fs::canonicalize(&top).ok().as_deref() == flake.repo_top() =>
-                    {
-                        Ok((dir, key, guard))
-                    }
-                    Ok(_) => Err(
-                        "git's repository top level is not the one the flake reference names"
-                            .to_owned(),
-                    ),
-                    Err(why) => Err(why),
-                },
+        Some(dir) => match key_and_top(cache.flake_dir, &cache.git, cancel).await? {
+            // The reference nix evaluates was built by `FlakeRef::new` from the first
+            // ancestor with a `.git`; the key from git's own discovery. Where they
+            // disagree (a ceiling, a `.git` that is not a repository, `core.worktree`)
+            // the two describe different trees, so there is no caching.
+            Ok(Keyed {
+                key, top, guard, ..
+            }) if std::fs::canonicalize(&top).ok().as_deref() == flake.repo_top() => {
+                Ok((dir, TreeKey { key, guard }))
             }
-        }
+            Ok(_) => Err(
+                "git's repository top level is not the one the flake reference names".to_owned(),
+            ),
+            Err(why) => Err(why),
+        },
     })
+}
+
+/// A tree's cache key and the run guard taken with it. Two of them are equal only when the
+/// key is the same **and** nothing the key read was written in between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeKey {
+    pub(crate) key: CacheKey,
+    guard: Guard,
+}
+
+/// The files' entry of `machine`, beside its evaluation under the same key.
+fn files_name(machine: &str) -> String {
+    let mut name = file_name(machine);
+    name.truncate(name.len() - ".json".len());
+    name.push_str(".files.json");
+    name
+}
+
+/// The cached list of the files `machine` imports, relative to the source root, or `None`
+/// (missing, unreadable, corrupt, a symlink, too large, another key's or machine's).
+pub(crate) async fn lookup_files(
+    cache_dir: &Path,
+    tree: &TreeKey,
+    machine: &str,
+) -> Option<BTreeSet<String>> {
+    let (dir, key, machine) = (
+        cache_dir.to_path_buf(),
+        tree.key.clone(),
+        machine.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let kd = key_dir(&dir, &key, false).ok()?;
+        let mut bytes = Vec::new();
+        read_file(
+            &kd,
+            files_name(&machine).as_bytes(),
+            MAX_FILES_ENTRY_BYTES,
+            &|| false,
+            &mut |b| bytes.extend_from_slice(b),
+        )
+        .ok()?;
+        let entry: FilesEntry = serde_json::from_slice(&bytes).ok()?;
+        (entry.version == FILES_VERSION && entry.key == key.as_str() && entry.machine == machine)
+            .then_some(entry.files)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Writes `machine`'s list of files under `tree`'s key, as [`store`] writes a result.
+///
+/// # Errors
+///
+/// Why it could not be written.
+pub(crate) async fn store_files(
+    cache_dir: &Path,
+    tree: &TreeKey,
+    machine: &str,
+    files: &BTreeSet<String>,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&FilesEntry {
+        version: FILES_VERSION,
+        key: tree.key.as_str().to_owned(),
+        machine: machine.to_owned(),
+        files: files.clone(),
+    })
+    .map_err(|e| format!("cannot encode the list of files: {e}"))?;
+    // [`lookup_files`] would not read it back.
+    if bytes.len() as u64 > MAX_FILES_ENTRY_BYTES {
+        return Err(format!(
+            "the list of files is over {MAX_FILES_ENTRY_BYTES} bytes, too large for the files cache"
+        ));
+    }
+    let (dir, key, name) = (
+        cache_dir.to_path_buf(),
+        tree.key.clone(),
+        files_name(machine),
+    );
+    tokio::task::spawn_blocking(move || write_atomically(&dir, &key, &name, &bytes))
+        .await
+        .map_err(|e| format!("cache write task failed: {e}"))?
+        .map_err(|e| format!("cannot write the files cache: {e}"))
+}
+
+/// The version of [`FilesEntry`]'s format.
+const FILES_VERSION: u32 = 1;
+
+/// A list of files larger than this is not read back: 16 MiB.
+const MAX_FILES_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FilesEntry {
+    version: u32,
+    key: String,
+    machine: String,
+    files: BTreeSet<String>,
+}
+
+/// The key and the cache directory, or why there is no caching for this run.
+async fn cache_key_or_why<'c>(
+    flake: &FlakeRef,
+    cache: &CacheParams<'c>,
+    cancel: &CancellationToken,
+    tx: &UnboundedSender<EvalItem>,
+) -> Result<Result<(&'c Path, CacheKey, Guard), String>, Cancelled> {
+    // A child token also handles a dropped receiver: git is killed and reaped; blocking
+    // hashing notices cancellation at its next chunk. A filesystem call already in progress
+    // can outlive this future.
+    let key_cancel = cancel.child_token();
+    let keying = tree_key(flake, cache, &key_cancel);
+    tokio::pin!(keying);
+    let tree = tokio::select! {
+        biased;
+        () = tx.closed() => {
+            key_cancel.cancel();
+            let _ = keying.await;
+            return Err(Cancelled);
+        }
+        k = &mut keying => k?,
+    };
+    Ok(tree.map(|(dir, TreeKey { key, guard })| (dir, key, guard)))
 }
 
 /// Streams misses immediately, but publishes cache entries only after rechecking the key.

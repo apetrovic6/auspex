@@ -538,6 +538,9 @@ url = "http://alertmanager.example:9093"
 [diff]
 enabled = true      # false: never query a closure; package_diff stays null
 
+[behind]
+files = true        # false: no count of the commits that touch a machine's files (see Commits behind)
+
 [machines.alfrost]
 public = true       # updating it asks for its name to be typed, not y (default false)
 [machines.luna]
@@ -877,7 +880,40 @@ panel says it was deployed with uncommitted changes. The count never changes a m
 At most 4 counts run at once, apart from the slots of probes and cache lookups. A count still out
 at `timeouts.settle` is unknown for that machine and does not make the scan timed out. On Linux
 git runs under a 512 MiB address-space limit, as elsewhere in auspex; macOS has no way to set
-one, so these commands (one short line each, bounded in time) run without it there.
+one, so these commands (capped in output and bounded in time) run without it there.
+
+### Commits that touch a machine's files
+
+Beside "12 commits behind HEAD", "4 touch files this machine imports": how many of those commits
+change a file the machine's configuration is made of. It is measured: `nix-instantiate -v`
+names every Nix file it evaluates, and the ones under the fleet's own source are the machine's.
+`--json` has `commits_touching_files` and, when that is `null`, `commits_touching_files_unknown`.
+
+**What the number covers: imported Nix files, and `flake.lock`** (a new input changes every
+machine). Files that are only read as data (`readFile`, `readDir`, `fromJSON`, copied sources,
+such as a secret or a config file a module installs) are not named by nix, so **a commit
+outside the number can matter too**. The list is that of the current checkout: a file deleted
+since the deployed commit is not in it, so a commit that only deletes files does not count (the
+commit that removed the import does). A rename counts by its new name. An ordinary merge does
+not count; a merge with a change that differs from every parent does. Commits are read from
+`<deployed>..HEAD`, so for a diverged deployment only `HEAD`'s side is counted. When a commit
+in the range changes a symlink or a submodule the answer is "a commit changes a symlink or a
+submodule, so it is not known": nix names what a link points at, git names the link. `HEAD`
+there is the one "behind" was counted against; if the checkout moved since, the answer is "the
+checkout changed; refresh".
+
+**The cost: one more evaluation per machine that is behind, after each change of the fleet.**
+It is asked only for a machine that is behind and evaluated, after the scan has settled, one
+machine at a time, at the lowest CPU priority (`nice 19`), and a refresh, an action or a quit
+cancels it. On Linux its address space is limited to `eval.max_memory_mb`; macOS has no way to
+set such a limit, so there only `timeouts.eval` bounds it. The list is cached beside the
+evaluation under the same key, so an unchanged checkout pays once, and a failure is remembered
+for the rest of the session. `--plain` and `--json` start no evaluation: they use a cached
+list, or say "not computed", and wait at most 30 s for all of them together. Unknown is never
+0: among the reasons, a nix that does not print the files it evaluates (the message is not a
+stable interface), a failed or timed-out evaluation (`timeouts.eval`), a worktree that changed
+during it, or a history too large to read (16 MiB of names). `behind.files = false` turns it
+off.
 
 ## Package preview
 
@@ -915,8 +951,9 @@ queries still running. `timeouts.settle` does not cut a preview short: the queri
 in a refresh, so headless mode waits for them, at most `timeouts.diff` after they were
 requested. Both are backed by a deadline in the core itself, `timeouts.settle` plus
 `timeouts.diff` after the refresh started, at which a preview still out is cancelled and
-`failed` ("timed out"): headless mode therefore waits at most `settle + diff` (240 s by
-default), and never depends on an adapter answering. Previews have their own small pool of
+`failed` ("timed out"): headless mode therefore waits at most `settle + diff` for the scan
+(240 s by default), then at most 30 s for the cached counts of files (270 s in all), and never
+depends on an adapter answering. Previews have their own small pool of
 query slots (8 queries at once, each of the two queries of a machine taking a slot of its own),
 separate from the 32 shared by probes and cache lookups, so a slow preview cannot hold up
 another machine's `cached` badge. `timeouts.diff` starts when a query gets its slot; a preview

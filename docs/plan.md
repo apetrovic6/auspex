@@ -361,7 +361,7 @@ Acceptance:
 - **Badges `⚠` and `⟳`.** `J` opens a failed unit's journal; `X` reboots after typed
   confirmation.
 - **"N commits behind"** (built), and how many of those commits touch files that machine
-  imports (not built).
+  imports (built: measured from `nix -v`, imported Nix files and `flake.lock` only).
 - **The Forgejo CI badge.**
 - **A CI runners view** (a tab, plus a summary line in the status bar), one row per runner:
   - **From the Forgejo API of each forge** (forge.ugalabugala.org and forge.noosphere.uk; both

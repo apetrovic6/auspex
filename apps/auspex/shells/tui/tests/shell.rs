@@ -57,6 +57,7 @@ async fn the_deadline_is_armed_when_a_refresh_starts_and_settles_the_fleet() {
     // The others answered in time and are untouched.
     assert_eq!(row(&view, "terra").status, Badge::InSync);
     // The cancelled requests were dropped: no token is left.
+    common::quiet(&shell).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(shell.in_flight(), 0);
 
@@ -95,7 +96,9 @@ async fn a_refresh_cancels_what_is_in_flight_and_the_late_answers_change_nothing
     let view = shell.view();
     assert!(view.report.settled, "the second scan completes cleanly");
     assert_eq!(view.report.machines.len(), 18);
+    common::quiet(&shell).await;
     assert_eq!(shell.in_flight(), 0);
+    let view = shell.view();
     // Same report as an undisturbed scan.
     let clean = settled_demo().await;
     assert_eq!(view.report, clean.view().report);
@@ -342,6 +345,7 @@ async fn the_global_deadline_does_not_cut_a_preview_short() {
     assert_eq!(diff.state, auspex_domain::diff::DiffState::Failed);
     assert!(sol.settled);
     // The failed side cancelled the other, and nothing is left running.
+    common::quiet(&shell).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(shell.in_flight(), 0);
 }
@@ -370,6 +374,7 @@ async fn a_refresh_during_a_preview_cancels_it_and_the_next_scan_makes_its_own()
         auspex_domain::diff::DiffState::Failed
     );
     assert_eq!(view.refresh.diffs_pending, 0);
+    common::quiet(&shell).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(
         shell.in_flight(),
@@ -399,6 +404,7 @@ async fn the_shell_arms_the_cores_backstop_at_settle_plus_diff() {
         Some(auspex_core::PREVIEW_TIMED_OUT)
     );
     assert_eq!(sol.status, Badge::UpdatePending);
+    common::quiet(&shell).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(shell.in_flight(), 0, "the cancelled queries left no token");
 
@@ -455,4 +461,28 @@ async fn quitting_during_the_backstop_window_does_not_wait_for_the_timer() {
         "shutdown returned at once, not after the reap grace: {:?}",
         before.elapsed()
     );
+}
+
+/// A headless run's one wait for the counts of files ends even when the adapter's call never
+/// does: what was not listed is "not computed".
+#[tokio::test(start_paused = true)]
+async fn the_headless_wait_for_files_is_bounded() {
+    let shell = Shell::new(
+        Backend::Demo(Demo {
+            hang_files: true,
+            ..Demo::default()
+        }),
+        Log::memory(),
+        Duration::from_secs(120),
+    );
+    shell.send(Event::Start(demo::config()));
+    settle(&shell).await;
+    assert!(shell.view().refresh.files_pending);
+    let start = Instant::now();
+    auspex_tui::app::wait_for_files(&shell, Duration::from_secs(30)).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    let view = shell.view();
+    assert!(!view.refresh.files_pending);
+    let why = row(&view, "luna").commits_touching_files_unknown.clone();
+    assert!(why.unwrap().starts_with("not computed"));
 }

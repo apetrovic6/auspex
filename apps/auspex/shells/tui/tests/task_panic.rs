@@ -617,6 +617,7 @@ async fn a_panicked_effect_task_answers_its_request_as_a_failure() {
         .find(|m| m.name == "terra")
         .unwrap();
     assert_eq!(terra.status, Badge::InSync);
+    common::quiet(&shell).await;
     assert_eq!(shell.in_flight(), 0, "no token is left");
 }
 

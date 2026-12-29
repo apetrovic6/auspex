@@ -18,6 +18,7 @@ use auspex_core::{
 };
 use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
+use auspex_domain::files;
 use auspex_domain::fleet::{Lint, TargetSource};
 use auspex_domain::observe::{HealthSource, StorePath};
 use auspex_domain::report::MachineReport;
@@ -439,12 +440,21 @@ fn revision_text(m: &MachineReport) -> String {
         || revision.to_owned(),
         |commit| commit.id()[..SHORT_COMMIT].to_owned(),
     );
+    let files = files::describe(
+        m.commits_touching_files,
+        m.commits_touching_files_unknown.as_deref(),
+    );
     match behind::describe(
         Some(revision),
         m.commits_behind.as_ref(),
         m.commits_behind_unknown.as_deref(),
+        files.as_deref(),
     ) {
         Some(text) => format!("{shown} · {text}"),
+        // Nothing is said after the id to carry the mark, and the short id cuts it off.
+        None if DeployedCommit::parse(revision).is_some_and(|c| c.dirty()) => {
+            format!("{shown}-dirty")
+        }
         None => shown,
     }
 }

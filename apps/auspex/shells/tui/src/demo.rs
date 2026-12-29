@@ -21,14 +21,17 @@ use std::time::Duration;
 
 use auspex_core::effects::{
     AlertsAnswer, BehindRequest, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest,
-    InventoryAnswer, JournalAnswer, JournalRequest, PendingClosureRequest, PreflightAnswer,
-    ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
+    FilesRequest, InventoryAnswer, JournalAnswer, JournalRequest, PendingClosureRequest,
+    PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
 };
-use auspex_core::{AlertmanagerConfig, Config, DiffConfig, FreezeConfig, PrometheusConfig};
+use auspex_core::{
+    AlertmanagerConfig, Config, DiffConfig, FilesConfig, FreezeConfig, PrometheusConfig,
+};
 use auspex_domain::alerts::{Alert, FiredAlert};
 use auspex_domain::behind::{BehindAnswer, BehindUnknown, CommitsBehind};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::{EvalFailure, EvalOutcome, EvalSuccess};
+use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::parse_inventory;
 use auspex_domain::journal::{Journal, parse_journal};
 use auspex_domain::observe::{
@@ -82,6 +85,7 @@ pub fn config() -> Config {
         // The demo has one machine whose update asks for its name typed.
         public_machines: std::collections::BTreeSet::from([PUBLIC_MACHINE.to_owned()]),
         preflight_timeout_seconds: 5,
+        files: Some(FilesConfig { evaluate: true }),
         freeze: FreezeConfig::default(),
         rolling: auspex_core::RollingConfig::default(),
     }
@@ -488,6 +492,8 @@ pub struct Demo {
     pub hang_alerts: Option<Arc<AtomicBool>>,
     /// Counts of commits behind never answer, as with a hung `git`; counts those started.
     pub hang_behind: Option<Arc<AtomicUsize>>,
+    /// The listings of a machine's files never answer and ignore their cancel.
+    pub hang_files: bool,
     /// Run `u` and `b` for real, with these adapters (fake `clan` and `nix` programs), over the
     /// scripted fleet. `None`: actions are scripted too and touch nothing.
     pub real_actions: Option<Box<crate::backend::Real>>,
@@ -667,6 +673,7 @@ impl Demo {
                 behind,
                 not_in_head,
                 dirty: op.commit.dirty(),
+                head: REVISION.to_owned(),
             })
         };
         Ok(match op.machine.as_str() {
@@ -676,6 +683,24 @@ impl Demo {
             "callisto" => Err(BehindUnknown::NotInCheckout),
             _ => counts(0, 0),
         })
+    }
+
+    /// A few of the commits the behind machines lack are theirs.
+    pub(crate) async fn commits_touching_files(
+        &self,
+        op: &FilesRequest,
+        cancel: &CancellationToken,
+    ) -> Result<FilesAnswer, Cancelled> {
+        if self.hang_files {
+            // Not even a cancel ends it.
+            std::future::pending::<()>().await;
+        }
+        after(100, cancel).await?;
+        Ok(Ok(match op.machine.as_str() {
+            "cypramundi" => 4,
+            "luna" => 1,
+            _ => 0,
+        }))
     }
 
     pub(crate) async fn resolve(

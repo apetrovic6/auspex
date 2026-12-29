@@ -14,6 +14,9 @@ diff = 120
 [diff]
 enabled = false
 
+[behind]
+files = false
+
 [eval]
 workers = 4
 max_memory_mb = 4096

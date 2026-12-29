@@ -574,6 +574,15 @@ impl Shell {
                     shell.backend.commits_behind(&op, &token).await
                 });
             }
+            // No pool: the core asks for one machine at a time.
+            Effect::Files(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                self.one_shot(op.id, request, async move {
+                    shell.backend.commits_touching_files(&op, &token).await
+                });
+            }
             Effect::ForgeStatus(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);

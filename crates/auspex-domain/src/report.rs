@@ -26,6 +26,7 @@ use crate::behind::{BehindAnswer, CommitsBehind};
 use crate::ci::FleetCi;
 use crate::diff::{DiffState, PackageDiff};
 use crate::eval::EvalOutcome;
+use crate::files::FilesAnswer;
 use crate::fleet::{
     Lint, Machine, MachineClass, ResolveError, ResolvedTarget, SharedIp, TargetSource,
     lint_hostname, shared_ip_lints,
@@ -240,6 +241,16 @@ pub struct MachineReport {
     /// Why `commits_behind` is `null`, for people: programs must not parse it.
     #[serde(default)]
     pub commits_behind_unknown: Option<String>,
+    /// Of the `commits_behind.behind` commits, how many touch a Nix file this machine imports,
+    /// or `flake.lock`. `null` means unknown, never 0, and `commits_touching_files_unknown`
+    /// says why. Both are `null` when the machine is not behind, when `behind.files` is off,
+    /// and while a machine waits its turn: they are listed one at a time.
+    /// Added to version 1; a report without it reads as `null`.
+    #[serde(default)]
+    pub commits_touching_files: Option<u64>,
+    /// Why `commits_touching_files` is `null`, for people: programs must not parse it.
+    #[serde(default)]
+    pub commits_touching_files_unknown: Option<String>,
     /// `systemctl is-system-running`: one of `"initializing"`, `"starting"`, `"running"`,
     /// `"degraded"`, `"maintenance"`, `"stopping"`, `"offline"`, `"unknown"`; or `null`
     /// (darwin, not observed, or the probe printed anything else).
@@ -371,12 +382,29 @@ impl MachineReport {
     pub fn with_commits_behind(mut self, answer: &BehindAnswer) -> Self {
         match answer {
             Ok(counts) => {
-                self.commits_behind = Some(*counts);
+                self.commits_behind = Some(counts.clone());
                 self.commits_behind_unknown = None;
             }
             Err(why) => {
                 self.commits_behind = None;
                 self.commits_behind_unknown = Some(sanitize_line(&why.to_string()));
+            }
+        }
+        self
+    }
+
+    /// Attaches the count of commits touching this machine's files, or why there is none.
+    /// Status, badges, reason and `settled` never depend on it.
+    #[must_use]
+    pub fn with_commits_touching_files(mut self, answer: &FilesAnswer) -> Self {
+        match answer {
+            Ok(count) => {
+                self.commits_touching_files = Some(*count);
+                self.commits_touching_files_unknown = None;
+            }
+            Err(why) => {
+                self.commits_touching_files = None;
+                self.commits_touching_files_unknown = Some(sanitize_line(&why.to_string()));
             }
         }
         self
@@ -453,6 +481,8 @@ pub fn machine_report(
         deployed_revision: observation.and_then(|o| o.configuration_revision.clone()),
         commits_behind: None,
         commits_behind_unknown: None,
+        commits_touching_files: None,
+        commits_touching_files_unknown: None,
         system_state: observation.and_then(|o| o.system_state.clone()),
         failed_units: observation.and_then(|o| o.failed_units.clone()),
         alerts: facts.alerts.map(<[Alert]>::to_vec),
@@ -488,5 +518,37 @@ pub fn fleet_report(
         fleet_ci: fleet.fleet_ci,
         runners: fleet.runners.rows,
         runner_forges: fleet.runners.forges,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::FilesUnknown;
+    use crate::fleet::{MachineClass, resolve_target};
+
+    #[test]
+    fn a_count_of_touching_commits_and_why_there_is_none_replace_each_other() {
+        let machine = Machine {
+            name: "luna".to_owned(),
+            class: MachineClass::Nixos,
+            tags: Vec::new(),
+            target_host: None,
+            build_host: None,
+        };
+        let report = machine_report(
+            &machine,
+            &resolve_target(&machine, None),
+            &MachineFacts::default(),
+            Health::default(),
+            &[],
+        );
+        let counted = report.with_commits_touching_files(&Ok(2));
+        let unknown = counted.with_commits_touching_files(&Err(FilesUnknown::NotComputed));
+        assert_eq!(unknown.commits_touching_files, None);
+        assert!(unknown.commits_touching_files_unknown.is_some());
+        let again = unknown.with_commits_touching_files(&Ok(0));
+        assert_eq!(again.commits_touching_files, Some(0));
+        assert_eq!(again.commits_touching_files_unknown, None);
     }
 }

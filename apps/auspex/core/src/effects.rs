@@ -32,6 +32,7 @@ use auspex_domain::behind::DeployedCommit;
 use auspex_domain::ci::{CiStatus, HeadFacts};
 use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::EvalOutcome;
+pub use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::{Machine, MachineClass, Target};
 use auspex_domain::journal::{Journal, UnitName};
 use auspex_domain::observe::{ProbeOutcome, PromSample, StorePath};
@@ -278,6 +279,35 @@ pub struct BehindRequest {
 
 impl Operation for BehindRequest {
     type Output = BehindAnswer;
+}
+
+/// Count the commits of `commit..HEAD` that touch a file `machine` imports.
+///
+/// Asked only for a machine that is behind and whose evaluation succeeded, after the fleet has
+/// settled, one machine at a time: it can cost one more evaluation. It never holds the fleet
+/// unsettled, and a refresh, an action or a quit cancels it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The refresh it belongs to.
+    pub generation: Generation,
+    /// The machine.
+    pub machine: String,
+    /// Which configuration set it is in.
+    pub class: MachineClass,
+    /// The fleet flake, as configured.
+    pub flake: String,
+    /// The deployed commit, validated.
+    pub commit: DeployedCommit,
+    /// Whether nix may be run when no list is cached.
+    pub evaluate: bool,
+    /// The `HEAD` the machine's commits behind were counted against.
+    pub head: String,
+}
+
+impl Operation for FilesRequest {
+    type Output = FilesAnswer;
 }
 
 /// List one forge entry's CI runners and its waiting jobs (the runners view).
@@ -980,6 +1010,8 @@ pub enum Effect {
     ForgeStatus(ForgeStatusRequest),
     /// [`BehindRequest`]: how far behind `HEAD` a machine's deployed commit is.
     Behind(BehindRequest),
+    /// [`FilesRequest`]: how many of those commits touch the machine's files.
+    Files(FilesRequest),
     /// [`RunnersRequest`]: one forge entry's runners and queue.
     Runners(RunnersRequest),
     /// [`CacheRequest`].

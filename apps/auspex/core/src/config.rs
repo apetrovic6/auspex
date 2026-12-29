@@ -55,6 +55,17 @@ pub struct Config {
     pub freeze: FreezeConfig,
     /// How `U` rolls: which tags update one at a time, and how many other machines at once.
     pub rolling: RollingConfig,
+    /// Counting the commits that touch a behind machine's files (`behind.files`), or `None`
+    /// for not at all (the default: a core that is not told to never asks).
+    pub files: Option<FilesConfig>,
+}
+
+/// How [`Config::files`] is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilesConfig {
+    /// Whether nix may be run for a machine with no cached list. Only an interactive shell
+    /// sets it: `--plain` and `--json` start no evaluation for this.
+    pub evaluate: bool,
 }
 
 /// Prometheus settings the core decides with. The URL is the adapter's, not the core's.

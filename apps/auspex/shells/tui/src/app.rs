@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auspex_core::{
-    AlertmanagerConfig, Config, DiffConfig, Event, ForgeConfig, FreezeConfig, PrometheusConfig,
-    RunnerForge, RunnersSetup, SavedFreezes, SourceStatus,
+    AlertmanagerConfig, Config, DiffConfig, Event, FilesConfig, ForgeConfig, FreezeConfig,
+    PrometheusConfig, RunnerForge, RunnersSetup, SavedFreezes, SourceStatus,
 };
 use auspex_domain::runners::RunnersConfig;
 use auspex_effects::Termination;
@@ -123,6 +123,10 @@ pub fn core_config(settings: &Settings, flake: String) -> Config {
                 .collect(),
             saved: SavedFreezes::default(),
         },
+        files: settings
+            .behind
+            .files
+            .then_some(FilesConfig { evaluate: true }),
         diff: settings.diff.enabled.then_some(DiffConfig {
             timeout_seconds: settings.timeouts.diff,
         }),
@@ -157,6 +161,12 @@ pub fn core_config(settings: &Settings, flake: String) -> Config {
 #[must_use]
 pub fn for_mode(mut config: Config, mode: Mode) -> Config {
     config.allow_act &= mode == Mode::Tui;
+    // A headless run evaluates nothing for the files a machine imports.
+    if mode != Mode::Tui
+        && let Some(files) = &mut config.files
+    {
+        files.evaluate = false;
+    }
     config
 }
 
@@ -378,6 +388,24 @@ impl Run {
     }
 }
 
+/// How long `--plain` and `--json` wait, after the scan has settled, for the cached counts of
+/// commits touching machines' files.
+pub const HEADLESS_FILES_WAIT: Duration = Duration::from_secs(30);
+
+/// Waits for the counts of files, at most `limit` in all: past it the core is told, and what is
+/// still to be listed is "not computed", whether or not the adapter ever answers.
+pub async fn wait_for_files(shell: &Arc<Shell>, limit: Duration) {
+    let answered = async {
+        while shell.view().refresh.files_pending {
+            shell.changed().await;
+        }
+    };
+    if tokio::time::timeout(limit, answered).await.is_err() {
+        let generation = shell.view().refresh.generation;
+        shell.send(Event::FilesDeadlinePassed { generation });
+    }
+}
+
 async fn headless(
     shell: &Arc<Shell>,
     config: Config,
@@ -388,15 +416,20 @@ async fn headless(
     shell.send(Event::Start(config));
     // `refresh.settled` always becomes true: the deadline marks whatever is still pending,
     // and the previews, which it leaves running, have the core's backstop `timeouts.diff` later
-    // (so the worst case is `settle + diff`).
-    while !shell.view().refresh.settled {
-        tokio::select! {
-            () = shell.changed() => {}
-            signal = term.recv() => {
-                shell.log.line(&format!("{signal}: stopping"));
-                shell.shutdown().await;
-                return ExitCode::from(signal_exit(signal));
-            }
+    // (so the worst case is `settle + diff`). The counts of commits touching files are not
+    // part of `settled`: they get [`HEADLESS_FILES_WAIT`] more, in all.
+    let done = async {
+        while !shell.view().refresh.settled {
+            shell.changed().await;
+        }
+        wait_for_files(shell, HEADLESS_FILES_WAIT).await;
+    };
+    tokio::select! {
+        () = done => {}
+        signal = term.recv() => {
+            shell.log.line(&format!("{signal}: stopping"));
+            shell.shutdown().await;
+            return ExitCode::from(signal_exit(signal));
         }
     }
     let view = shell.view();

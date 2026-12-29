@@ -25,6 +25,8 @@
 //! - [`closure`]: the two closure queries behind the package preview: a machine's
 //!   `/run/current-system` over ssh, and the pending toplevel from the local store or the cache.
 //! - [`behind`]: how many commits a deployed revision is behind `HEAD` of the fleet checkout.
+//! - [`files`]: the files a machine imports, as `nix -v` names them, and how many commits touch
+//!   them.
 //! - [`journal`]: a failed unit's journal, read over ssh.
 //! - [`reboot`]: `systemctl reboot` over ssh, asked for once, and the wait for a new boot id.
 //! - [`preflight`]: what the checks before an update look up: `git status` of the fleet repository
@@ -125,6 +127,7 @@ pub mod clan;
 pub mod closure;
 pub mod deploylog;
 pub mod dns;
+pub mod files;
 pub mod fleetlock;
 pub mod forge;
 pub mod freeze;
