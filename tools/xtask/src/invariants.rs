@@ -176,6 +176,7 @@ pub fn check() -> Result<Report> {
     step!(telemetry_guards_are_bound);
     step!(the_scheduled_checkout_persists_no_credentials);
     step!(the_publish_step_receives_its_secrets);
+    step!(the_advisory_step_receives_its_token);
     step!(ci_shell_steps_name_a_profile);
     step!(swift_keywords::facet_names_are_legal_swift_identifiers);
     step!(readmes_start_with_a_title);
@@ -2959,6 +2960,97 @@ fn the_publish_step_receives_its_secrets(
     }
 }
 
+/// The nightly's step that runs `cargo xtask advisory-pr` maps `ADVISORY_PR_TOKEN` in its own
+/// `env:`. Forgejo puts no secret in a step's environment without the mapping, and a mapping on
+/// another step does nothing for this one; `advisory-pr` would then fail at 06:17 rather than on
+/// the push that lost the line. Comments do not count. No workflow, nothing to check.
+fn the_advisory_step_receives_its_token(
+    root: &Path,
+    checked: &mut usize,
+    problems: &mut Vec<String>,
+) {
+    let Ok(text) = std::fs::read_to_string(root.join(ADVISORIES_PATH)) else {
+        return;
+    };
+    *checked += 1;
+
+    let steps: Vec<Vec<(usize, &str)>> = workflow_steps(&text)
+        .into_iter()
+        .filter(|step| {
+            step.iter()
+                .any(|(_, line)| yaml_plain_scalar(line).contains("xtask advisory-pr"))
+        })
+        .collect();
+    if steps.is_empty() {
+        problems.push(format!(
+            "{ADVISORIES_PATH}: no step runs `cargo xtask advisory-pr`, so the nightly opens no \
+             pull request for the bump it makes"
+        ));
+        return;
+    }
+
+    let expected = "${{secrets.ADVISORY_PR_TOKEN}}";
+    for step in steps {
+        // A step's own keys are at the indent of its first one; `env:`'s entries are deeper.
+        let key_indent = step[0].0;
+        let mapped = step
+            .iter()
+            .skip_while(|(indent, line)| *indent != key_indent || yaml_plain_scalar(line) != "env:")
+            .skip(1)
+            .take_while(|(indent, _)| *indent > key_indent)
+            .filter_map(|(_, line)| line.split_once(':'))
+            .any(|(key, value)| {
+                let value: String = yaml_plain_scalar(value).split_whitespace().collect();
+                key == "ADVISORY_PR_TOKEN" && value == expected
+            });
+        if !mapped {
+            problems.push(format!(
+                "{ADVISORIES_PATH}: the step that runs `cargo xtask advisory-pr` does not map \
+                 `ADVISORY_PR_TOKEN` from the secret of that name, so it sees no token and opens \
+                 nothing. The step needs:\n\n    env:\n      \
+                 ADVISORY_PR_TOKEN: ${{{{ secrets.ADVISORY_PR_TOKEN }}}}\n"
+            ));
+        }
+    }
+}
+
+/// Every item of every `steps:` list, as `(indent, trimmed line)`, comments and blanks left out.
+/// The `- ` of an item counts as indent, so its first key sits level with the others.
+fn workflow_steps(text: &str) -> Vec<Vec<(usize, &str)>> {
+    let mut steps: Vec<Vec<(usize, &str)>> = Vec::new();
+    // The indent of `steps:` while inside one, and of its items once the first is seen.
+    let mut list: Option<(usize, Option<usize>)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if yaml_plain_scalar(trimmed) == "steps:" {
+            list = Some((indent, None));
+            continue;
+        }
+        let Some((opened, items)) = list else {
+            continue;
+        };
+        let item = trimmed
+            .strip_prefix("- ")
+            .filter(|_| indent >= opened && items.is_none_or(|at| at == indent));
+        if let Some(rest) = item {
+            list = Some((opened, Some(indent)));
+            let rest_indent = indent + trimmed.len() - rest.trim_start().len();
+            steps.push(vec![(rest_indent, rest.trim_start())]);
+        } else if items.is_some_and(|at| indent > at) {
+            if let Some(step) = steps.last_mut() {
+                step.push((indent, trimmed));
+            }
+        } else {
+            list = None;
+        }
+    }
+    steps
+}
+
 /// The workflows whose host steps enter a profile, and the file the profiles are defined in.
 /// `ADVISORIES_PATH` is the nightly's, declared above for its checkout check.
 const CI_WORKFLOW_PATH: &str = ".forgejo/workflows/ci.yaml";
@@ -5192,5 +5284,89 @@ mod scheduled_checkout_tests {
             &mut problems,
         );
         assert_eq!(problems, Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod advisory_token_tests {
+    use super::*;
+
+    const MAPPING: &str = "          ADVISORY_PR_TOKEN: ${{ secrets.ADVISORY_PR_TOKEN }}\n";
+
+    fn run(root: &Path) -> (usize, Vec<String>) {
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        the_advisory_step_receives_its_token(root, &mut checked, &mut problems);
+        (checked, problems)
+    }
+
+    /// What the check says about a nightly whose two steps carry these `env:` blocks.
+    fn problems(first: &str, publish: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(ADVISORIES_PATH);
+        std::fs::create_dir_all(path.parent().expect("a parent"))
+            .expect("create the workflows dir");
+        let workflow = format!(
+            "jobs:\n  advisories:\n    steps:\n      - name: deny\n{first}        run: just deny --fix\n\n      # why\n      - name: open\n{publish}        run: devenv shell -- cargo xtask advisory-pr\n"
+        );
+        std::fs::write(&path, workflow).expect("write the workflow");
+        let (checked, problems) = run(dir.path());
+        assert_eq!(checked, 1);
+        problems
+    }
+
+    #[test]
+    fn the_mapping_on_the_step_that_uses_it_passes() {
+        let env = format!("        env:\n{MAPPING}");
+        assert_eq!(problems("", &env), Vec::<String>::new());
+        // A comment at a shallower indent does not end the block.
+        let spelled = "        env:\n# why\n          OTHER: x\n          ADVISORY_PR_TOKEN: \"${{secrets.ADVISORY_PR_TOKEN}}\"  # why\n";
+        assert_eq!(problems("", spelled), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_mapping_that_does_not_reach_the_step_is_a_problem() {
+        let env = format!("        env:\n{MAPPING}");
+        let other = "        env:\n          ADVISORY_PR_TOKEN: ${{ secrets.FORGE_TOKEN }}\n";
+        let entry = format!("        env:\n          # {}\n", MAPPING.trim());
+        let block = format!("        # env:\n        #   {}\n", MAPPING.trim());
+        // Under another key of the right step is not its environment.
+        let elsewhere = format!("        env:\n          OTHER: x\n        with:\n{MAPPING}");
+        for (first, publish) in [
+            ("", ""),
+            (env.as_str(), ""),
+            ("", other),
+            ("", entry.as_str()),
+            ("", block.as_str()),
+            ("", elsewhere.as_str()),
+        ] {
+            let found = problems(first, publish);
+            assert_eq!(found.len(), 1, "{first:?} {publish:?}: {found:?}");
+            assert!(found[0].contains("does not map"), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_nightly_that_never_runs_the_publisher_is_a_problem() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(ADVISORIES_PATH);
+        std::fs::create_dir_all(path.parent().expect("a parent"))
+            .expect("create the workflows dir");
+        let workflow = "jobs:\n  advisories:\n    steps:\n      - name: open\n        # run: cargo xtask advisory-pr\n        run: true\n";
+        std::fs::write(&path, workflow).expect("write the workflow");
+        let (_, found) = run(dir.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("no step runs"), "{found:?}");
+    }
+
+    #[test]
+    fn a_repository_without_the_nightly_passes() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        assert_eq!(run(dir.path()), (0, Vec::new()));
+    }
+
+    #[test]
+    fn the_nightly_in_this_repository_passes() {
+        assert_eq!(run(&crate::repo::root()), (1, Vec::new()));
     }
 }
