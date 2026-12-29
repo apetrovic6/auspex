@@ -1128,20 +1128,22 @@ fn the_demo_never_runs_notify_send() {
     if record(&run, None).is_none() {
         return;
     }
-    run.pty.wait_for_text("terra");
+    run.pty.wait_for_text("│ settled │");
     // Unfocused, so a real sender would certainly be called.
     run.pty.send(UNFOCUSED);
-    // The demo's build is over in a few seconds; the Log tab says what it did not send.
-    std::thread::sleep(Duration::from_secs(5));
     run.pty.send(b"b");
     run.pty.send(b"L");
-    // The build is over, and the Log tab says what the demo did not send.
+    // The build is over, and the Log tab says what the demo did not send. (The main view's last
+    // line says it too: the tab's own footer is what tells the two apart.)
+    run.pty.wait_for_text("q/esc close");
     run.pty.wait_for_text("demo, not sent");
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(run.read("told"), "");
     // The first `q` closes the Log tab, the second quits.
     run.pty.send(b"q");
-    std::thread::sleep(Duration::from_millis(500));
+    run.pty.wait_until("the Log tab to close", |raw| {
+        !common::pty::screen(raw).contains("q/esc close")
+    });
     run.pty.send(b"q");
     assert_eq!(run.pty.wait_exit().code(), Some(0));
+    // Leaving waited for every send.
+    assert_eq!(run.read("told"), "");
 }

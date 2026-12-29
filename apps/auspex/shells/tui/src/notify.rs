@@ -196,8 +196,11 @@ impl Notifier {
                 Ok(Ok(())) => said.store(false, Ordering::SeqCst),
                 Err(_) => {}
                 Ok(Err(desktop::Failure::Missing)) => {
+                    let name = program.to_string_lossy();
                     if !said.swap(true, Ordering::SeqCst) {
-                        log.line("no desktop notifications: notify-send is not installed");
+                        log.line(&format!(
+                            "no desktop notifications: {name} is not installed"
+                        ));
                     }
                 }
                 Ok(Err(desktop::Failure::Failed(why))) => {

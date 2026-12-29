@@ -262,10 +262,20 @@ impl Roll {
     }
 
     /// The machines whose turn has come, while the roll runs: their state is auspex's doing.
+    /// Not those the roll left alone: skipped, or refused with their node never drained.
     pub(super) fn touched(&self) -> impl Iterator<Item = String> + '_ {
         self.entries
             .iter()
-            .filter(|(_, e)| self.active() && e.step != Step::Queued)
+            .filter(|(_, e)| {
+                self.active()
+                    && match &e.step {
+                        Step::Queued | Step::Ended(Outcome::Skipped(_)) => false,
+                        // A drain that failed, or an update refused after it: the node was
+                        // cordoned.
+                        Step::Ended(Outcome::Refused(_)) => e.drained,
+                        _ => true,
+                    }
+            })
             .map(|(name, _)| name.clone())
     }
 
@@ -2154,4 +2164,67 @@ pub(super) fn force(model: &mut Model) -> Vec<Command<Effect, Event>> {
         .keys()
         .map(|id| Command::notify_shell(CancelRequest { id: *id }).into())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which machines count as auspex's doing. Looked at here: a refresh is refused while a roll
+    /// runs, so no event shows the difference between a queued machine and one left alone.
+    #[test]
+    fn touched_leaves_out_the_machines_the_roll_left_alone() {
+        let entry = |name: &str, step: Step, drained: bool| {
+            let member = Member {
+                name: name.to_owned(),
+                kubernetes: true,
+                drain: None,
+                etcd: false,
+            };
+            let entry = Entry {
+                member,
+                group: None,
+                log: None,
+                step,
+                path: None,
+                baseline: Vec::new(),
+                before: None,
+                cordoned: false,
+                drained,
+            };
+            (name.to_owned(), entry)
+        };
+        let refused = || Step::Ended(Outcome::Refused(String::new()));
+        let roll = Roll {
+            log: RequestId(1),
+            status: Status::Running,
+            order: Vec::new(),
+            entries: BTreeMap::from([
+                entry("checking", Step::Checking, false),
+                entry("done", Step::Ended(Outcome::Done), false),
+                entry("refused-after-drain", refused(), true),
+                entry("queued", Step::Queued, false),
+                entry("refused", refused(), false),
+                entry(
+                    "skipped",
+                    Step::Ended(Outcome::Skipped(String::new())),
+                    false,
+                ),
+            ]),
+            groups: Vec::new(),
+            free: VecDeque::new(),
+            parallel: 1,
+            ready_timeout_seconds: 1,
+            poll_interval_seconds: 1,
+            context: None,
+            kubeconfig: None,
+            tree_warnings: Vec::new(),
+            tree: None,
+            lock: RequestId(2),
+            left_cordoned: Vec::new(),
+            ids: BTreeMap::new(),
+        };
+        let touched: Vec<String> = roll.touched().collect();
+        assert_eq!(touched, ["checking", "done", "refused-after-drain"]);
+    }
 }

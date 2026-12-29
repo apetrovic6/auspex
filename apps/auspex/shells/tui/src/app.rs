@@ -688,7 +688,7 @@ pub async fn wind_down(
     interrupt: impl Future<Output = ()>,
 ) -> (u8, Vec<String>) {
     shell.terminate_with(interrupt).await;
-    hooks.terminal().paste_off();
+    hooks.terminal().paste_and_focus_off();
     if !leaving.terminal_left {
         hooks.terminal().restore();
     }

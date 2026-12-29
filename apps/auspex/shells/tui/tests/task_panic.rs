@@ -39,7 +39,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[derive(Default)]
 struct Calls {
     restore: AtomicUsize,
-    paste_off: AtomicUsize,
+    paste_and_focus_off: AtomicUsize,
     /// What the hook said (the last resort's lines, a task panic that came first).
     said: Mutex<Vec<String>>,
 }
@@ -52,7 +52,7 @@ impl Calls {
     fn counts(&self) -> (usize, usize) {
         (
             self.restore.load(Ordering::SeqCst),
-            self.paste_off.load(Ordering::SeqCst),
+            self.paste_and_focus_off.load(Ordering::SeqCst),
         )
     }
 }
@@ -62,8 +62,8 @@ impl Terminal for Calls {
         self.restore.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn paste_off(&self) {
-        self.paste_off.fetch_add(1, Ordering::SeqCst);
+    fn paste_and_focus_off(&self) {
+        self.paste_and_focus_off.fetch_add(1, Ordering::SeqCst);
     }
 
     fn say(&self, line: &str) {
