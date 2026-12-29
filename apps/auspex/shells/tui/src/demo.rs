@@ -816,13 +816,16 @@ impl Demo {
             "luna" => (22, "1.1.1.1"),
             _ => (22, "9.9.9.9"),
         };
-        Ok(access_config(22, "9.9.9.9").and_then(|old| {
-            Ok((
-                old,
-                access_config(port, server)?,
-                Some(DEMO_HEAD.to_owned()),
-            ))
-        }))
+        // The tree the comparison was made from is the one the checks see.
+        let tree = self.preflight_answer.as_ref().map_or_else(
+            || Some(DEMO_HEAD.to_owned()),
+            |a| {
+                let clean = a.tree.as_ref().ok().filter(|t| t.changed_files == 0);
+                clean.and_then(|t| t.head.clone())
+            },
+        );
+        Ok(access_config(22, "9.9.9.9")
+            .and_then(|old| Ok((old, access_config(port, server)?, tree))))
     }
 
     /// Scripted entries for the machine with a failed unit (cerberus).

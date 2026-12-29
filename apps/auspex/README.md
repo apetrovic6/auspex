@@ -142,7 +142,10 @@ WireGuard. The list is `auspex_domain::access::OPTIONS`.
 
 Only the named fields leave nix. No private key, preshared key or password is selected.
 Firewall rules and sshd's `extraConfig` leave as lengths and digests. A key file in the store is
-read by nix and leaves as a digest of its contents. No digest is shown.
+read by nix and leaves as one digest per key. No digest is shown.
+
+A key is the same key wherever it is written: moving it between the config and a key file is no
+change. Its comment is not part of it, its options are.
 
 The dialog asks as it opens and says `checking` until the answer is in. A **lockout-class**
 change makes you type the machine's name, and is red on a public machine:
@@ -152,26 +155,34 @@ change makes you type the machine's name, and is red on a public machine:
 - your user refused, or auspex cannot tell (`extraConfig`, `AuthenticationMethods`, a
   pattern in `AllowUsers`, where keys are looked for)
 - a changed interface, route or gateway, or a VPN removed
-- firewall rules changed in more than added accept rules
+- a port you may come in on forwarded elsewhere, or reverse path filtering made strict
+- any other change of firewall rules or nftables tables
 
-It never makes anything easier. Some keys removed, or accept rules added, are warnings. "Cannot
-compare" is a warning too, never "no change". An option that throws, or a key file that cannot
-be read, is named as not compared. A type error that nix cannot catch fails the whole side.
+Some keys removed is a warning. So are accept rules added, and accept rules removed for a port
+that is not sshd's, your login port or a VPN's. In `extraConfig`, the lines the sshd module
+writes before the first `Match` are not judged.
+
+It never makes anything easier. "Cannot compare" is a warning too, never "no change". An option
+that throws, or a key file that cannot be read, is named as not compared. A type error that nix
+cannot catch fails the whole side.
 
 A `y` before the answer asks once more, and the next one goes ahead without it. `d` shows every
 change under `access`. `U` evaluates nothing: it skips a machine already found lockout-class and
 says how many machines were not compared.
 
 It costs two `nix eval` runs, only when the dialog or `d` asks, under `timeouts.diff` and
-`eval.max_memory_mb`. Answers from a clean tree are reused while the tree is unchanged.
+`eval.max_memory_mb`. Answers from a clean tree are reused while the tree is unchanged. The
+dialog never shows an answer about another tree than the one it looked at: it asks once more,
+then says the fleet keeps changing.
 
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
 not there, and nix may build nothing. An input that is not in the store is "cannot compare".
 
 Limits: the login user and port are the target's, else `root` and 22 (`~/.ssh/config` is not
 read). Firewall reachability is judged from the options, not from custom rules. Submodules are
-left out at the deployed commit. A key moved into or out of a key file counts as removed.
-`--json` does not carry the comparison.
+left out at the deployed commit. The tables `nixos-fw` and `nixos-nat*` are not read, so a chain
+added to one by hand is not seen. A port closed in `allowedUDPPorts` is only shown, a VPN's
+own included. `--json` does not carry the comparison.
 
 The status bar names the running action and, at the end, how it ended. A deploy that fails at
 ssh says so, and what to change (`nixos-rebuild` strips `SSH_AUTH_SOCK`; an agent with many keys

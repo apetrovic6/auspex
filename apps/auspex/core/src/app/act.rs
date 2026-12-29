@@ -915,7 +915,13 @@ fn preflight_answered(
         return command;
     }
     // The look at the tree says which cached comparisons are still about this tree.
-    super::access::seen_tree(model, super::access::identity(&answer.tree));
+    let looked = super::access::identity(&answer.tree);
+    let dropped = if looked.is_none() {
+        super::access::forget_pending(model, &machine)
+    } else {
+        Vec::new()
+    };
+    super::access::seen_tree(model, looked);
     let review = review(model, &machine, &answer);
     let typed = (review.refusals.is_empty() && review.typed_confirmation).then(Typed::default);
     // The option diff is asked for as the dialog opens, and shown as being checked until it
@@ -938,7 +944,7 @@ fn preflight_answered(
         access,
         early: false,
     });
-    Command::all(asked.into_iter().chain([render()]))
+    Command::all(dropped.into_iter().chain(asked).chain([render()]))
 }
 
 /// The option diff of `machine` answered: an open dialog about it is asked again, as a new

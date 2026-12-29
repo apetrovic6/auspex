@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::Cancelled;
 use crate::cache::{GitFailure, GitParams, git_offline};
 use crate::nix::{FlakeRef, STDERR_CAP};
+use crate::preflight::tree_state;
 use crate::process::{End, Limits, OnExit, command, describe_status, run, spawn_error};
 use crate::text::lossy;
 
@@ -128,19 +129,18 @@ fn at_commit(flake: &FlakeRef, commit: &DeployedCommit) -> String {
 }
 
 /// `HEAD`'s commit when no tracked file has changes: then the worktree, which the pending side
-/// is evaluated from, is that commit.
+/// is evaluated from, is that commit. Judged by the same look as the update dialog's
+/// ([`tree_state`]), so the two cannot disagree about what counts as a change.
 async fn clean_head(
     git: &GitParams<'_>,
     dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, Cancelled> {
-    let status = ["--no-optional-locks", "status", "--porcelain", "-uno"];
-    match git_offline(git, dir, &status, 4096, cancel).await? {
-        Ok(out) if out.is_empty() => {}
-        _ => return Ok(None),
-    }
-    let head = git_offline(git, dir, &["rev-parse", "HEAD"], 4096, cancel).await?;
-    Ok(head.ok().map(|out| lossy(&out).trim_end().to_owned()))
+    let tree = tree_state(git, dir, cancel).await?;
+    Ok(tree
+        .ok()
+        .filter(|t| t.changed_files == 0)
+        .and_then(|t| t.head))
 }
 
 /// The address space one evaluation may have, or this process's own hard limit when that is

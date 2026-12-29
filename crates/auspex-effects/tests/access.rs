@@ -72,8 +72,8 @@ fn fakes(t: &Tools, git_body: &str, nix_body: &str) -> Fakes {
 }
 
 /// Has [`ID`], which is also `HEAD`, with a clean tree.
-const HAS_IT: &str =
-    "case \"$*\" in *status*) ;; *) echo 0123456789abcdef0123456789abcdef01234567 ;; esac";
+const HAS_IT: &str = "case \"$*\" in *status*) printf '## main\\0' ;; *config*) ;; \
+     *) echo 0123456789abcdef0123456789abcdef01234567 ;; esac";
 
 async fn ask_with(
     f: &Fakes,
@@ -116,7 +116,7 @@ async fn one_offline_eval_per_side_at_the_commit_and_as_the_fleet_is() {
     }
     let git = fs::read_to_string(f.dir.path().join("git-argv")).unwrap();
     // The commit, then the tree before and after the two evaluations.
-    assert_eq!(git.lines().count(), 5, "{git}");
+    assert_eq!(git.lines().count(), 7, "{git}");
     assert!(git.contains("rev-parse --verify"), "{git}");
     assert!(!git.contains("fetch"), "{git}");
 }
@@ -238,7 +238,9 @@ const SECRET: &str = "PRIVATE-MATERIAL-MUST-NOT-APPEAR";
 
 /// A hand-written "configuration" with no nixpkgs: `config` and the `options` that exist.
 /// Secrets sit beside every selected field.
-fn flake(ssh_port: u16) -> String {
+fn flake(ssh_port: u16, inline: &[String]) -> String {
+    let inline: Vec<String> = inline.iter().map(|k| format!("{k:?}")).collect();
+    let inline = inline.join(" ");
     format!(
         r#"{{
   outputs = _: {{
@@ -265,8 +267,8 @@ fn flake(ssh_port: u16) -> String {
         users.users.root = {{
           hashedPassword = "{SECRET}"; password = "{SECRET}";
           openssh.authorizedKeys = {{
-            keys = [ "ssh-ed25519 AAAA me" "{SECRET}" ];
-            keyFiles = [ ./key.pub ];
+            keys = [ {inline} ];
+            keyFiles = [ ./keys/me/root.pub ];
           }};
         }};
         users.users.nobody = {{ }};
@@ -295,15 +297,34 @@ async fn real_nix_selects_by_name_and_reads_the_deployed_commit() {
         }
     }
     let repo = tempdir();
+    let write = |name: &str, text: &str| fs::write(repo.path().join(name), text).unwrap();
+    let commit = || {
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "c"]);
+        git(repo.path(), &["rev-parse", "HEAD"])
+    };
     git(repo.path(), &["init", "-q", "-b", "main"]);
-    fs::write(repo.path().join("flake.nix"), flake(22)).unwrap();
-    fs::write(repo.path().join("key.pub"), format!("{SECRET} one\n")).unwrap();
-    git(repo.path(), &["add", "flake.nix", "key.pub"]);
-    git(repo.path(), &["commit", "-q", "-m", "deployed"]);
-    let deployed = git(repo.path(), &["rev-parse", "HEAD"]);
-    fs::write(repo.path().join("flake.nix"), flake(2222)).unwrap();
-    fs::write(repo.path().join("key.pub"), format!("{SECRET} two\n")).unwrap();
-    git(repo.path(), &["commit", "-q", "-am", "pending"]);
+    fs::create_dir_all(repo.path().join("keys/me")).unwrap();
+    // As many shapes as `keyId` in nix and `key_entry` in Rust have to agree on.
+    let keys = [
+        "ssh-ed25519 AAAA me at  home".to_owned(),
+        format!(
+            "from=\"10.0.0.1\",command=\"echo  two\" ssh-rsa {} r",
+            "A".repeat(1400)
+        ),
+        "sk-ssh-ed25519@openssh.com BBBBBA== token".to_owned(),
+    ];
+    write("flake.nix", &flake(22, &keys));
+    write("keys/me/root.pub", &format!("{SECRET} one\n"));
+    let inline = commit();
+    // The same keys, moved into the file.
+    write("flake.nix", &flake(22, &[]));
+    let file = format!(
+        "{SECRET} one\n# mine\n\n  {}  \n{}\n{}\n",
+        keys[0], keys[1], keys[2]
+    );
+    write("keys/me/root.pub", &file);
+    let filed = commit();
 
     let params = AccessParams {
         nix: "nix".as_ref(),
@@ -311,35 +332,46 @@ async fn real_nix_selects_by_name_and_reads_the_deployed_commit() {
         timeout: Duration::from_secs(600),
         max_memory_mib: 4096,
     };
-    let (old, new, tree) = access(
-        &params,
-        &FlakeRef::new(repo.path().to_str().unwrap()).unwrap(),
-        "box",
-        &DeployedCommit::parse(&deployed).unwrap(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let diff = compare(
-        &old,
-        &new,
-        Login {
+    let flake_ref = FlakeRef::new(repo.path().to_str().unwrap()).unwrap();
+    let since = async |deployed: &str| {
+        let (old, new, tree) = access(
+            &params,
+            &flake_ref,
+            "box",
+            &DeployedCommit::parse(deployed).unwrap(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let login = Login {
             user: "root",
             port: 22,
-        },
+        };
+        let diff = compare(&old, &new, login);
+        assert_eq!(diff.unreadable, ["services.tailscale.enable"], "{diff:?}");
+        assert_eq!(tree.as_deref().map(str::len), Some(40), "a clean tree");
+        let all = format!("{old:?} {new:?} {:?}", view_lines(State::Compared(&diff)));
+        assert!(!all.contains(SECRET), "{all}");
+        diff
+    };
+    let moved = since(&inline).await;
+    assert_eq!(moved.changes, [], "{moved:?}");
+    // Another commit is another store path of the key file, with the same text in it.
+    write("README", "text\n");
+    commit();
+    let readme = since(&filed).await;
+    assert_eq!(readme.changes, [], "{readme:?}");
+
+    write("flake.nix", &flake(2222, &[]));
+    write(
+        "keys/me/root.pub",
+        &format!("{SECRET} one\n{}\n{}\n", keys[0], keys[1]),
     );
-    assert_eq!(diff.unreadable, ["services.tailscale.enable"], "{diff:?}");
+    commit();
+    let diff = since(&filed).await;
     assert_eq!(diff.lockouts, ["ssh ports 22 → 2222"], "{diff:?}");
-    // The key file is in the flake, so it was read and digested: its change shows.
-    assert_eq!(diff.warnings, ["1 of root's 3 authorised keys removed"]);
-    assert_eq!(tree.as_deref().map(str::len), Some(40), "a clean tree");
-    let everything = format!("{old:?} {new:?} {:?}", view_lines(State::Compared(&diff)));
-    assert!(!everything.contains(SECRET), "{everything}");
-    assert!(
-        everything.contains("unrecognised key entry"),
-        "{everything}"
-    );
+    assert_eq!(diff.warnings, ["1 of root's 4 authorised keys removed"]);
 }
 
 #[tokio::test]
@@ -413,11 +445,15 @@ async fn an_answer_names_its_tree_only_when_that_was_clean_and_did_not_move() {
         ask(&f, ID).await.unwrap().2
     };
     assert_eq!(tree(HAS_IT).await.as_deref(), Some(ID));
-    let dirty = format!("case \"$*\" in *status*) echo ' M flake.nix' ;; *) echo {ID} ;; esac");
+    let dirty = format!(
+        "case \"$*\" in *status*) printf '## main\\0 M flake.nix\\0' ;; *config*) ;; \
+         *) echo {ID} ;; esac"
+    );
     assert_eq!(tree(&dirty).await, None);
     // `HEAD` is another commit the second time it is read.
     let moving = format!(
-        "case \"$*\" in *status*) ;; *'rev-parse HEAD'*) \
+        "case \"$*\" in *status*) printf '## main\\0' ;; *config*) ;; \
+         *'rev-parse --verify HEAD'*) \
          if [ -e '@dir@/seen' ]; then echo moved; else echo {ID}; : > '@dir@/seen'; fi ;; \
          *) echo {ID} ;; esac"
     );

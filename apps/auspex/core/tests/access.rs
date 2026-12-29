@@ -412,31 +412,94 @@ fn an_answer_is_about_one_deployed_commit_and_one_pending_system() {
     assert_eq!(s.accesses.len(), 1, "another deployed commit");
 }
 
+/// `harmless`, evaluated from `tree`.
+#[expect(clippy::unnecessary_wraps, reason = "what the shell answers")]
+fn from_tree(tree: Option<&str>) -> Sides {
+    let Ok((old, new, _)) = harmless() else {
+        unreachable!()
+    };
+    Ok((old, new, tree.map(str::to_owned)))
+}
+
+/// A dialog whose look at the tree saw uncommitted changes.
+fn dirty_dialog(s: &mut Shell) -> ConfirmView {
+    s.send(Event::UpdateSelected);
+    let mut look = clean_preflight();
+    if let Ok(tree) = &mut look.tree {
+        tree.changed_files = 1;
+    }
+    preflight_in(s, look)
+}
+
 #[test]
 fn an_answer_of_a_dirty_or_another_tree_is_not_used_again() {
-    for tree in [None, Some(HEAD_B.to_owned())] {
+    for tree in [None, Some(HEAD_B)] {
         let mut s = ready(config(&[]));
-        dialog(&mut s);
-        let Ok((old, new, _)) = harmless() else {
-            unreachable!()
-        };
-        answer(&mut s, Ok((old, new, tree.clone())));
-        assert_eq!(texts(&now(&s)), ["1 access option changed (d shows them)"]);
-        close(&mut s);
+        s.send(Event::AccessViewOpened);
+        answer(&mut s, from_tree(tree));
+        s.send(Event::AccessViewClosed);
         // The dialog's look sees `HEAD_A`, clean.
         dialog(&mut s);
         assert_eq!(s.accesses.len(), 1, "{tree:?}");
     }
     // A dirty tree still gets its `y`.
     let mut s = ready(config(&[]));
-    dialog(&mut s);
-    let Ok((old, new, _)) = harmless() else {
-        unreachable!()
-    };
-    answer(&mut s, Ok((old, new, None)));
+    dirty_dialog(&mut s);
+    answer(&mut s, from_tree(None));
+    assert_eq!(texts(&now(&s)), ["1 access option changed (d shows them)"]);
     s.send(Event::ConfirmAnswer(true));
     assert_eq!(s.actions.len(), 1);
     assert!(s.accesses.is_empty());
+}
+
+/// The dialog never shows an answer about a tree other than the one it looked at.
+#[test]
+fn an_answer_about_another_tree_is_asked_once_more_and_then_said() {
+    for other in [None, Some(HEAD_B)] {
+        let mut s = ready(config(&[]));
+        dialog(&mut s);
+        answer(&mut s, from_tree(other));
+        let checking = ["checking the access options (ssh, firewall, network)…"];
+        assert_eq!(texts(&now(&s)), checking, "{other:?}");
+        assert_eq!(s.accesses.len(), 1, "asked again");
+        answer(&mut s, from_tree(other));
+        let said = ["cannot compare the access options: the fleet keeps changing"];
+        assert_eq!(texts(&now(&s)), said);
+        assert!(s.accesses.is_empty(), "at most once");
+    }
+    // The second answer is about the tree looked at.
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    answer(&mut s, from_tree(None));
+    answer(&mut s, lockout());
+    assert_eq!(now(&s).kind, ConfirmKind::UpdateTyped);
+}
+
+/// `d` on a dirty tree, the tree reverted, `u`: the request that is joined is the old one.
+#[test]
+fn a_dialog_does_not_take_what_was_asked_before_its_look() {
+    let mut s = ready(config(&[]));
+    s.send(Event::AccessViewOpened);
+    dialog(&mut s);
+    answer(&mut s, from_tree(None));
+    assert_eq!(s.accesses.len(), 1, "asked again");
+
+    // A dirty look cannot tell two dirty trees apart, so it asks anew at once.
+    let mut s = ready(config(&[]));
+    s.send(Event::AccessViewOpened);
+    let first = s.accesses[0].operation.id;
+    dirty_dialog(&mut s);
+    assert!(s.cancels.contains(&first));
+    assert_eq!(s.accesses.len(), 2);
+}
+
+#[test]
+fn a_refresh_drops_what_the_view_holds_of_a_dirty_tree() {
+    let mut s = ready(config(&[]));
+    s.send(Event::AccessViewOpened);
+    answer(&mut s, from_tree(None));
+    rescan(&mut s, "new", HEAD_A);
+    assert_eq!(s.accesses.len(), 1, "asked again");
 }
 
 #[test]

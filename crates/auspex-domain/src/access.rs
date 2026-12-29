@@ -81,17 +81,36 @@ pub const OPTIONS: &[(&str, &str)] = &[
          udpRanges = map range (i.allowedUDPPortRanges or []); }) v",
     ),
     // Added rules can drop anything; a digest per line leaves nix, and whether it only accepts.
-    ("networking.firewall.extraCommands", "v: rules v"),
-    ("networking.firewall.extraInputRules", "v: rules v"),
+    (
+        "networking.firewall.extraCommands",
+        "v: rules iptablesAccept v",
+    ),
+    (
+        "networking.firewall.extraInputRules",
+        "v: rules nftAccept v",
+    ),
+    // What drops a packet before any of the above sees it.
+    ("networking.firewall.checkReversePath", "v: v"),
+    (
+        "networking.firewall.extraReversePathFilterRules",
+        "v: rules nftAccept v",
+    ),
+    // A forwarded port goes to another host instead of to sshd.
+    (
+        "networking.nat.forwardPorts",
+        "v: if c.config.networking.nat.enable or false then map forward v else []",
+    ),
     // The other firewall backend.
     ("networking.nftables.enable", "v: v"),
     ("networking.nftables.ruleset", "v: digest v"),
-    // `nixos-*` tables are written by the firewall and NAT modules from options read above.
+    // `nixos-fw` and `nixos-nat*` are written by the firewall and NAT modules from options read
+    // above. A chain added to one of them by hand is not seen.
     (
         "networking.nftables.tables",
         "v: builtins.mapAttrs (_: t: { enable = t.enable or null; family = t.family or null; \
          content = digest (t.content or \"\"); }) (builtins.removeAttrs v (builtins.filter \
-         (n: builtins.substring 0 6 n == \"nixos-\") (builtins.attrNames v)))",
+         (n: n == \"nixos-fw\" || builtins.substring 0 9 n == \"nixos-nat\") \
+         (builtins.attrNames v)))",
     ),
     // Static addresses and per-interface DHCP.
     (
@@ -132,11 +151,11 @@ pub const OPTIONS: &[(&str, &str)] = &[
     ),
     // Whether passwords and keys set by hand on the machine survive.
     ("users.mutableUsers", "v: v"),
-    // Who holds a key. A key file leaves nix as a digest of its contents (`keyFile`).
+    // Who holds a key. A key file leaves nix as a digest per key (`keyFile`, `keyId`).
     (
         "users.users",
         "v: builtins.listToAttrs (builtins.concatMap (n: let \
-         a = v.${n}.openssh.authorizedKeys or {}; keys = a.keys or []; \
+         a = v.${n}.openssh.authorizedKeys or {}; keys = map noStore (a.keys or []); \
          files = map keyFile (a.keyFiles or []); in \
          if keys == [] && files == [] then [] else \
          [ { name = n; value = { inherit keys files; }; } ]) (builtins.attrNames v))",
@@ -181,6 +200,7 @@ const BY_NAME: &[&str] = &[
 /// Store paths are cut out of free text, so that a new package version is not a change. A key
 /// file is read only when it is in the store (which is where a flake's own files are) and is
 /// not a derivation's output; reading one of those would build it, so its path is compared.
+/// `keyId` is [`key_entry`]'s identity, computed here so that a key file's text stays in nix.
 const HELPERS: &str = r#"
   range = r: { from = r.from; to = r.to; };
   address = a: "${a.address}/${toString a.prefixLength}";
@@ -189,6 +209,8 @@ const HELPERS: &str = r#"
     { address = g.address or null; interface = g.interface or null; metric = g.metric or null; };
   peer = p: { publicKey = p.publicKey or null; endpoint = p.endpoint or null;
     allowedIPs = p.allowedIPs or []; };
+  forward = f: { sourcePort = f.sourcePort; destination = f.destination or null;
+    proto = f.proto or "tcp"; };
   hash = builtins.hashString "sha256";
   noStore = s: builtins.concatStringsSep "<store>" (builtins.filter builtins.isString
     (builtins.split "${builtins.storeDir}/[^[:space:]\"']*"
@@ -198,16 +220,60 @@ const HELPERS: &str = r#"
   lines = s: builtins.filter
     (l: builtins.isString l && builtins.match "[[:space:]]*(#.*)?" l == null)
     (builtins.split "\n" (noStore s));
-  rules = s: map (l: { sha = hash l; accept =
-    builtins.match ".*-A nixos-fw .*-j nixos-fw-accept[[:space:]]*" l != null
-    || builtins.match "[^#;]*[[:space:]]accept([[:space:]]+comment[[:space:]]+\"[^\"]*\")?[[:space:]]*" l != null;
-    }) (lines s);
+  trim = s: let m = builtins.match "[[:space:]]*(.*[^[:space:]])[[:space:]]*" s; in
+    if m == null then "" else builtins.head m;
+  keyId = line: let
+    t = trim line;
+    parts = builtins.split "([[:space:]]+)" t;
+    word = i: builtins.elemAt parts (2 * i);
+    words = (builtins.length parts + 1) / 2;
+    kind = w: builtins.stringLength w <= 64 && builtins.match
+      "(ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-[!-~]*|sk-ssh-[!-~]*|sk-ecdsa-[!-~]*)" w != null;
+    blob = w: builtins.stringLength w / 4 * 4 == builtins.stringLength w
+      && builtins.match "[A-Za-z0-9+/]+={0,2}" w != null;
+    found = builtins.filter (i: kind (word i) && blob (word (i + 1)))
+      (builtins.genList (i: i) (words - 1));
+    at = builtins.head found;
+    before = builtins.concatStringsSep "" (builtins.genList (j:
+      let p = builtins.elemAt parts j; in if builtins.isString p then p else builtins.head p)
+      (2 * at));
+  in if found == [] then hash "other\n${t}"
+    else hash "${trim before}\n${word at} ${word (at + 1)}";
+  iptablesAccept =
+    "[[:space:]]*ip(6|46)?tables -A nixos-fw [^;&|`$#]*-j nixos-fw-accept[[:space:]]*";
+  nftAccept =
+    "[^#;]*[[:space:]]accept([[:space:]]+comment[[:space:]]+\"[^\"]*\")?[[:space:]]*";
+  number = s: builtins.fromJSON (builtins.head (builtins.match "0*([0-9]+)" s));
+  dports = l: let m = builtins.match "[^!]*dport ([0-9]+)([:-]([0-9]+))? [^!]*" l; in
+    if m == null || builtins.length (builtins.split "dport" l) != 3 then {}
+    else let from = number (builtins.head m); last = builtins.elemAt m 2; in
+      { inherit from; to = if last == null then from else number last; };
+  rules = pattern: s: map (l: let accept = builtins.match pattern l != null; in
+    { sha = hash l; inherit accept; } // (if accept then dports l else {})) (lines s);
   sshExtra = s: let
     own = map (p: "Port ${toString p}") (c.config.services.openssh.ports or [])
       ++ map (a: "ListenAddress ${a.addr}${if (a.port or null) == null then "" else ":${toString a.port}"}")
         (c.config.services.openssh.listenAddresses or []);
-    in digest (builtins.concatStringsSep "\n"
-      (builtins.filter (l: !(builtins.elem l own)) (lines s)));
+    all = lines s;
+    at = builtins.elemAt all;
+    matches = builtins.filter (i:
+      builtins.match "[[:space:]]*[Mm][Aa][Tt][Cc][Hh]([[:space:]=].*)?" (at i) != null)
+      (builtins.genList (i: i) (builtins.length all));
+    first = if matches == [] then builtins.length all else builtins.head matches;
+    global = builtins.genList at first;
+    matched = builtins.genList (i: at (first + i)) (builtins.length all - first);
+    # What the module writes there itself, and changes from one release to the next.
+    written = l: builtins.elem l own || builtins.match
+      "[[:space:]]*(HostKey|Subsystem|XAuthLocation|AddressFamily)[[:space:]].*" l != null;
+    banner = l: builtins.match "[[:space:]]*Banner[[:space:]].*" l != null;
+    join = builtins.concatStringsSep "\n";
+    in {
+      rules = digest (join
+        (builtins.filter (l: !(written l) && !(banner l)) global ++ matched));
+      banner = digest (join (builtins.filter
+        (l: banner l && builtins.match "[[:space:]]*Banner[[:space:]]+none[[:space:]]*" l == null)
+        global));
+    };
   keyFile = f: let
     s = toString f;
     p = builtins.unsafeDiscardStringContext s;
@@ -215,11 +281,10 @@ const HELPERS: &str = r#"
       (builtins.attrValues (builtins.getContext s));
     store = "${builtins.storeDir}/";
     inStore = builtins.substring 0 (builtins.stringLength store) p == store
-      && builtins.match ".*/\.\.(/.*)?" p == null;
+      && builtins.match ".*/[.][.](/.*)?" p == null;
     in if built then { path = p; }
     else if inStore && builtins.pathExists s then
-      let t = builtins.unsafeDiscardStringContext (builtins.readFile s);
-      in { len = builtins.stringLength t; sha = hash t; }
+      { keys = map keyId (lines (builtins.unsafeDiscardStringContext (builtins.readFile s))); }
     else { unread = p; };
 "#;
 
@@ -259,7 +324,12 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AccessConfig {
     items: BTreeMap<&'static str, Item>,
+    /// What is shown of each inline key, by user and identity. Not part of what is compared:
+    /// a key moved into a key file, where only its identity is known, is the same key.
+    shown: Shown,
 }
+
+type Shown = BTreeMap<String, BTreeMap<String, String>>;
 
 /// Reads what [`nix_apply`] printed. Only the names in [`OPTIONS`] are taken.
 ///
@@ -272,45 +342,61 @@ pub fn parse_config(json: &str) -> Result<AccessConfig, String> {
         return Err(bad());
     };
     let mut items = BTreeMap::new();
+    let mut shown = Shown::new();
     for (name, _) in OPTIONS {
         let Some(Value::Object(mut entry)) = all.remove(*name) else {
             return Err(bad());
         };
         let item = match entry.remove("v") {
-            Some(v) => Item::Value(if *name == USERS { reduce_keys(&v) } else { v }),
+            Some(v) => Item::Value(if *name == USERS {
+                reduce_keys(&v, &mut shown)
+            } else {
+                v
+            }),
             None if entry.contains_key("absent") => Item::Absent,
             None => Item::Failed,
         };
         items.insert(*name, item);
     }
-    Ok(AccessConfig { items })
+    Ok(AccessConfig { items, shown })
 }
 
-/// Every authorised key line as `{id, shown}` ([`key_entry`]).
-fn reduce_keys(users: &Value) -> Value {
+/// Each user's keys as `{keys: [identity], files: [what was not read into identities]}`,
+/// wherever the key is written. What is shown of the inline ones goes to `shown`.
+fn reduce_keys(users: &Value, shown: &mut Shown) -> Value {
     let Value::Object(users) = users else {
         return Value::Null;
     };
     let mut out = Map::new();
     for (name, user) in users {
-        let keys: Vec<Value> = user
-            .get("keys")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|k| {
-                let (id, shown) = key_entry(k.as_str().unwrap_or_default());
-                serde_json::json!({ "id": id, "shown": shown })
-            })
-            .collect();
-        let files = user
-            .get("files")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        out.insert(
-            name.clone(),
-            serde_json::json!({ "keys": keys, "files": files }),
-        );
+        let list = |k: &str| user.get(k).and_then(Value::as_array).into_iter().flatten();
+        let mut ids = BTreeSet::new();
+        let inline = list("keys")
+            .filter_map(Value::as_str)
+            .flat_map(|k| k.split('\n'))
+            .map(|l| l.trim_matches(is_space))
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        for line in inline {
+            let (id, text) = key_entry(line);
+            shown
+                .entry(name.clone())
+                .or_default()
+                .insert(id.clone(), text);
+            ids.insert(id);
+        }
+        let mut files = Vec::new();
+        for file in list("files") {
+            match file.get("keys").and_then(Value::as_array) {
+                Some(keys) => ids.extend(keys.iter().filter_map(Value::as_str).map(str::to_owned)),
+                None => files.push(file.clone()),
+            }
+        }
+        if !ids.is_empty() || !files.is_empty() {
+            out.insert(
+                name.clone(),
+                serde_json::json!({ "keys": ids, "files": files }),
+            );
+        }
     }
     Value::Object(out)
 }
@@ -318,41 +404,74 @@ fn reduce_keys(users: &Value) -> Value {
 /// The most of a key's comment that is kept.
 const COMMENT_CHARS: usize = 40;
 
+/// The white space of an `authorized_keys` line, as nix's `[[:space:]]` has it.
+const fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+fn is_key_type(word: &str) -> bool {
+    word.len() <= 64
+        && word.bytes().all(|b| b.is_ascii_graphic())
+        && (["ssh-ed25519", "ssh-rsa", "ssh-dss"].contains(&word)
+            || ["ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-"]
+                .iter()
+                .any(|p| word.starts_with(p)))
+}
+
+fn is_blob(word: &str) -> bool {
+    let data = word.trim_end_matches('=');
+    word.len().is_multiple_of(4)
+        && word.len() - data.len() <= 2
+        && !data.is_empty()
+        && data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
 /// An `authorized_keys` line as what tells it apart and what is shown of it: its type,
 /// comment and short fingerprint. The comment is not part of the identity; the options before
 /// the key (`command=…`) are, since they change what the key may do. A line that is not a public
-/// key is told apart by a digest: nothing of it is shown, whatever it holds.
+/// key is told apart by a digest of it: nothing of it is shown, whatever it holds.
+///
+/// The selectors' `keyId` computes the same identity, so the two have to change together.
 fn key_entry(line: &str) -> (String, String) {
-    let words: Vec<&str> = line.split_ascii_whitespace().collect();
+    let line = line.trim_matches(is_space);
+    let words: Vec<(usize, &str)> = line
+        .split(is_space)
+        .scan(0, |at, word| {
+            let start = *at;
+            // Every white space character is one byte.
+            *at += word.len() + 1;
+            Some((start, word))
+        })
+        .filter(|(_, word)| !word.is_empty())
+        .collect();
     for (i, pair) in words.windows(2).enumerate() {
-        let kind = pair[0];
-        let known = ["ssh-ed25519", "ssh-rsa", "ssh-dss"].contains(&kind)
-            || kind.starts_with("ecdsa-sha2-")
-            || kind.starts_with("sk-ssh-")
-            || kind.starts_with("sk-ecdsa-");
-        if !known || !kind.bytes().all(|b| b.is_ascii_graphic()) || kind.len() > 64 {
+        let ((start, kind), (_, blob)) = (pair[0], pair[1]);
+        if !is_key_type(kind) || !is_blob(blob) {
             continue;
         }
-        let Ok(blob) = STANDARD.decode(pair[1]) else {
-            continue;
-        };
-        let print: String = STANDARD_NO_PAD
-            .encode(Sha256::digest(blob))
-            .chars()
-            .take(16)
-            .collect();
-        let comment: String = sanitize_line(&words[i + 2..].join(" "))
+        let options = line[..start].trim_matches(is_space);
+        let print: String = STANDARD.decode(blob).map_or_else(
+            |_| "?".to_owned(),
+            |blob| {
+                let print = STANDARD_NO_PAD.encode(Sha256::digest(blob));
+                print.chars().take(16).collect()
+            },
+        );
+        let comment: Vec<&str> = words[i + 2..].iter().map(|(_, w)| *w).collect();
+        let comment: String = sanitize_line(&comment.join(" "))
             .chars()
             .take(COMMENT_CHARS)
             .collect();
         let restricted = if i > 0 { " (restricted)" } else { "" };
         return (
-            format!("{kind} {print} {}", digest(&words[..i].join(" "))),
+            digest(&format!("{options}\n{kind} {blob}")),
             format!("{kind} {comment} SHA256:{print}{restricted}"),
         );
     }
     (
-        format!("other {}", digest(line)),
+        digest(&format!("other\n{line}")),
         format!(
             "unrecognised key entry ({} characters)",
             line.chars().count()
@@ -427,7 +546,7 @@ pub fn compare(old: &AccessConfig, new: &AccessConfig, login: Login<'_>) -> Acce
             out.unreadable.push((*name).to_owned());
             continue;
         }
-        if a == b {
+        if a == b && (*name != USERS || old.shown == new.shown) {
             continue;
         }
         if BY_NAME.contains(name) {
@@ -439,11 +558,18 @@ pub fn compare(old: &AccessConfig, new: &AccessConfig, login: Login<'_>) -> Acce
             let (a, b) = (set(a), set(b));
             let names: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
             for n in names {
-                if a.get(n) != b.get(n) {
+                let users = *name == USERS;
+                if a.get(n) != b.get(n) || (users && renamed(old, new, n)) {
+                    let side = |c, v: Option<&Value>| {
+                        v.map_or_else(
+                            || "none".to_owned(),
+                            |v| if users { show_user(c, n, v) } else { show(v) },
+                        )
+                    };
                     out.changes.push(change(
                         clip(&format!("{name}.{n}")),
-                        a.get(n).map_or_else(|| "none".to_owned(), show),
-                        b.get(n).map_or_else(|| "none".to_owned(), show),
+                        side(old, a.get(n)),
+                        side(new, b.get(n)),
                     ));
                 }
             }
@@ -467,9 +593,44 @@ pub fn compare(old: &AccessConfig, new: &AccessConfig, login: Login<'_>) -> Acce
     login_refused(&sides, login, &mut out.lockouts);
     network_changed(&sides, &mut out.lockouts);
     vpn_changed(&sides, &mut out.lockouts);
-    rules_changed(&sides, &mut out.lockouts, &mut out.warnings);
+    rules_changed(&sides, login, &mut out.lockouts, &mut out.warnings);
+    reverse_path_stricter(&sides, &mut out.lockouts);
+    ports_forwarded(&sides, login, &mut out.lockouts, &mut out.warnings);
     out.changes.truncate(MAX_CHANGES);
     out
+}
+
+/// Whether a key that is written inline on both sides reads differently: its comment.
+fn renamed(old: &AccessConfig, new: &AccessConfig, user: &str) -> bool {
+    let (Some(a), Some(b)) = (old.shown.get(user), new.shown.get(user)) else {
+        return false;
+    };
+    a.iter()
+        .any(|(id, was)| b.get(id).is_some_and(|now| now != was))
+}
+
+/// A user's keys, without their identities: a key known only from a file has no other text.
+fn show_user(c: &AccessConfig, user: &str, value: &Value) -> String {
+    let inline = c.shown.get(user);
+    let mut unnamed = 0;
+    let mut keys = Vec::new();
+    for id in names(value.get("keys")) {
+        match inline.and_then(|m| m.get(id)) {
+            Some(text) => keys.push(text.clone()),
+            None => unnamed += 1,
+        }
+    }
+    if unnamed > 0 {
+        keys.push(format!("{unnamed} from key files"));
+    }
+    let mut out = serde_json::json!({ "keys": keys });
+    if let Some(files) = value
+        .get("files")
+        .filter(|f| f.as_array().is_some_and(|f| !f.is_empty()))
+    {
+        out["files"] = files.clone();
+    }
+    show(&out)
 }
 
 /// Two values that differ and read the same (a digest) say so.
@@ -519,9 +680,6 @@ fn show(v: &Value) -> String {
                 if let Some(len) = m.get("len") {
                     let _ = write!(out, "{len} characters");
                 }
-            }
-            Value::Object(m) if m.contains_key("shown") => {
-                out.push_str(m.get("shown").and_then(Value::as_str).unwrap_or_default());
             }
             Value::Object(m) => {
                 out.push('{');
@@ -741,7 +899,8 @@ fn keys_of(c: &AccessConfig, user: &str) -> Option<BTreeSet<String>> {
     let list = |k: &str| u.get(k).and_then(Value::as_array).into_iter().flatten();
     Some(
         list("keys")
-            .filter_map(|k| k.get("id").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
             .chain(list("files").map(ToString::to_string))
             .collect(),
     )
@@ -856,7 +1015,10 @@ fn sshd_rules_changed(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
     {
         out.push("where sshd looks for authorised keys changes".to_owned());
     }
-    if !differing(s, &["services.openssh.extraConfig"]).is_empty() {
+    // A `Banner` of the operator's own is only shown.
+    let name = "services.openssh.extraConfig";
+    let text = |c| value(c, name).map(|v| v.get("rules"));
+    if !differing(s, &[name]).is_empty() && text(s.old) != text(s.new) {
         out.push(format!(
             "sshd's extraConfig changes: cannot tell whether {user} may still log in"
         ));
@@ -1003,58 +1165,178 @@ fn vpn_changed(s: &Sides<'_>, out: &mut Vec<String>) {
     }
 }
 
-/// Whether `new` is `old` with only accept rules added: what an exporter's `openFirewall`
-/// does. Such a change takes no access away.
-fn only_accepts_added(old: Option<&Value>, new: Option<&Value>) -> bool {
-    let (Some(Value::Array(old)), Some(Value::Array(new))) = (old, new) else {
-        return false;
-    };
-    let mut old = old.iter().peekable();
-    for line in new {
-        if old.peek() == Some(&line) {
-            old.next();
-        } else if line.get("accept") != Some(&Value::Bool(true)) {
-            return false;
+/// The ports whose closing takes a way in away: sshd's, the login port, and a VPN's own.
+/// `None` when sshd's cannot be told.
+fn ports_needed(s: &Sides<'_>, login: Login<'_>) -> Option<BTreeSet<u64>> {
+    let mut out = sshd_ports(s.old)?;
+    out.extend(sshd_ports(s.new)?);
+    out.insert(u64::from(login.port));
+    for c in [s.old, s.new] {
+        for name in [
+            "networking.wireguard.interfaces",
+            "networking.wg-quick.interfaces",
+        ] {
+            let tunnels = value(c, name).and_then(Value::as_object);
+            out.extend(
+                tunnels
+                    .into_iter()
+                    .flat_map(Map::values)
+                    .filter_map(|t| t.get("listenPort").and_then(Value::as_u64)),
+            );
+        }
+        // Their default ports: the options that change them are not read.
+        for (name, port) in [
+            ("services.tailscale.enable", 41641),
+            ("services.zerotierone.enable", 9993),
+        ] {
+            if flag(c, name) == Some(true) {
+                out.insert(port);
+            }
         }
     }
-    old.peek().is_none()
+    Some(out)
 }
 
-fn rules_changed(s: &Sides<'_>, lockouts: &mut Vec<String>, warnings: &mut Vec<String>) {
-    let mut changed = differing(
+/// How a changed list of rules differs, when all that differs is which ports are accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quiet {
+    Added,
+    Changed,
+}
+
+/// `Some` when the change takes no way in away: accept rules are added, or accept rules for one
+/// range of ports that holds none of `needed` are removed. What both sides have is in the same
+/// order. Anything else is `None`.
+fn only_accepts(
+    old: Option<&Value>,
+    new: Option<&Value>,
+    needed: Option<&BTreeSet<u64>>,
+) -> Option<Quiet> {
+    let (Some(Value::Array(old)), Some(Value::Array(new))) = (old, new) else {
+        return None;
+    };
+    let accept = |l: &Value| l.get("accept") == Some(&Value::Bool(true));
+    let spare = |l: &Value| {
+        let end = |k| l.get(k).and_then(Value::as_u64);
+        let (Some(from), Some(to), Some(needed)) = (end("from"), end("to"), needed) else {
+            return false;
+        };
+        accept(l) && needed.range(from..).next().is_none_or(|p| *p > to)
+    };
+    let kept = old.iter().filter(|l| new.contains(l) || !spare(l));
+    let still = new.iter().filter(|l| old.contains(l) || !accept(l));
+    if !kept.eq(still) {
+        return None;
+    }
+    Some(if old.iter().all(|l| new.contains(l)) {
+        Quiet::Added
+    } else {
+        Quiet::Changed
+    })
+}
+
+fn rules_changed(
+    s: &Sides<'_>,
+    login: Login<'_>,
+    lockouts: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let changed = differing(
         s,
         &[
             "networking.firewall.extraCommands",
             "networking.firewall.extraInputRules",
+            "networking.firewall.extraReversePathFilterRules",
             "networking.nftables.enable",
             "networking.nftables.ruleset",
             "networking.nftables.tables",
         ],
     );
-    let added: Vec<&str> = changed
-        .iter()
-        .copied()
-        .filter(|n| only_accepts_added(value(s.old, n), value(s.new, n)))
-        .collect();
-    changed.retain(|n| !added.contains(n));
-    let short = |names: &[&str]| {
-        names
-            .iter()
-            .map(|n| {
-                n.trim_start_matches("networking.")
-                    .trim_start_matches("firewall.")
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    if !changed.is_empty() {
-        lockouts.push(format!("firewall rules change: {}", short(&changed)));
+    let needed = ports_needed(s, login);
+    let (mut shut, mut added, mut moved) = (Vec::new(), Vec::new(), Vec::new());
+    for name in changed {
+        let short = name
+            .trim_start_matches("networking.")
+            .trim_start_matches("firewall.");
+        match only_accepts(value(s.old, name), value(s.new, name), needed.as_ref()) {
+            Some(Quiet::Added) => added.push(short),
+            Some(Quiet::Changed) => moved.push(short),
+            None => shut.push(short),
+        }
+    }
+    if !shut.is_empty() {
+        lockouts.push(format!("firewall rules change: {}", shut.join(", ")));
     }
     if !added.is_empty() {
         warnings.push(format!(
             "firewall accept rules are added: {}",
-            short(&added)
+            added.join(", ")
         ));
+    }
+    if !moved.is_empty() {
+        warnings.push(format!(
+            "firewall accept rules change: {}",
+            moved.join(", ")
+        ));
+    }
+}
+
+/// Strict filtering drops what arrives on another interface than the answer leaves by.
+fn reverse_path_stricter(s: &Sides<'_>, out: &mut Vec<String>) {
+    let name = "networking.firewall.checkReversePath";
+    let strict = |c| {
+        value(c, name).is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("strict"))
+    };
+    if flag(s.new, "networking.firewall.enable") == Some(true)
+        && !differing(s, &[name]).is_empty()
+        && !strict(s.old)
+        && strict(s.new)
+    {
+        out.push("reverse path filtering becomes strict".to_owned());
+    }
+}
+
+/// The ports a `sourcePort` names: a number, or `from:to`.
+fn source_ports(v: Option<&Value>) -> Option<(u64, u64)> {
+    let v = v?;
+    if let Some(port) = v.as_u64() {
+        return Some((port, port));
+    }
+    let text = v.as_str()?;
+    let (from, to) = text.split_once([':', '-']).unwrap_or((text, text));
+    Some((from.parse().ok()?, to.parse().ok()?))
+}
+
+fn ports_forwarded(
+    s: &Sides<'_>,
+    login: Login<'_>,
+    lockouts: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let name = "networking.nat.forwardPorts";
+    if differing(s, &[name]).is_empty() {
+        return;
+    }
+    let list = |c| value(c, name).and_then(Value::as_array);
+    let old = list(s.old);
+    let needed = ports_needed(s, login);
+    let takes = list(s.new).into_iter().flatten().any(|f| {
+        if old.is_some_and(|old| old.contains(f)) {
+            return false;
+        }
+        if f.get("proto").and_then(Value::as_str) == Some("udp") {
+            return false;
+        }
+        // What cannot be told is taken to be one of them.
+        match (source_ports(f.get("sourcePort")), &needed) {
+            (Some((from, to)), Some(needed)) => needed.iter().any(|p| (from..=to).contains(p)),
+            _ => true,
+        }
+    });
+    if takes {
+        lockouts.push("a port you may come in on is forwarded elsewhere".to_owned());
+    } else {
+        warnings.push("port forwarding changes".to_owned());
     }
 }
 

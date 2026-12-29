@@ -7,7 +7,10 @@
 //! An answer depends on the machine, the deployed commit, the pending toplevel of the last scan
 //! and the tree the evaluation read, which may have moved since that scan. So it is kept with
 //! the clean tree it was made from, and used only while the last look saw that tree. One from a
-//! dirty or moving tree is kept only while somebody is looking at it.
+//! dirty or moving tree is kept only while somebody is looking at it, and not past a refresh.
+//!
+//! The dialog looks at the tree as it opens. An answer about another one is not shown there:
+//! it is asked for once more, and after that the fleet is said to keep changing.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -57,7 +60,9 @@ pub(super) struct Store {
     /// The clean tree the last look at the fleet repository saw; `None` when it was dirty, or
     /// nothing was seen since the last refresh.
     tree: Option<String>,
-    pending: BTreeMap<RequestId, Key>,
+    /// What is out, and whether it was asked a second time for a dialog that had looked at
+    /// another tree.
+    pending: BTreeMap<RequestId, (Key, bool)>,
     /// Why the last ask failed, until the next ask or refresh. Not kept: a failure may pass.
     failed: BTreeMap<Key, String>,
     /// The machine whose diff view is open.
@@ -220,25 +225,38 @@ pub(super) fn request(model: &mut Model, machine: &str) -> Option<Command<Effect
         return None;
     }
     let (key, commit) = key(model, machine).ok()?;
-    if model.access.cached(&key).is_some() || model.access.pending.values().any(|k| *k == key) {
+    let out = model.access.pending.values().any(|(k, _)| *k == key);
+    if model.access.cached(&key).is_some() || out {
         return None;
     }
+    Some(ask(model, key, commit, false))
+}
+
+fn ask(model: &mut Model, key: Key, commit: DeployedCommit, again: bool) -> Command<Effect, Event> {
+    let machine = key.machine.clone();
     model.access.failed.remove(&key);
     let (flake, timeout_seconds) = model.config.as_ref().map_or_else(
         || (String::new(), 0),
         |c| (c.flake.clone(), c.preflight_timeout_seconds),
     );
     let id = model.fresh_id();
-    model.access.pending.insert(id, key);
-    Some(
-        Command::request_from_shell(AccessRequest {
-            id,
-            machine: machine.to_owned(),
-            flake,
-            commit,
-            timeout_seconds,
-        })
-        .then_send(move |answer| Event::AccessAnswered { id, answer }),
+    model.access.pending.insert(id, (key, again));
+    Command::request_from_shell(AccessRequest {
+        id,
+        machine,
+        flake,
+        commit,
+        timeout_seconds,
+    })
+    .then_send(move |answer| Event::AccessAnswered { id, answer })
+}
+
+/// Whether an open dialog about `machine` looked at another tree than `tree`.
+fn dialog_saw_another(model: &Model, machine: &str, tree: Option<&str>) -> bool {
+    matches!(
+        &model.confirm,
+        Some(Confirm::Update { machine: asked, answer, .. })
+            if asked == machine && identity(&answer.tree).as_deref() != tree
     )
 }
 
@@ -248,11 +266,20 @@ pub(super) fn answered(
     answer: Result<(AccessConfig, AccessConfig, Option<String>), String>,
 ) -> Command<Effect, Event> {
     // Cancelled or from before a refresh: not waited for.
-    let Some(key) = model.access.pending.remove(&id) else {
+    let Some((key, again)) = model.access.pending.remove(&id) else {
         return Command::done();
     };
     let machine = key.machine.clone();
+    let mut asked = None;
     match answer {
+        Ok((_, _, tree)) if dialog_saw_another(model, &machine, tree.as_deref()) => {
+            if again {
+                let why = "the fleet keeps changing".to_owned();
+                model.access.failed.insert(key, why);
+            } else if let Ok((key, commit)) = self::key(model, &machine) {
+                asked = Some(ask(model, key, commit, true));
+            }
+        }
         Ok((old, new, tree)) => {
             model.access.cache.retain(|e| e.key != key);
             if model.access.cache.len() >= CACHE_CAP {
@@ -270,7 +297,7 @@ pub(super) fn answered(
         }
     }
     super::act::access_arrived(model, &machine);
-    render()
+    Command::all(asked.into_iter().chain([render()]))
 }
 
 /// The diff view was opened on the selected machine.
@@ -321,7 +348,7 @@ pub(super) fn reap(model: &mut Model) -> Vec<Command<Effect, Event>> {
             .any(|w| w.as_ref() == Some(machine))
     };
     let mut commands = Vec::new();
-    model.access.pending.retain(|id, key| {
+    model.access.pending.retain(|id, (key, _)| {
         let keep = wanted(&key.machine);
         if !keep {
             commands.push(Command::notify_shell(CancelRequest { id: *id }).into());
@@ -340,11 +367,25 @@ pub(super) fn reap(model: &mut Model) -> Vec<Command<Effect, Event>> {
     commands
 }
 
-/// A refresh: what is out is about rows that are going away. The cache stays: its key says
-/// what it is about.
+/// Cancels what is out for `machine`: it was asked before the look at a dirty tree, which may
+/// not be the tree it is reading.
+pub(super) fn forget_pending(model: &mut Model, machine: &str) -> Vec<Command<Effect, Event>> {
+    let mut commands = Vec::new();
+    model.access.pending.retain(|id, (key, _)| {
+        let keep = key.machine != machine;
+        if !keep {
+            commands.push(Command::notify_shell(CancelRequest { id: *id }).into());
+        }
+        keep
+    });
+    commands
+}
+
+/// A refresh: what is out is about rows that are going away. What was read from a clean tree
+/// stays: its key says what it is about.
 pub(super) fn refresh(model: &mut Model) -> Vec<Command<Effect, Event>> {
     model.access.failed.clear();
-    model.access.tree = None;
+    seen_tree(model, None);
     std::mem::take(&mut model.access.pending)
         .into_keys()
         .map(|id| Command::notify_shell(CancelRequest { id }).into())

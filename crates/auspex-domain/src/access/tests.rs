@@ -184,7 +184,7 @@ fn removing_the_last_key_of_the_login_user_is_a_lockout() {
         ["the last authorised key of root is removed"]
     );
     // A key file that was there before, unchanged, keeps root in.
-    let file = json!({"len": 95, "sha": "a"});
+    let file = json!({"path": "/nix/store/x-keys"});
     let both = with(&[(
         "users.users",
         json!({"root": {"keys": [KEY], "files": [file]}}),
@@ -458,14 +458,15 @@ fn a_replaced_key_is_a_lockout_and_one_of_several_is_a_warning() {
 
 #[test]
 fn a_key_file_is_told_by_its_contents_and_one_not_read_is_unreadable() {
-    let file = |sha: &str| json!([{"len": 95, "sha": sha}]);
+    let file = |id: &str| json!([{"keys": [id]}]);
     let d = diff(&root(&[], &file("aaaa")), &root(&[], &file("bbbb")));
     assert_eq!(d.lockouts, ["none of root's old authorised keys is kept"]);
-    assert_eq!(d.changes[0].old, "{files: [95 characters], keys: []}");
-    assert_eq!(
-        d.changes[0].new,
-        "changed ({files: [95 characters], keys: []})"
-    );
+    assert_eq!(d.changes[0].old, "{keys: [1 from key files]}");
+    assert_eq!(d.changes[0].new, "changed ({keys: [1 from key files]})");
+    // A key added to the only file takes nothing away.
+    let more = root(&[], &json!([{"keys": ["aaaa", "bbbb"]}]));
+    let d = diff(&root(&[], &file("aaaa")), &more);
+    assert!(d.lockouts.is_empty() && d.warnings.is_empty(), "{d:?}");
     let unread = root(&[KEY], &json!([{"unread": "/etc/keys"}]));
     let d = diff(&unread, &unread);
     assert!(d.changes.is_empty());
@@ -507,7 +508,7 @@ fn what_sshd_does_with_keys_is_a_lockout() {
     assert_eq!(
         lockouts(&[(
             "services.openssh.extraConfig",
-            json!({"len": 40, "sha": "a"})
+            json!({"rules": {"len": 40, "sha": "a"}, "banner": ""})
         )]),
         ["sshd's extraConfig changes: cannot tell whether root may still log in"]
     );
@@ -643,4 +644,145 @@ fn a_side_without_the_ssh_option_cannot_be_compared() {
     none["services.openssh.enable"] = json!({ "absent": true });
     assert!(read(&none).cannot().is_some());
     assert!(read(&base()).cannot().is_none());
+}
+
+#[test]
+fn a_key_is_the_same_key_wherever_it_is_written() {
+    let inline = root(&[KEY], &json!([]));
+    let filed = root(&[], &json!([{"keys": [key_entry(KEY).0]}]));
+    for (old, new) in [(&inline, &filed), (&filed, &inline)] {
+        let d = diff(old, new);
+        assert_eq!(d, AccessDiff::default());
+    }
+    // A comment that changes inline is shown and nothing more; one string may hold many lines.
+    let renamed = KEY.replace("me@laptop", "new-name");
+    let many = format!("# mine\n\n  {renamed}  \n");
+    let d = diff(&inline, &root(&[&many], &json!([])));
+    assert_eq!(d.changes[0].option, "users.users.root");
+    assert!(d.lockouts.is_empty() && d.warnings.is_empty(), "{d:?}");
+}
+
+#[test]
+fn a_banner_of_ones_own_is_only_shown() {
+    let extra = |banner: &str| {
+        let rules = json!({"len": 4, "sha": "a"});
+        with(&[(
+            "services.openssh.extraConfig",
+            json!({"rules": rules, "banner": banner}),
+        )])
+    };
+    let d = diff(&extra(""), &extra("b"));
+    assert!(d.lockouts.is_empty(), "{d:?}");
+    assert_eq!(d.changes.len(), 1);
+}
+
+fn accept(sha: &str, port: u64) -> Value {
+    json!({"sha": sha, "accept": true, "from": port, "to": port})
+}
+
+#[test]
+fn an_accept_rule_that_goes_is_a_warning_unless_its_port_is_a_way_in() {
+    for name in [
+        "networking.firewall.extraCommands",
+        "networking.firewall.extraInputRules",
+    ] {
+        let rules = |lines: &[Value]| {
+            let mut c = with(&[(name, json!(lines))]);
+            c["networking.wireguard.interfaces"] = json!({"v": {"wg0": {"listenPort": 51820}}});
+            c
+        };
+        let short = name.rsplit('.').next().unwrap();
+        let drop = json!({"sha": "d", "accept": false});
+        let old = rules(&[accept("e", 9100), drop.clone()]);
+        // Turned off, or moved to another port.
+        for new in [
+            rules(std::slice::from_ref(&drop)),
+            rules(&[accept("f", 9200), drop.clone()]),
+        ] {
+            let d = diff(&old, &new);
+            assert!(d.lockouts.is_empty(), "{d:?}");
+            assert_eq!(
+                d.warnings,
+                [format!("firewall accept rules change: {short}")]
+            );
+        }
+        // sshd's port, the VPN's own, a range that holds one, and a rule that names none.
+        for gone in [
+            accept("e", 22),
+            accept("e", 51820),
+            json!({"sha": "e", "accept": true, "from": 20, "to": 30}),
+            json!({"sha": "e", "accept": true}),
+        ] {
+            let d = diff(
+                &rules(&[gone.clone(), drop.clone()]),
+                &rules(std::slice::from_ref(&drop)),
+            );
+            assert_eq!(d.lockouts.len(), 1, "{gone}");
+        }
+        // Moved below the drop: not the same rules.
+        let below = rules(&[drop, accept("e", 9100)]);
+        assert_eq!(diff(&old, &below).lockouts.len(), 1);
+    }
+}
+
+#[test]
+fn a_reverse_path_filter_that_gets_strict_is_a_lockout() {
+    let name = "networking.firewall.checkReversePath";
+    let at = |v: Value| with(&[(name, v)]);
+    for new in [json!(true), json!("strict")] {
+        assert_eq!(
+            diff(&at(json!(false)), &at(new)).lockouts,
+            ["reverse path filtering becomes strict"]
+        );
+    }
+    assert!(
+        diff(&at(json!(false)), &at(json!("loose")))
+            .lockouts
+            .is_empty()
+    );
+    assert!(
+        diff(&at(json!(true)), &at(json!("strict")))
+            .lockouts
+            .is_empty()
+    );
+    let name = "networking.firewall.extraReversePathFilterRules";
+    let l = lockouts(&[(name, json!([{"sha": "a", "accept": false}]))]);
+    assert_eq!(l, ["firewall rules change: extraReversePathFilterRules"]);
+}
+
+#[test]
+fn a_way_in_that_is_forwarded_elsewhere_is_a_lockout() {
+    let to = |port: Value, proto: &str| {
+        let entry = json!({"sourcePort": port, "destination": "10.0.0.9:22", "proto": proto});
+        with(&[("networking.nat.forwardPorts", json!([entry]))])
+    };
+    let none = with(&[("networking.nat.forwardPorts", json!([]))]);
+    for port in [json!(22), json!("20:30"), json!("odd")] {
+        assert_eq!(
+            diff(&none, &to(port.clone(), "tcp")).lockouts,
+            ["a port you may come in on is forwarded elsewhere"],
+            "{port}"
+        );
+    }
+    for new in [to(json!(8080), "tcp"), to(json!(22), "udp")] {
+        let d = diff(&none, &new);
+        assert!(d.lockouts.is_empty(), "{d:?}");
+        assert_eq!(d.warnings, ["port forwarding changes"]);
+    }
+    // One that goes takes nothing away.
+    assert!(diff(&to(json!(22), "tcp"), &none).lockouts.is_empty());
+}
+
+/// The port auspex logs in on may be another than sshd's (a forward, a `Match`).
+#[test]
+fn an_accept_rule_for_the_login_port_is_a_way_in() {
+    let name = "networking.firewall.extraCommands";
+    let old = with(&[(name, json!([accept("e", 2022)]))]);
+    let new = with(&[(name, json!([]))]);
+    let login = Login {
+        user: "root",
+        port: 2022,
+    };
+    assert_eq!(compare(&read(&old), &read(&new), login).lockouts.len(), 1);
+    assert!(diff(&old, &new).lockouts.is_empty());
 }
