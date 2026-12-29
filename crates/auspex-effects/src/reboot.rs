@@ -3,7 +3,7 @@
 //! First the machine's boot id is read, on its own. Then the reboot is asked for **once**: one
 //! ssh with [`REBOOT_SCRIPT`] on its stdin, and nothing here runs it again, whatever happens. From
 //! the moment that ssh is spawned, "not asked" is said only when the script's own exit status says
-//! so. Everything else but a refusal is waited out: a different boot id is a reboot, whatever was
+//! so. Unless `sudo` or `systemctl` reported an error, or could not be run, the end is waited out: a different boot id is a reboot, whatever was
 //! or was not heard before.
 //!
 //! The wait asks for the boot id over a **new** connection each time (`ControlPath=none`): the
@@ -69,7 +69,16 @@ pub enum RebootEnd {
     /// The script was sent, it is not known whether it asked, and no new boot id was seen in
     /// time.
     MayHaveBeenAsked(String),
-    /// Asked for, and the machine said no (sudo, an inhibitor).
+    /// `sudo` or `systemctl` reported an error. They use one status for nearly everything, a
+    /// second request while a shutdown is already under way included, so the machine may still
+    /// reboot.
+    Errored {
+        /// The remote status.
+        code: i32,
+        /// Why, as the machine said it.
+        why: String,
+    },
+    /// `sudo` or `systemctl` could not be run (126, 127): nothing was asked.
     Refused {
         /// The remote status.
         code: i32,
@@ -134,10 +143,17 @@ pub async fn reboot(
             );
         }
         // 255 is ssh's own failure and 128 and up a command killed by a signal, both what a
-        // machine that is going down looks like. Anything else non-zero, after the marker, is
-        // `systemctl` or `sudo` saying no.
-        Some(code @ 1..128) if sent.marker => {
+        // machine that is going down looks like. 126 and 127 are the shell's for a program it
+        // could not run. Anything else non-zero, after the marker, is `systemctl` or `sudo`
+        // reporting an error.
+        Some(code @ 126..=127) if sent.marker => {
             return RebootEnd::Refused {
+                code,
+                why: stderr.unwrap_or_else(|| "it gave no reason".to_owned()),
+            };
+        }
+        Some(code @ 1..=125) if sent.marker => {
+            return RebootEnd::Errored {
                 code,
                 why: stderr.unwrap_or_else(|| "it gave no reason".to_owned()),
             };
@@ -165,8 +181,12 @@ pub async fn reboot(
             RebootEnd::Rebooted
         }
         Waited::Cancelled => stopped,
-        Waited::TimedOut(why) if went_down => RebootEnd::NotBack(why),
-        Waited::TimedOut(why) => {
+        // The old boot still answering after anything but success leaves open that `sudo` said
+        // no and only its status was lost.
+        Waited::TimedOut { why, saw_old } if went_down && (accepted || !saw_old) => {
+            RebootEnd::NotBack(why)
+        }
+        Waited::TimedOut { why, .. } => {
             let ended = sent.status.map_or_else(
                 || "ssh was cut off".to_owned(),
                 |status| format!("ssh {}", describe_status(Some(status))),
@@ -187,7 +207,7 @@ struct Sent {
 }
 
 /// Runs [`REBOOT_SCRIPT`] once. Not [`run`]: the marker has to be seen as it arrives, so that the
-/// log says the reboot was asked for, and what ssh had already received is read even when the run
+/// log says at once that the reboot may go ahead, and what ssh had already received is read even when the run
 /// is cancelled, so a cancel does not claim less than happened.
 ///
 /// # Errors
@@ -309,8 +329,13 @@ const fn limits() -> Limits {
 enum Waited {
     /// A different boot id.
     Back,
-    /// The time ran out; what the last try saw.
-    TimedOut(String),
+    /// The time ran out.
+    TimedOut {
+        /// What the last try saw.
+        why: String,
+        /// The last try that was answered saw the old boot id.
+        saw_old: bool,
+    },
     Cancelled,
 }
 
@@ -325,6 +350,7 @@ async fn await_new_boot(
     let deadline = Instant::now() + wait.timeout;
     let mut last = "no try was made".to_owned();
     let mut heard = false;
+    let mut saw_old = false;
     loop {
         tokio::select! {
             biased;
@@ -332,10 +358,13 @@ async fn await_new_boot(
             () = sleep(wait.poll.min(deadline.saturating_duration_since(Instant::now()))) => {}
         }
         if Instant::now() >= deadline {
-            return Waited::TimedOut(format!(
-                "no new boot id within {} s; last try: {last}",
-                wait.timeout.as_secs()
-            ));
+            return Waited::TimedOut {
+                why: format!(
+                    "no new boot id within {} s; last try: {last}",
+                    wait.timeout.as_secs()
+                ),
+                saw_old,
+            };
         }
         // A try may wait for the agent's approval, and is never longer than what is left.
         let until = deadline.min(Instant::now() + params.approval_deadline);
@@ -344,6 +373,7 @@ async fn await_new_boot(
             Ok(Some(_)) => {
                 "it answers, still on the old boot".clone_into(&mut last);
                 heard = true;
+                saw_old = true;
             }
             Ok(None) => return Waited::Cancelled,
             // A try cut off by the end of the wait says less than the one before it.

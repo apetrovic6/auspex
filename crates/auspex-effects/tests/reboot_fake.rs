@@ -263,7 +263,7 @@ async fn a_machine_that_does_not_come_back_in_time_is_not_back() {
     for (ending, poll, last) in [
         ("exit 0", OLD, "still on the old boot"),
         ("exit 255", down, "No route to host"),
-        ("exit 143", OLD, "still on the old boot"),
+        ("exit 143", down, "No route to host"),
     ] {
         let Some(run) = run(Plan {
             reboot: &format!("{OLD}; {ending}"),
@@ -332,6 +332,32 @@ async fn an_unclear_end_is_waited_out_and_claims_nothing() {
     }
 }
 
+/// ssh ended without success and the old boot still answers: `sudo` may have said no and the
+/// status been lost, so it is not "asked for".
+#[tokio::test]
+async fn the_old_boot_answering_after_a_lost_status_claims_nothing() {
+    // The last answer counts, also when the tries after it get none.
+    let once = "if [ ! -e '@dir@/first' ]; then : > '@dir@/first'; printf '\\nauspex_boot_id=00000000-0000-4000-8000-000000000001\\n'
+else echo 'No route to host' >&2; exit 255; fi";
+    for (ending, poll) in [("exit 255", OLD), ("exit 143", OLD), ("exit 255", once)] {
+        let Some(run) = run(Plan {
+            reboot: &format!("{OLD}; {ending}"),
+            poll,
+            wait: Duration::from_secs(6),
+            ..Plan::default()
+        })
+        .await
+        else {
+            return;
+        };
+        assert!(
+            matches!(run.end, RebootEnd::MayHaveBeenAsked(_)),
+            "{ending}: {:?}",
+            run.end
+        );
+    }
+}
+
 /// The marker can arrive after ssh's exit is seen: it is read all the same.
 #[tokio::test]
 async fn a_marker_that_arrives_after_the_exit_still_counts() {
@@ -340,8 +366,8 @@ async fn a_marker_that_arrives_after_the_exit_still_counts() {
     let mut end = None;
     for _ in 0..5 {
         let Some(run) = run(Plan {
-            reboot: &format!("(@sleep@ 0.05; {OLD}) & exit 255"),
-            poll: OLD,
+            reboot: &format!("(@sleep@ 0.05; {OLD}) & exit 143"),
+            poll: "echo 'No route to host' >&2; exit 255",
             wait: Duration::from_secs(2),
             ..Plan::default()
         })
@@ -425,12 +451,15 @@ async fn the_scripts_own_codes_say_nothing_was_asked() {
     }
 }
 
+/// An error, or a program that cannot be run, ends at once: no wait.
 #[tokio::test]
-async fn a_machine_that_says_no_is_refused_and_not_waited_for() {
-    for (code, says) in [
-        (1, "sudo: a password is required"),
+async fn an_error_or_no_program_is_not_waited_for() {
+    for (code, says, ran) in [
+        (1, "sudo: a password is required", true),
+        (125, "some other error", true),
+        (126, "sh: sudo: Permission denied", false),
         // No sudo on the machine.
-        (127, "sh: sudo: not found"),
+        (127, "sh: sudo: not found", false),
     ] {
         let Some(run) = run(Plan {
             reboot: &format!("{OLD}; echo '{says}' >&2; exit {code}"),
@@ -440,11 +469,13 @@ async fn a_machine_that_says_no_is_refused_and_not_waited_for() {
         else {
             return;
         };
+        let why = says.to_owned();
         assert_eq!(
             run.end,
-            RebootEnd::Refused {
-                code,
-                why: says.to_owned()
+            if ran {
+                RebootEnd::Errored { code, why }
+            } else {
+                RebootEnd::Refused { code, why }
             }
         );
         assert_eq!(

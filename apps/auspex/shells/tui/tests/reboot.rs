@@ -203,7 +203,7 @@ async fn every_end_writes_its_row_and_lets_the_lock_go() {
             None,
         ),
         (
-            format!("{OLD}; exit 255"),
+            format!("{OLD}; exit 0"),
             OLD,
             ActionResult::TimedOut,
             LoggedResult::TimedOut,
@@ -215,8 +215,17 @@ async fn every_end_writes_its_row_and_lets_the_lock_go() {
             NEW,
             ActionResult::Failed,
             LoggedResult::Failed,
-            "asked for and refused: sudo",
+            "reported an error (exit 1): sudo: a password is required; if a shutdown was already \
+             under way the machine may still reboot, so check it",
             Some(1),
+        ),
+        (
+            format!("{OLD}; echo 'sh: sudo: not found' >&2; exit 127"),
+            NEW,
+            ActionResult::Failed,
+            LoggedResult::Failed,
+            "could not be run (exit 127), so nothing was asked",
+            Some(127),
         ),
         (
             "echo 'Connection closed' >&2; exit 255".to_owned(),

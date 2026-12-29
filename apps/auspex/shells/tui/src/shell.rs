@@ -1637,10 +1637,20 @@ fn reboot_end(output: &Output, key: Option<u64>, end: RebootEnd) -> ActionEnd {
                  check it: {why}"
             ),
         ),
+        RebootEnd::Errored { code, why } => (
+            ActionResult::Failed,
+            Some(code),
+            format!(
+                "sudo or systemctl reported an error (exit {code}): {why}; if a shutdown was \
+                 already under way the machine may still reboot, so check it"
+            ),
+        ),
         RebootEnd::Refused { code, why } => (
             ActionResult::Failed,
             Some(code),
-            format!("the reboot was asked for and refused: {why}"),
+            format!(
+                "sudo or systemctl could not be run (exit {code}), so nothing was asked: {why}"
+            ),
         ),
         RebootEnd::NotAsked(why) => (
             ActionResult::Failed,

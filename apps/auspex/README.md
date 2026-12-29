@@ -172,8 +172,9 @@ file is read again, and the fleet lock is taken and held until the end, as for `
 First the machine's boot id is read, on its own; if that fails, nothing was asked. Then a
 constant script on stdin to `/bin/sh -s` prints the boot id again and runs `systemctl reboot` as
 root, else `sudo -n systemctl reboot`, **once**: nothing retries it. Once that script is on its way,
-auspex says "not asked" only if the script itself reports that it stopped before asking. Unless
-`sudo` or `systemctl` said no, auspex then waits up to `update.ready_timeout` (10 minutes), asking
+auspex says "not asked" only if the script itself reports that it stopped before asking, or that
+`sudo` or `systemctl` could not be run. Unless one of them could not be run or reported an error,
+auspex then waits up to `update.ready_timeout` (10 minutes), asking
 every `update.poll_interval` over a **new** ssh connection each time (`ControlPath=none`, so your
 agent may be asked), until the machine answers with a boot id other than the one first read. It ends
 in one of:
@@ -181,9 +182,10 @@ in one of:
 | End | Log row says | What it means |
 |---|---|---|
 | succeeded | `rebooted` | it answers with a new boot id |
-| timed out | `asked for, and it is not back` | ssh ended as it does when a machine goes down, and no new boot id was seen in time: look at the machine |
-| timed out | `may or may not have been asked for` | ssh did not say whether the machine was asked (the answer was lost, or ssh was cut off), and no new boot id was seen in time: look at the machine |
-| failed | `asked for and refused` | `sudo` wanted a password, an inhibitor blocked it, or `systemctl` said no |
+| timed out | `asked for, and it is not back` | ssh ended with success, or as it does when a machine goes down and the old boot never answered again; no new boot id was seen in time: look at the machine |
+| timed out | `may or may not have been asked for` | ssh did not say whether the machine was asked (the answer was lost, ssh was cut off, or it ended without success and the old boot still answered), and no new boot id was seen in time: look at the machine |
+| failed | `reported an error` | `sudo` or `systemctl` said no (a password wanted, an inhibitor). They say the same when a shutdown is already under way, so the machine may still reboot: check it. auspex does not wait |
+| failed | `could not be run` | the machine has no `sudo` or `systemctl` to run (exit 126 or 127): nothing was asked |
 | failed | `not asked for` | the connection or the first read failed, or the script stopped before asking: nothing was asked |
 | cancelled | `not asked for` | you quit before the script was sent |
 | cancelled | `may or may not reboot` | you quit after the script was sent: check the machine |
