@@ -56,6 +56,8 @@ pub struct ViewModel {
     pub vars: Option<VarsView>,
     /// The config inspector (`i`), while it is open.
     pub inspector: Option<InspectorView>,
+    /// The option diff for the open diff view, when it has a machine to show it for.
+    pub access: Option<AccessView>,
     /// The user asked to quit and nothing is left running. The shell exits once it has drawn
     /// this: every outstanding request has been cancelled, and an action that was running has
     /// been killed, reaped and answered.
@@ -390,11 +392,29 @@ pub struct ConfirmView {
     pub refusals: Vec<String>,
     /// What the checks before an update found that the operator should read before confirming.
     pub warnings: Vec<String>,
+    /// What the option diff says of this update (ssh, firewall, network).
+    pub access: Vec<AccessLine>,
     /// The typed confirmation, when the question asks for one ([`ConfirmKind::UpdateTyped`]).
     pub typed: Option<TypedView>,
     /// What the question is about, one line each: for an update of all, the plan (the order, what
     /// runs in parallel, what is skipped and why). Empty for the other questions.
     pub lines: Vec<String>,
+}
+
+/// The "access" section of the diff view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessView {
+    /// Which machine it is about.
+    pub machine: String,
+    pub lines: Vec<AccessLine>,
+}
+
+/// One line of the option diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessLine {
+    pub text: String,
+    /// A lockout-class change on a public machine: shown in red.
+    pub alarm: bool,
 }
 
 /// A name the operator has to type to confirm an update.

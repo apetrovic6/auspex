@@ -195,7 +195,7 @@ impl Action {
             Self::Command => "command (:q, :refresh)",
             Self::Detail => "machine detail (narrow)",
             Self::Log => "log tab: action output (Tab: notes)",
-            Self::Diff => "package diff (q closes)",
+            Self::Diff => "packages, access diff (q closes)",
             Self::Runners => "CI runners tab (q closes)",
             Self::Journal => "failed unit's journal (again: next)",
             Self::History => "timeline and generations (q closes)",

@@ -245,6 +245,7 @@ fn a_wrong_name_reboots_nothing() {
 #[test]
 fn a_public_machine_and_a_broken_evaluation_are_rebooted_the_same_way() {
     let public = Config {
+        access_check: false,
         public_machines: BTreeSet::from(["luna".to_owned()]),
         ..config()
     };

@@ -1171,6 +1171,7 @@ async fn until_update_question(shell: &Arc<Shell>) {
             .confirm
             .as_ref()
             .is_some_and(|c| c.kind == ConfirmKind::Update)
+            || common::still_checking(&shell.view())
         {
             tokio::select! {
                 () = shell.changed() => {}

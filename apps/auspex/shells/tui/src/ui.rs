@@ -1465,6 +1465,11 @@ fn confirm_found(
         .refusals
         .iter()
         .map(|r| sentence("refused", Role::Error, r))
+        // What could lock the operator out comes before the other warnings: it is cut last.
+        .chain(confirm.access.iter().map(|a| {
+            let role = if a.alarm { Role::Error } else { Role::Warning };
+            sentence("warning", role, &a.text)
+        }))
         .chain(
             confirm
                 .warnings
@@ -1532,7 +1537,8 @@ fn draw_confirm(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'
     let width = area.width.min(78);
     let text_cells = usize::from(width.saturating_sub(4)).max(1);
     let tail = confirm_tail(confirm, text_cells, theme);
-    let has_findings = !confirm.refusals.is_empty() || !confirm.warnings.is_empty();
+    let has_findings =
+        !confirm.refusals.is_empty() || !confirm.warnings.is_empty() || !confirm.access.is_empty();
     let plan = confirm_plan(confirm, text_cells, theme);
     // The plan is shown whole or the question is not asked: one blank line follows it.
     let plan_rows = if plan.is_empty() { 0 } else { plan.len() + 1 };
@@ -1599,10 +1605,24 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ctx: 
         height: area.height.saturating_sub(2),
     };
     frame.render_widget(Clear, rect);
-    let lines = machine.map_or_else(
+    let mut lines = machine.map_or_else(
         || vec![(Kind::Note, "no machine selected".to_owned())],
         |m| packages::full_lines(m, view.binary_cache),
     );
+    // The option diff, when the core has one for the machine shown.
+    if let Some(access) = view
+        .access
+        .as_ref()
+        .filter(|a| machine.is_some_and(|m| m.name == a.machine))
+    {
+        lines.push((Kind::Heading, "access".to_owned()));
+        // Wrapped, not cut: the new value is at the end of the line.
+        let cells = usize::from(rect.width.saturating_sub(4)).max(1);
+        lines.extend(access.lines.iter().flat_map(|l| {
+            let kind = if l.alarm { Kind::Alarm } else { Kind::Item };
+            wrap(&l.text, cells).into_iter().map(move |t| (kind, t))
+        }));
+    }
     let inner_height = usize::from(rect.height.saturating_sub(2));
     let last_start = lines.len().saturating_sub(inner_height.max(1));
     ui.input.diff_scroll = ui.input.diff_scroll.min(last_start);
@@ -1656,6 +1676,10 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ctx: 
                 theme.style(Role::Text),
             )),
             Kind::Note => Line::from(Span::styled(cut(text, width), theme.style(Role::Dim))),
+            Kind::Alarm => Line::from(Span::styled(
+                format!("  {}", cut(text, width.saturating_sub(2))),
+                theme.style(Role::Error),
+            )),
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), inner);

@@ -7,22 +7,22 @@
 │ ✓    europa               in sync                  ││build     localhost                                             │
 │ ✓⟳   ganymede             in sync                  ││class     nixos  tags: k8s, k8s-server                          │
 │ ✓    genetor              in sync                  ││lints     none                                                  │
-│ ✓    io                   in sync                  ││current   0357acgi nixos-system-luna-25.11.20261019.b81e2d4     │
-│›↑◆   luna          ┌ confirm ───────────────────────────────────────────────────────────────────┐0261101.6a2f1c0     │
-│ ✗⚠   mars          │fleet repository: HEAD 5e1f0c9a47b3                                         │                    │
-│ ✓    mechanicus-for│                                                                            │                    │
-│ ✓    phobos        │update luna to g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0? y/N       │                    │
-│ ↑◆   sol           │                                                                            │AD; 1 touches files │
-│ ✓⚠   terra         │y confirms; any other key cancels                                           │                    │
-│ ✓    titan         └────────────────────────────────────────────────────────────────────────────┘                    │
-│ ✗    triton               unreachable              ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
-│ !    vulcan               eval error               ││          (prometheus)                                          │
-│                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
+│ ✓    io            ┌ confirm ───────────────────────────────────────────────────────────────────┐0261019.b81e2d4     │
+│›↑◆   luna          │fleet repository: HEAD 5e1f0c9a47b3                                         │0261101.6a2f1c0     │
+│ ✗⚠   mars          │                                                                            │                    │
+│ ✓    mechanicus-for│warning: 1 access option changed (d shows them)                             │                    │
+│ ✓    phobos        │                                                                            │                    │
+│ ↑◆   sol           │update luna to g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0? y/N       │AD                  │
+│ ✓⚠   terra         │                                                                            │                    │
+│ ✓    titan         │y confirms; any other key cancels                                           │GiB free            │
+│ ✗    triton        └────────────────────────────────────────────────────────────────────────────┘                    │
+│ !    vulcan               eval error               ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
 │                                                    ││diff      linux 6.12.38 → 6.12.41, +3 −2 ~12                    │
 │                                                    ││critical  linux 6.12.38 → 6.12.41, systemd 256.10 → 257.2, glibc│
 │                                                    ││          2.40-66 → 2.40-77, nix rebuilt                        │
 │                                                    ││counts    4 other major-version changes; +3 −2 ~12  1 rebuilt … │
+│                                                    ││                                                                │
 │                                                    ││                                                                │
 │                                                    ││                                                                │
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘

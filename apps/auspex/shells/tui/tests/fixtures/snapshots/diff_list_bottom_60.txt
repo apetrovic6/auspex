@@ -1,12 +1,12 @@
 ┌ machines (18) ───────────────────────────────────────────┐
 │┌ package diff: luna ────────────────────────────────────┐│
-││removed (2)                                             ││
-││  htop  3.3.0                                           ││
 ││  nano  8.3                                             ││
 ││rebuilt (1)                                             ││
 ││  nix  same version, new build                          ││
 ││1 unreadable path (1 deployed, 0 pending)               ││
-│└ 18–23/23 q/esc close ──────────────────────────────────┘│
+││access                                                  ││
+││  networking.nameservers: [9.9.9.9] → [1.1.1.1]         ││
+│└ 20–25/25 q/esc close ──────────────────────────────────┘│
 └──────────────────────────────────────────────────────────┘
 fleet demo:omnissiah
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok ? help

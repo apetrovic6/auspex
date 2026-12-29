@@ -1,0 +1,405 @@
+#![expect(
+    clippy::assert_is_empty,
+    reason = "a failure's message is the input, not the empty list it should have been"
+)]
+
+use serde_json::{Value, json};
+
+use super::*;
+
+const LOGIN: Login<'static> = Login {
+    user: "root",
+    port: 22,
+};
+/// A real ed25519 public key shape; the blob is any base64.
+const KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZha2VrZXlmYWtla2V5ZmFrZWtleWZha2VrZXk= me@laptop";
+
+/// A machine with ssh on 22, the firewall on and one key for root.
+fn base() -> Value {
+    let mut all = Map::new();
+    for (name, _) in OPTIONS {
+        all.insert((*name).to_owned(), json!({ "absent": true }));
+    }
+    let mut c = Value::Object(all);
+    for (name, v) in [
+        ("services.openssh.enable", json!(true)),
+        ("services.openssh.ports", json!([22])),
+        ("services.openssh.listenAddresses", json!([])),
+        (
+            "services.openssh.settings",
+            json!({"PasswordAuthentication": true, "PermitRootLogin": "yes"}),
+        ),
+        ("networking.firewall.enable", json!(true)),
+        ("networking.firewall.allowedTCPPorts", json!([22, 80])),
+        ("networking.firewall.allowedTCPPortRanges", json!([])),
+        ("networking.firewall.trustedInterfaces", json!(["lo"])),
+        ("networking.firewall.interfaces", json!({})),
+        ("networking.firewall.extraCommands", json!("")),
+        ("networking.nameservers", json!(["9.9.9.9"])),
+        ("networking.interfaces", json!({"eth0": {"useDHCP": true}})),
+        ("networking.defaultGateway", Value::Null),
+        (
+            "users.users",
+            json!({"root": {"keys": [KEY], "keyFiles": 0}}),
+        ),
+        ("services.tailscale.enable", json!(true)),
+        (
+            "networking.wireguard.interfaces",
+            json!({"wg0": {"ips": ["10.0.0.2/24"]}}),
+        ),
+    ] {
+        c[name] = json!({ "v": v });
+    }
+    c
+}
+
+fn with(changes: &[(&str, Value)]) -> Value {
+    let mut c = base();
+    for (name, v) in changes {
+        c[*name] = json!({ "v": v });
+    }
+    c
+}
+
+fn read(v: &Value) -> AccessConfig {
+    parse_config(&v.to_string()).unwrap()
+}
+
+fn diff(old: &Value, new: &Value) -> AccessDiff {
+    compare(&read(old), &read(new), LOGIN)
+}
+
+/// The lockouts of an update of [`base`] by `changes`.
+fn lockouts(changes: &[(&str, Value)]) -> Vec<String> {
+    diff(&base(), &with(changes)).lockouts
+}
+
+#[test]
+fn nothing_changed_is_no_change_and_no_line() {
+    let d = diff(&base(), &base());
+    assert_eq!(d, AccessDiff::default());
+    assert!(dialog_lines(State::Compared(&d)).is_empty());
+    assert_eq!(
+        view_lines(State::Compared(&d)),
+        ["no change in the compared options"]
+    );
+}
+
+#[test]
+fn ssh_turned_off_is_a_lockout() {
+    assert_eq!(
+        lockouts(&[("services.openssh.enable", json!(false))]),
+        ["ssh is turned off"]
+    );
+}
+
+#[test]
+fn moving_the_ssh_port_is_a_lockout() {
+    let l = lockouts(&[
+        ("services.openssh.ports", json!([2222])),
+        ("networking.firewall.allowedTCPPorts", json!([2222, 80])),
+    ]);
+    assert_eq!(l, ["ssh ports 22 → 2222"]);
+    // Adding a port takes nothing away.
+    assert!(lockouts(&[("services.openssh.ports", json!([22, 2222]))]).is_empty());
+}
+
+#[test]
+fn a_port_the_firewall_closes_is_a_lockout_and_another_port_is_not() {
+    assert_eq!(
+        lockouts(&[("networking.firewall.allowedTCPPorts", json!([80]))]),
+        ["the firewall no longer allows 22"]
+    );
+    assert!(lockouts(&[("networking.firewall.allowedTCPPorts", json!([22]))]).is_empty());
+    // A range or an interface still counts as allowing it, as far as it goes.
+    assert!(
+        lockouts(&[
+            ("networking.firewall.allowedTCPPorts", json!([80])),
+            (
+                "networking.firewall.allowedTCPPortRanges",
+                json!([{"from": 20, "to": 30}])
+            ),
+        ])
+        .is_empty()
+    );
+    assert_eq!(
+        lockouts(&[
+            ("networking.firewall.allowedTCPPorts", json!([80])),
+            (
+                "networking.firewall.interfaces",
+                json!({"tailscale0": {"tcp": [22]}})
+            ),
+        ]),
+        ["the firewall now allows 22 on some interfaces only"]
+    );
+}
+
+#[test]
+fn the_port_auspex_logs_in_on_counts_even_when_sshd_does_not_name_it() {
+    // A login port that sshd and the firewall serve on the deployed side only.
+    let old = with(&[
+        ("services.openssh.ports", json!([22, 2022])),
+        ("networking.firewall.allowedTCPPorts", json!([22, 2022])),
+    ]);
+    let new = with(&[]);
+    let d = compare(
+        &read(&old),
+        &read(&new),
+        Login {
+            user: "root",
+            port: 2022,
+        },
+    );
+    assert_eq!(d.lockouts, ["ssh ports 22, 2022 → 22"]);
+}
+
+#[test]
+fn turning_the_firewall_on_without_the_ssh_port_is_a_lockout() {
+    let off = with(&[
+        ("networking.firewall.enable", json!(false)),
+        ("networking.firewall.allowedTCPPorts", json!([])),
+    ]);
+    let on = with(&[("networking.firewall.allowedTCPPorts", json!([]))]);
+    assert_eq!(
+        diff(&off, &on).lockouts,
+        ["the firewall is turned on without ssh port 22"]
+    );
+    assert!(diff(&off, &base()).lockouts.is_empty());
+}
+
+#[test]
+fn new_listen_addresses_are_a_lockout() {
+    assert_eq!(
+        lockouts(&[(
+            "services.openssh.listenAddresses",
+            json!([{"addr": "10.0.0.1", "port": null}])
+        )]),
+        ["sshd listens on other addresses"]
+    );
+}
+
+#[test]
+fn removing_the_last_key_of_the_login_user_is_a_lockout() {
+    let none = json!({});
+    assert_eq!(
+        lockouts(&[("users.users", none)]),
+        ["the last authorised key of root is removed"]
+    );
+    // A key file left behind may hold one.
+    assert!(lockouts(&[("users.users", json!({"root": {"keys": [], "keyFiles": 1}}))]).is_empty());
+    // Another user's key is not the login user's.
+    let other = json!({"root": {"keys": [KEY]}, "ann": {"keys": [KEY]}});
+    let d = diff(&with(&[("users.users", other)]), &base());
+    assert!(d.lockouts.is_empty(), "{d:?}");
+    assert_eq!(d.changes[0].option, "users.users.ann");
+}
+
+#[test]
+fn password_login_off_with_no_key_is_a_lockout() {
+    let no_keys = ("users.users", json!({}));
+    let off = (
+        "services.openssh.settings",
+        json!({"PasswordAuthentication": false, "PermitRootLogin": "yes"}),
+    );
+    let old = with(std::slice::from_ref(&no_keys));
+    let new = with(&[no_keys, off.clone()]);
+    assert_eq!(
+        diff(&old, &new).lockouts,
+        ["password login is turned off and root has no authorised key"]
+    );
+    // With a key it is only shown.
+    assert!(lockouts(&[off]).is_empty());
+}
+
+#[test]
+fn refusing_the_login_user_is_a_lockout() {
+    let settings = |v: Value| [("services.openssh.settings", v)];
+    assert_eq!(
+        lockouts(&settings(
+            json!({"PasswordAuthentication": true, "PermitRootLogin": "no"})
+        )),
+        ["root may no longer log in (PermitRootLogin no)"]
+    );
+    assert!(
+        lockouts(&settings(
+            json!({"PasswordAuthentication": true, "PermitRootLogin": "prohibit-password"})
+        ))
+        .is_empty()
+    );
+    assert_eq!(
+        lockouts(&settings(
+            json!({"PermitRootLogin": "yes", "PasswordAuthentication": true, "AllowUsers": ["ann"]})
+        )),
+        ["AllowUsers or DenyUsers now shuts out root"]
+    );
+    assert_eq!(
+        lockouts(&settings(
+            json!({"PermitRootLogin": "yes", "PasswordAuthentication": true, "AllowGroups": ["wheel"]})
+        )),
+        ["AllowGroups changes who may log in"]
+    );
+}
+
+#[test]
+fn a_changed_interface_or_gateway_is_a_lockout_and_a_name_server_is_not() {
+    assert_eq!(
+        lockouts(&[("networking.interfaces", json!({"eth1": {"useDHCP": true}}))]),
+        ["the network changes: networking.interfaces"]
+    );
+    assert_eq!(
+        lockouts(&[("networking.defaultGateway", json!({"address": "10.0.0.1"}))]),
+        ["the network changes: networking.defaultGateway"]
+    );
+    let d = diff(
+        &base(),
+        &with(&[("networking.nameservers", json!(["1.1.1.1"]))]),
+    );
+    assert!(d.lockouts.is_empty());
+    assert_eq!(d.changes[0].old, "[9.9.9.9]");
+    assert_eq!(d.changes[0].new, "[1.1.1.1]");
+    assert_eq!(
+        dialog_lines(State::Compared(&d))[0].text,
+        "1 access option changed (d shows them)"
+    );
+}
+
+#[test]
+fn losing_a_vpn_is_a_lockout() {
+    assert_eq!(
+        lockouts(&[("services.tailscale.enable", json!(false))]),
+        ["tailscale is turned off"]
+    );
+    assert_eq!(
+        lockouts(&[("networking.wireguard.interfaces", json!({}))]),
+        ["the VPN wg0 changes or goes away"]
+    );
+    let more = json!({"wg0": {"ips": ["10.0.0.2/24"]}, "wg1": {"ips": []}});
+    assert!(lockouts(&[("networking.wireguard.interfaces", more)]).is_empty());
+}
+
+#[test]
+fn changed_firewall_rules_are_a_lockout() {
+    assert_eq!(
+        lockouts(&[(
+            "networking.firewall.extraCommands",
+            json!("20 characters, sha256 abc")
+        )]),
+        ["hand-written firewall rules change: networking.firewall.extraCommands"]
+    );
+}
+
+#[test]
+fn an_option_that_failed_is_never_no_change_and_fires_no_rule() {
+    let mut new = base();
+    new["services.openssh.enable"] = json!({ "failed": true });
+    new["users.users"] = json!({ "failed": true });
+    let d = diff(&base(), &new);
+    assert_eq!(d.unreadable, ["services.openssh.enable", "users.users"]);
+    assert!(d.lockouts.is_empty(), "{d:?}");
+    let lines = dialog_lines(State::Compared(&d));
+    assert_eq!(
+        lines[0].text,
+        "cannot compare services.openssh.enable, users.users: evaluating it failed"
+    );
+    assert!(
+        !view_lines(State::Compared(&d)).contains(&"no change in the compared options".to_owned())
+    );
+}
+
+#[test]
+fn an_option_that_does_not_exist_on_one_side_is_shown() {
+    let mut new = base();
+    new["services.tailscale.enable"] = json!({ "absent": true });
+    let d = diff(&base(), &new);
+    assert_eq!(d.changes[0].new, "not defined");
+    assert_eq!(d.lockouts, ["tailscale is turned off"]);
+}
+
+#[test]
+fn cannot_and_checking_are_plain_lines_and_never_a_lockout() {
+    for state in [State::Checking, State::Cannot("why")] {
+        assert!(!is_lockout(state));
+        let lines = dialog_lines(state);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].lockout);
+    }
+}
+
+#[test]
+fn a_key_is_its_type_comment_and_fingerprint() {
+    let shown = describe_key(KEY);
+    assert!(
+        shown.starts_with("ssh-ed25519 me@laptop SHA256:"),
+        "{shown}"
+    );
+    assert!(!shown.contains("AAAAC3"), "{shown}");
+    let restricted = describe_key(&format!("command=\"secret-thing\" {KEY}"));
+    assert!(restricted.contains("(restricted)"), "{restricted}");
+    assert!(!restricted.contains("secret-thing"), "{restricted}");
+}
+
+#[test]
+fn a_private_key_pasted_where_a_key_belongs_is_not_shown() {
+    let private = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n";
+    let users = json!({"root": {"keys": [private]}});
+    let d = diff(&base(), &with(&[("users.users", users)]));
+    let text = format!("{d:?} {:?}", view_lines(State::Compared(&d)));
+    assert!(!text.contains("b3Blbn"), "{text}");
+    assert!(!text.contains("PRIVATE"), "{text}");
+    assert!(text.contains("unrecognised key entry"), "{text}");
+}
+
+#[test]
+fn hostile_values_are_sanitised_and_bounded() {
+    let hostile = format!("\u{1b}[2J\n{}\u{202e}", "x".repeat(10_000));
+    let d = diff(
+        &base(),
+        &with(&[
+            ("networking.nameservers", json!([hostile])),
+            (
+                "networking.interfaces",
+                json!({ hostile: {"useDHCP": true} }),
+            ),
+        ]),
+    );
+    for c in &d.changes {
+        for text in [&c.option, &c.old, &c.new] {
+            assert!(text.chars().count() <= 160, "{}", text.len());
+            assert!(!text.contains(['\u{1b}', '\n', '\u{202e}']), "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_change_past_the_shown_length_is_still_a_change() {
+    let long = "x".repeat(500);
+    let old = with(&[("networking.nameservers", json!([format!("{long}a")]))]);
+    let new = with(&[("networking.nameservers", json!([format!("{long}b")]))]);
+    assert_eq!(diff(&old, &new).changes.len(), 1);
+}
+
+#[test]
+fn an_answer_of_another_shape_is_refused_without_quoting_it() {
+    for text in ["", "null", "{}", "[1]", "secret"] {
+        let why = parse_config(text).unwrap_err();
+        assert!(!why.contains("secret"));
+    }
+}
+
+#[test]
+fn the_nix_function_names_every_option_and_nothing_secret() {
+    let apply = nix_apply();
+    for (name, _) in OPTIONS {
+        assert!(apply.contains(&format!("\"{name}\" = get")), "{name}");
+    }
+    for secret in [
+        "privateKey",
+        "password",
+        "presharedKey",
+        "File\"",
+        "hashedPassword",
+    ] {
+        assert!(!apply.contains(secret), "{secret}");
+    }
+}

@@ -276,6 +276,7 @@ fn the_plan_is_one_question_listing_the_order_the_parallelism_and_what_is_skippe
             declared: ["cerberus".to_owned()].into(),
             saved: SavedFreezes::default(),
         },
+        access_check: false,
         public_machines: ["alfrost".to_owned()].into(),
         ..config_with(draining(), 2)
     });

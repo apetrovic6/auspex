@@ -6,7 +6,7 @@
 ││  linux  6.12.38 → 6.12.41                              ││
 ││  systemd  256.10 → 257.2                               ││
 ││  firefox  133.0 → 134.0 (+ unwrapped)                  ││
-│└ 1–6/23 q/esc close ────────────────────────────────────┘│
+│└ 1–6/25 q/esc close ────────────────────────────────────┘│
 └──────────────────────────────────────────────────────────┘
 fleet demo:omnissiah
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok ? help

@@ -135,6 +135,7 @@ pub fn core_config(settings: &Settings, flake: String) -> Config {
         // Clamped to the TUI where the run is built: a headless run never acts.
         allow_act: true,
         local_system: auspex_effects::clan::current_system(),
+        access_check: true,
         public_machines: settings
             .machines
             .iter()

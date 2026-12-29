@@ -57,6 +57,7 @@
 //! settles even if an adapter task never answers. Headless worst case: `settle + diff`, then the shell's own
 //! wait for the cached counts of files, ended by [`Event::FilesDeadlinePassed`].
 
+mod access;
 mod act;
 mod files;
 mod freeze;
@@ -70,6 +71,7 @@ mod vars;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use auspex_domain::access::AccessConfig;
 use auspex_domain::alerts::{Assigned, assign};
 use auspex_domain::behind::{BehindUnknown, DeployedCommit};
 use auspex_domain::ci::{FleetCi, Plan, plan};
@@ -170,6 +172,17 @@ pub enum Event {
         /// The refresh the deadline was started for.
         generation: Generation,
     },
+    /// [`crate::effects::AccessRequest`] answered: the option diff of one machine.
+    AccessAnswered {
+        /// The request.
+        id: RequestId,
+        /// Both sides, or why they cannot be compared.
+        answer: Result<(AccessConfig, AccessConfig), String>,
+    },
+    /// The diff view (`d`) was opened on the selected machine: the option diff is asked for.
+    AccessViewOpened,
+    /// The diff view was closed.
+    AccessViewClosed,
     /// The shell's preview query `id` now holds a preview slot, so its `timeouts.diff` clock
     /// has started. A query that never gets here before [`Event::PreviewDeadlinePassed`] is
     /// failed as having had no slot, not as having timed out. Ignored when stale.
@@ -750,6 +763,8 @@ pub struct Model {
     /// Which machines answered, for the "unreachable" notification (`app/notify.rs`). Kept
     /// across refreshes.
     watch: notify::State,
+    /// The option diff: what was asked and what is kept of it (`app/access.rs`).
+    access: access::Store,
 }
 
 impl Model {
@@ -946,19 +961,20 @@ impl App for Auspex {
         #[cfg(feature = "fault-injection")]
         crate::fault::check(model.config.as_ref().map(|c| c.flake.as_str()));
         let command = route(event, model);
-        // After every event, as these depend on all of the state and not on one answer. The
-        // vars tab gives way to whoever holds `clan`; its cancel goes out ahead of what the
-        // event asked for.
-        let mut commands = vars::yield_clan(model);
+        // After every event, as these depend on all of the state and not on one answer. A
+        // comparison nobody is looking at any more is cancelled, and the vars tab gives way to
+        // whoever holds `clan`; those cancels go out ahead of what the event asked for.
+        let mut commands = access::reap(model);
+        commands.extend(vars::yield_clan(model));
         // Whether to ask for, or give up, a count of the commits touching a machine's files.
-        let mut after = files::schedule(model);
+        let mut later = files::schedule(model);
         // And any event may be the one that settles the refresh.
-        after.extend(notify::after(model));
-        if commands.is_empty() && after.is_empty() {
+        later.extend(notify::after(model));
+        if commands.is_empty() && later.is_empty() {
             return command;
         }
         commands.push(command);
-        commands.extend(after);
+        commands.extend(later);
         Command::all(commands)
     }
 
@@ -1077,6 +1093,7 @@ impl App for Auspex {
             history: history::view(model),
             vars: vars::view(model),
             inspector: inspect::view(model),
+            access: access::view(model),
             quit: model.view.quit,
             mode,
             action,
@@ -1303,9 +1320,173 @@ fn view_freeze(model: &Model) -> FreezeView {
     }
 }
 
+/// Where each event goes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per event, in the order the events are declared; split, it stops reading as the routing table"
+)]
+fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
+    match event {
+        Event::Start(config) => {
+            model.freeze = freeze::Freezes::new(&config.freeze);
+            model.config = Some(config);
+            refresh(model)
+        }
+        Event::Refresh if matches!(model.lock_wait, Some(roll::LockWait::Reboot { .. })) => {
+            model.notice("a reboot is starting: refresh when it has started")
+        }
+        Event::Refresh if model.roll_active() || model.lock_wait.is_some() => {
+            model.notice("an update of all machines is running: refresh when it has ended")
+        }
+        Event::Refresh if model.config.is_some() => refresh(model),
+        Event::Refresh => Command::done(),
+        Event::DeadlinePassed { generation } => deadline(model, generation),
+        Event::PreviewDeadlinePassed { generation } => preview_deadline(model, generation),
+        Event::PreviewStarted { generation, id } => preview_started(model, generation, id),
+        Event::InventoryAnswered {
+            generation,
+            id,
+            answer,
+        } => match model.accept(generation, id, |p| *p == Pending::Inventory) {
+            Some(_) => inventory_answered(model, answer),
+            None => Command::done(),
+        },
+        Event::ProbeAnswered {
+            generation,
+            id,
+            outcome,
+        } => match model.accept(generation, id, |p| matches!(p, Pending::Probe(_))) {
+            Some(Pending::Probe(name)) => probe_answered(model, &name, outcome),
+            // The baseline probe of a machine of an update of all is not in `outstanding`.
+            _ => roll::probed(model, id, &outcome).unwrap_or_else(Command::done),
+        },
+        Event::EvalAnswered {
+            generation,
+            id,
+            answer,
+        } => eval_answered(model, generation, id, answer),
+        Event::PrometheusAnswered {
+            generation,
+            id,
+            answer,
+        } => prometheus_answered(model, generation, id, answer),
+        Event::AlertsAnswered {
+            generation,
+            id,
+            answer,
+        } => alerts_answered(model, generation, id, answer),
+        Event::ForgeHeadAnswered {
+            generation,
+            id,
+            answer,
+        } => forge_head_answered(model, generation, id, answer),
+        Event::BehindAnswered {
+            generation,
+            id,
+            answer,
+        } => behind_answered(model, generation, id, answer),
+        Event::ForgeStatusAnswered {
+            generation,
+            id,
+            answer,
+        } => forge_status_answered(model, generation, id, answer),
+        Event::RunnersAnswered {
+            generation,
+            id,
+            answer,
+        } => runners_answered(model, generation, id, answer),
+        Event::CacheAnswered {
+            generation,
+            id,
+            cache,
+        } => match model.accept(generation, id, |p| matches!(p, Pending::Cache(_))) {
+            Some(Pending::Cache(name)) => {
+                if let Some(row) = model.row_mut(&name) {
+                    // `Pending` or `NotApplicable` from the shell is not an answer; read
+                    // either as a failed lookup so the row cannot wait forever.
+                    row.cache = match cache {
+                        NarCache::Pending | NarCache::NotApplicable => NarCache::Failed,
+                        answered => answered,
+                    };
+                }
+                Command::all([ask_closures(model, &name), render()])
+            }
+            _ => Command::done(),
+        },
+        Event::DeployedClosureAnswered {
+            generation,
+            id,
+            answer,
+        } => closure_event(model, generation, id, Side::Deployed, answer),
+        Event::PendingClosureAnswered {
+            generation,
+            id,
+            answer,
+        } => closure_event(model, generation, id, Side::Pending, answer),
+        Event::AddressesResolved {
+            generation,
+            id,
+            addresses,
+        } => match model.accept(generation, id, |p| matches!(p, Pending::Resolve(_))) {
+            Some(Pending::Resolve(asked)) => {
+                for (name, ips) in addresses {
+                    if asked.contains(&name) {
+                        model.addresses.insert(name, ips);
+                    }
+                }
+                render()
+            }
+            _ => Command::done(),
+        },
+        event @ (Event::Quit
+        | Event::Terminate
+        | Event::ToggleAct
+        | Event::UpdateSelected
+        | Event::RebootSelected
+        | Event::UpdateAll
+        | Event::KubeAnswered { .. }
+        | Event::AwaitAnswered { .. }
+        | Event::TreeChecked { .. }
+        | Event::FleetLockAnswered { .. }
+        | Event::BuildSelected
+        | Event::ShellSelected
+        | Event::ConfirmAnswer(_)
+        | Event::ConfirmChar(_)
+        | Event::ConfirmBackspace
+        | Event::ConfirmSubmit
+        | Event::PreflightAnswered { .. }
+        | Event::ShellEnded { .. }
+        | Event::ActionEnded { .. }) => act::event(model, event),
+        Event::Journal => journal::press(model),
+        Event::AccessAnswered { id, answer } => access::answered(model, id, answer),
+        Event::AccessViewOpened => access::open_view(model),
+        Event::AccessViewClosed => access::close_view(model),
+        Event::JournalClose => {
+            let mut commands = journal::close_commands(model);
+            commands.push(render());
+            Command::all(commands)
+        }
+        Event::JournalAnswered {
+            generation,
+            id,
+            answer,
+        } => journal::answered(model, generation, id, answer),
+        Event::ToggleFreeze => freeze::toggle(model),
+        Event::FreezeSaved { id, answer } => freeze::saved(model, id, answer),
+        Event::FreezesLoaded { id, answer } => freeze::loaded(model, id, answer),
+        view_event => {
+            view_update(model, view_event);
+            let mut commands = journal::follow_selection(model);
+            commands.push(render());
+            Command::all(commands)
+        }
+    }
+}
+
 /// Starts a new generation: cancel, reset, ask for the list and nothing else.
 fn refresh(model: &mut Model) -> Command<Effect, Event> {
     let mut commands = model.cancel_all();
+    commands.extend(access::refresh(model));
     model.generation = Generation(model.generation.0 + 1);
     model.inventory = Inventory::Pending;
     // The rows go: a row from the last generation would show a status nobody is checking.
@@ -2287,6 +2468,9 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::Vars
         | Event::VarsClose
         | Event::Inspect(_)
+        | Event::AccessAnswered { .. }
+        | Event::AccessViewOpened
+        | Event::AccessViewClosed
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll

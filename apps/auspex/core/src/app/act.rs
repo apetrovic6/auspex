@@ -50,6 +50,7 @@
 //!
 //! [`ViewModel::quit`]: crate::ViewModel::quit
 
+use auspex_domain::access::Notice;
 use auspex_domain::eval::EvalOutcome;
 use auspex_domain::fleet::{MachineClass, is_plain_name, shared_ips};
 use auspex_domain::observe::{ProbeOutcome, StorePath};
@@ -65,7 +66,9 @@ use crate::effects::{
     EvalRequest, FleetUnlockRequest, PreflightAnswer, PreflightRequest, ProbeRequest, RequestId,
     ShellEnd, ShellRequest,
 };
-use crate::view::{ActionStatus, ActionView, ConfirmKind, ConfirmView, Mode, TypedView};
+use crate::view::{
+    AccessLine, ActionStatus, ActionView, ConfirmKind, ConfirmView, Mode, TypedView,
+};
 
 /// The notice of an action key pressed in observe mode.
 pub const ACT_MODE_OFF: &str = "act mode is off (A)";
@@ -105,6 +108,11 @@ pub(super) enum Confirm {
         /// What has been typed, when the machine is one whose name has to be typed. Only for
         /// a review with no refusals: there is nothing to confirm otherwise.
         typed: Option<Typed>,
+        /// The option diff's lines as the dialog shows them.
+        access: Vec<Notice>,
+        /// The operator has been told that the option diff is still out, so the next
+        /// confirmation goes ahead without it.
+        early: bool,
     },
     /// Reboot `machine`. `review` is what was decided when the dialog opened (shown); it is
     /// decided again at the Enter. `typed` is absent only for a refusal.
@@ -268,7 +276,29 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
             )
         }
     };
+    let access = match confirm {
+        Confirm::Update {
+            machine,
+            review,
+            access,
+            ..
+        } if review.refusals.is_empty() => {
+            let public = model
+                .config
+                .as_ref()
+                .is_some_and(|c| c.public_machines.contains(machine));
+            access
+                .iter()
+                .map(|n| AccessLine {
+                    text: n.text.clone(),
+                    alarm: n.lockout && public,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     ConfirmView {
+        access,
         kind,
         question: question(model, confirm),
         serial: model.confirm_serial,
@@ -311,9 +341,17 @@ fn question(model: &Model, confirm: &Confirm) -> String {
             if !review.refusals.is_empty() {
                 format!("{machine} will not be updated.")
             } else if typed.is_some() {
+                let why = if model
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| c.public_machines.contains(machine))
+                {
+                    "it is marked public"
+                } else {
+                    "it could lock you out"
+                };
                 format!(
-                    "update {machine} to {to}? it is marked public: type {machine}, then \
-                     Enter. Esc cancels"
+                    "update {machine} to {to}? {why}: type {machine}, then Enter. Esc cancels"
                 )
             } else {
                 format!("update {machine} to {to}? y/N")
@@ -670,6 +708,7 @@ pub(super) fn review(model: &Model, machine: &str, answer: &PreflightAnswer) -> 
             resolution_timed_out: resolution_timed_out(model),
         },
         public,
+        lockout: super::access::lockout(model, machine),
     })
 }
 
@@ -876,6 +915,14 @@ fn preflight_answered(
     }
     let review = review(model, &machine, &answer);
     let typed = (review.refusals.is_empty() && review.typed_confirmation).then(Typed::default);
+    // The option diff is asked for as the dialog opens, and shown as being checked until it
+    // answers.
+    let asked = review
+        .refusals
+        .is_empty()
+        .then(|| super::access::request(model, &machine))
+        .flatten();
+    let access = super::access::notice(model, &machine);
     // A new question (the dialog proper): a shell must draw it before a key counts for it, so
     // a key typed while the checks ran can neither confirm nor cancel what it never saw.
     model.ask(Confirm::Update {
@@ -885,8 +932,48 @@ fn preflight_answered(
         answer: Box::new(answer),
         review,
         typed,
+        access,
+        early: false,
     });
-    render()
+    Command::all(asked.into_iter().chain([render()]))
+}
+
+/// The option diff of `machine` answered: an open dialog about it is asked again, as a new
+/// question, when that changes what it says or what it asks for.
+pub(super) fn access_arrived(model: &mut Model, machine: &str) {
+    let Some(Confirm::Update {
+        machine: asked,
+        to,
+        path,
+        answer,
+        review: shown,
+        typed,
+        access: lines,
+        early,
+    }) = model.confirm.clone()
+    else {
+        return;
+    };
+    if asked != machine || !shown.refusals.is_empty() {
+        return;
+    }
+    let now = review(model, machine, &answer);
+    let access = super::access::notice(model, machine);
+    if access == lines && now == shown {
+        return;
+    }
+    let typed =
+        (now.refusals.is_empty() && now.typed_confirmation).then(|| typed.unwrap_or_default());
+    model.ask(Confirm::Update {
+        machine: asked,
+        to,
+        path,
+        answer,
+        review: now,
+        typed,
+        access,
+        early,
+    });
 }
 
 /// The request to run `kind` on `machine` as request `id`, writing into Log tab run `log` (an
@@ -1010,6 +1097,8 @@ fn confirm_update(model: &mut Model, asked: Asked, stage: Stage) -> Command<Effe
         answer,
         review: shown,
         typed_given,
+        access: lines,
+        early,
     } = asked;
     if !model.act {
         return model.notice(ACT_MODE_OFF);
@@ -1047,17 +1136,27 @@ fn confirm_update(model: &mut Model, asked: Asked, stage: Stage) -> Command<Effe
     // dialog they saw. If the rules now say something else, they are asked again about that.
     // The typed name may have become required (a reconfigured `public`, or the AUS-22 hook
     // reading the pending system), and a check may have turned up something new to read.
+    // A confirmation before the option diff has answered is not taken at once: it is said,
+    // and the next one goes ahead without the diff.
+    let unknown = super::access::unknown_yet(model, &machine);
+    let access = super::access::notice(model, &machine);
     let again = if now.typed_confirmation && !typed_given {
         Some(format!(
             "{machine} now has to be confirmed by typing its name"
         ))
-    } else if now.warnings != shown.warnings {
+    } else if unknown && !early {
+        Some(
+            "the access options are still being compared: confirm again to update without them"
+                .to_owned(),
+        )
+    } else if now.warnings != shown.warnings || access != lines {
         Some("what the checks found changed; asking again".to_owned())
     } else {
         None
     };
     if let Some(note) = again {
         let typed = (now.refusals.is_empty() && now.typed_confirmation).then(Typed::default);
+        let asked = super::access::request(model, &machine);
         model.ask(Confirm::Update {
             machine,
             to,
@@ -1065,8 +1164,11 @@ fn confirm_update(model: &mut Model, asked: Asked, stage: Stage) -> Command<Effe
             answer,
             review: now,
             typed,
+            access,
+            early: unknown,
         });
-        return model.notice(note);
+        let said = model.notice(note);
+        return Command::all(asked.into_iter().chain([said]));
     }
     if stage == Stage::FreezesRead {
         // The last rule: one auspex updates a fleet at a time. The update is launched when the lock
@@ -1085,6 +1187,8 @@ fn confirm_update(model: &mut Model, asked: Asked, stage: Stage) -> Command<Effe
             answer,
             review: shown,
             typed_given,
+            access: lines,
+            early,
         },
     )
 }
@@ -1108,6 +1212,10 @@ pub(super) struct Asked {
     /// The operator typed the machine's name (so the typed confirmation, if required now, is
     /// satisfied).
     typed_given: bool,
+    /// The option diff's lines the dialog showed, and whether it was confirmed once while
+    /// they were still out.
+    access: Vec<Notice>,
+    early: bool,
 }
 
 /// `s` on the selected machine: the operator's own ssh session, with the terminal.
@@ -1228,6 +1336,8 @@ pub(super) fn answer(model: &mut Model, yes: bool) -> Command<Effect, Event> {
             path,
             answer,
             review,
+            access,
+            early,
             ..
         } => confirm_update(
             model,
@@ -1237,6 +1347,8 @@ pub(super) fn answer(model: &mut Model, yes: bool) -> Command<Effect, Event> {
                 path,
                 answer,
                 review,
+                access,
+                early,
                 typed_given: false,
             },
             Stage::Confirmed,
@@ -1312,6 +1424,8 @@ pub(super) fn typed_submit(model: &mut Model) -> Command<Effect, Event> {
         answer,
         review,
         typed: Some(typed),
+        access,
+        early,
     }) = &mut model.confirm
     else {
         return Command::done();
@@ -1327,6 +1441,8 @@ pub(super) fn typed_submit(model: &mut Model) -> Command<Effect, Event> {
         answer: answer.clone(),
         review: review.clone(),
         typed_given: true,
+        access: access.clone(),
+        early: *early,
     };
     model.confirm = None;
     confirm_update(model, asked, Stage::Confirmed)

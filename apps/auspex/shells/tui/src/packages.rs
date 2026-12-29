@@ -28,6 +28,8 @@ pub enum Kind {
     Heading,
     /// One package.
     Item,
+    /// A lockout-class change on a public machine.
+    Alarm,
     /// Something to read, not a package: a state, or a note about what is cut.
     Note,
 }

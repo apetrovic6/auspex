@@ -25,14 +25,11 @@
 //! machine (a wildcard DNS record once put the wrong closure on the main server), and "I could
 //! not tell which machine this is" is exactly that risk.
 //!
-//! # What is deliberately not here
+//! # The option diff
 //!
-//! The plan also asks for typed confirmation when the update's *option diff* touches openssh,
-//! the firewall or networking. That needs a diff of NixOS options between the deployed and the
-//! pending system, which does not exist yet (AUS-22). [`option_diff_touches_network`] is the
-//! named place it will be decided; it says `false` today, and [`typed_confirmation_required`]
-//! already calls it, so the day it says something else nothing else changes. It is not an
-//! approximation: a guess from package names would be a rule that looks like it works.
+//! An update whose option diff holds a lockout-class change ([`crate::access`]) asks for the
+//! machine's name too ([`typed_confirmation_required`]). It can only add that requirement:
+//! "cannot compare" leaves the confirmation as the other rules have it.
 
 use std::collections::BTreeSet;
 
@@ -584,25 +581,13 @@ pub fn format_bytes(n: u64) -> String {
     }
 }
 
-/// Whether the update's option diff touches openssh, the firewall or networking, which the
-/// plan makes a reason for typed confirmation.
-///
-/// **Not implemented**: it needs a diff of NixOS options between the deployed system and the
-/// pending one (AUS-22), and nothing here may pretend otherwise. Always `false`, and
-/// [`typed_confirmation_required`] consults it, so this is the one place to change.
-#[must_use]
-pub const fn option_diff_touches_network() -> bool {
-    false
-}
-
 /// Whether the confirmation asks for the machine's name instead of `y`.
 ///
-/// That is so for a machine marked
-/// public (`machines.<m>.public = true`), or an update whose option diff touches openssh, the
-/// firewall or networking ([`option_diff_touches_network`]).
+/// That is so for a machine marked public (`machines.<m>.public = true`), or an update with a
+/// lockout-class change to openssh, the firewall or networking ([`crate::access::is_lockout`]).
 #[must_use]
-pub const fn typed_confirmation_required(public: bool) -> bool {
-    public || option_diff_touches_network()
+pub const fn typed_confirmation_required(public: bool, lockout: bool) -> bool {
+    public || lockout
 }
 
 /// What the duplicate-address rule knows about the machine.
@@ -627,6 +612,10 @@ pub struct Addresses<'a> {
 
 /// Everything the rules need, gathered by the core.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts, not a state"
+)]
 pub struct Facts<'a> {
     /// The machine being updated.
     pub machine: &'a str,
@@ -649,6 +638,8 @@ pub struct Facts<'a> {
     pub addresses: Addresses<'a>,
     /// `machines.<m>.public`.
     pub public: bool,
+    /// The option diff, as far as it is known, holds a lockout-class change.
+    pub lockout: bool,
 }
 
 /// What the checks decided.
@@ -666,7 +657,7 @@ pub struct Preflight {
 #[must_use]
 pub fn preflight(facts: &Facts<'_>) -> Preflight {
     let mut out = Preflight {
-        typed_confirmation: typed_confirmation_required(facts.public),
+        typed_confirmation: typed_confirmation_required(facts.public, facts.lockout),
         ..Preflight::default()
     };
     tree_check(facts, &mut out);
@@ -1095,6 +1086,7 @@ mod tests {
             probe_timed_out: false,
             addresses: NO_ADDRESS_TROUBLE,
             public: false,
+            lockout: false,
         }
     }
 
@@ -1391,15 +1383,10 @@ mod tests {
     }
 
     #[test]
-    fn typed_confirmation_follows_public_and_the_option_diff_hook_says_no() {
-        assert!(typed_confirmation_required(true));
-        assert!(!typed_confirmation_required(false));
-        assert!(!option_diff_touches_network(), "AUS-22 is not implemented");
-        let t = tree(0, tracking(0));
-        let mut f = facts(&t, Ok(GIB), Some(10 * GIB));
-        assert!(!preflight(&f).typed_confirmation);
-        f.public = true;
-        assert!(preflight(&f).typed_confirmation);
+    fn typed_confirmation_follows_public_and_a_lockout() {
+        assert!(typed_confirmation_required(true, false));
+        assert!(typed_confirmation_required(false, true));
+        assert!(!typed_confirmation_required(false, false));
     }
 
     #[test]

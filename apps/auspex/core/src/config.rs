@@ -44,6 +44,9 @@ pub struct Config {
     /// evaluated system is another one: auspex never builds another system's derivations. Empty
     /// means unknown, which refuses every build.
     pub local_system: String,
+    /// Whether the option diff (ssh, firewall, network) is asked for, in the update dialog
+    /// and the diff view. The shell turns it on; a test of something else leaves it off.
+    pub access_check: bool,
     /// Machines marked public (`machines.<m>.public = true`): updating one asks the operator
     /// to type its name instead of `y`. A name the inventory does not list is ignored.
     pub public_machines: BTreeSet<String>,

@@ -65,7 +65,7 @@ use crux_core::Command;
 use crux_core::render::render;
 
 use super::act::{ACT_MODE_OFF, Confirm, article, check, not_yet, review};
-use super::{Event, Model, Pending};
+use super::{Event, Model, Pending, access};
 use crate::effects::{
     ActionEnd, ActionKind, ActionResult, AwaitAnswer, AwaitRequest, CancelRequest, Effect,
     EndResult, FleetLockRequest, FleetUnlockRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest,
@@ -360,6 +360,9 @@ pub(super) struct Planned {
     /// group: shown in the plan, one warning each. Not held to the plan at a machine's turn (the
     /// cluster does not change under it the way the repository does).
     ungrouped_nodes: Vec<(String, Option<String>)>,
+    /// Machines of the plan whose access options were not compared: only what `u` or `d`
+    /// already asked for is known, since `U` evaluates nothing for it.
+    uncompared: usize,
 }
 
 impl Planned {
@@ -436,6 +439,13 @@ impl Planned {
         }
         for w in &self.tree_warnings {
             lines.push(format!("warning: {w}"));
+        }
+        if self.uncompared > 0 {
+            lines.push(format!(
+                "warning: the access options of {} of these machines were not compared (U only \
+                 uses what u or d already asked for), so a lockout risk there is not known",
+                self.uncompared
+            ));
         }
         for (name, group) in &self.ungrouped_nodes {
             lines.push(group.as_ref().map_or_else(
@@ -519,6 +529,8 @@ pub(super) struct Draft {
     nodes: Option<Result<Vec<Node>, String>>,
     etcd: Option<Result<Vec<EtcdPod>, String>>,
     tree: Option<Result<TreeState, String>>,
+    /// Machines of the plan whose access options were not compared.
+    uncompared: usize,
 }
 
 impl Draft {
@@ -620,6 +632,7 @@ impl Draft {
             tree_warnings,
             tree: self.tree,
             ungrouped_nodes,
+            uncompared: self.uncompared,
         }
     }
 }
@@ -690,6 +703,15 @@ pub(super) fn request(model: &mut Model) -> Command<Effect, Event> {
             ));
         } else if let Err(why) = check(model, ActionKind::Update, name) {
             skipped.push((name.to_owned(), why));
+        } else if let lockouts @ [_, ..] = access::cached_lockouts(model, name).as_slice() {
+            // A lockout-class change is confirmed by name, which only `u` can ask for.
+            skipped.push((
+                name.to_owned(),
+                format!(
+                    "lockout risk: {}: update it with u, which asks for its name",
+                    lockouts.join("; ")
+                ),
+            ));
         } else {
             candidates.push(Candidate {
                 name,
@@ -705,8 +727,15 @@ pub(super) fn request(model: &mut Model) -> Command<Effect, Event> {
         }
         return model.notice(text);
     }
+    let uncompared = config.access_check.then(|| {
+        candidates
+            .iter()
+            .filter(|c| !access::is_compared(model, c.name))
+            .count()
+    });
     let plan = roll::plan(&candidates, &config.rolling.rules);
     let draft = Draft {
+        uncompared: uncompared.unwrap_or(0),
         plan,
         skipped,
         parallel: config.rolling.parallel.max(1),

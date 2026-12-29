@@ -133,11 +133,35 @@ decided again at the moment you confirm, so a refresh that happened while the di
 cannot let a refused update through; and if it changed the pending system, nothing is deployed
 and the checks run again for the new one.
 
-*Not yet:* the plan also asks for the typed name when the update's NixOS **option diff**
-touches openssh, the firewall or networking. That needs a diff of options between the deployed
-and the pending system, which does not exist (AUS-22). The decision is one function,
-`auspex_domain::preflight::option_diff_touches_network`, which says `false` today and is
-already consulted; it is not approximated from package names.
+### Could this update lock you out?
+
+For a NixOS machine auspex compares the option values that matter for getting back in,
+between the commit the machine runs and the fleet as it is now: `services.openssh`, the
+firewall and nftables, the interfaces, gateways and networkd, authorised keys and
+`users.mutableUsers`, tailscale and WireGuard. The list is one constant,
+`auspex_domain::access::OPTIONS`. It is an allow list: only the named fields leave nix, so no
+private, preshared or password value and no key file is read; hand-written firewall rules are
+a length and a digest, an authorised key is its type, comment and short fingerprint.
+
+The update dialog asks for the comparison as it opens and says `checking` until it is in. A
+**lockout-class** change (ssh off, the port you log in on or another sshd port closed, new
+listen addresses, your login user's last key removed, password login off with no key, the
+login user refused, the firewall turned on without the ssh port, a changed interface or
+gateway, a VPN removed, hand-written rules changed) is named in the dialog, red on a public
+machine, and makes the machine's name necessary where `y` was enough. It never makes anything
+easier. "Cannot compare" (a dirty or unknown deployed commit, one the local repository does
+not have, a failed evaluation, nix-darwin) is a warning, never "no change"; an option that
+throws is named and the rest are still compared. Confirming before the answer is in asks once
+more, and the next confirmation goes ahead without it. `d` shows every changed option under
+`access`. `U` evaluates nothing for this: it leaves a machine already found lockout-class to
+`u`, and says how many machines were not compared.
+
+It costs one `git rev-parse` and two `nix eval --json --offline` runs, under
+`timeouts.diff`, only when the dialog or `d` asks; answers are kept by machine, deployed
+commit and pending system until auspex exits. Nothing is fetched by git. `--json` does not
+carry it. Limits: the login user and port are the target's (else `root` and 22; `~/.ssh/config`
+is not read); firewall reachability is judged from the options, not from custom rules; a
+fleet that uses git submodules is evaluated at the deployed commit without them.
 
 The status bar names the running action and, at the end, how it ended. A deploy that fails at
 ssh says so, and what to change (`nixos-rebuild` strips `SSH_AUTH_SOCK`; an agent with many keys

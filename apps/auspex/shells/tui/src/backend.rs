@@ -10,13 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use auspex_core::effects::{
-    ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest, BehindRequest,
-    CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest, FilesRequest,
-    ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, GenerationsAnswer,
-    GenerationsRequest, InventoryAnswer, InventoryRequest, JournalAnswer, JournalRequest,
-    KubeAnswer, KubeOp, KubeReply, KubeRequest, PendingClosureRequest, PreflightAnswer,
-    PreflightRequest, ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
-    RunnersRequest, ShellRequest, TreeRequest, VarsAnswer, VarsRequest,
+    AccessRequest, ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest, BehindRequest, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest, FilesRequest, ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, GenerationsAnswer, GenerationsRequest, InventoryAnswer, InventoryRequest, JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest, PendingClosureRequest, PreflightAnswer, PreflightRequest, ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest, RunnersRequest, ShellRequest, TreeRequest, VarsAnswer, VarsRequest,
 };
 use auspex_domain::behind::{BehindAnswer, BehindUnknown};
 use auspex_domain::files::{FilesAnswer, FilesUnknown};
@@ -27,6 +21,7 @@ use auspex_domain::runners::{ForgeAnswer, Scope};
 use auspex_domain::status::NarCache;
 use auspex_domain::text::sanitized_tail;
 use auspex_domain::vars::join;
+use auspex_effects::access::{self, AccessAnswer, AccessParams};
 use auspex_effects::cache::{self, CacheParams, GitParams};
 use auspex_effects::clan::{self, ClanLine, ClanLocator, ClanRun, ResolveParams, RunParams};
 use auspex_effects::closure::{self, PendingParams};
@@ -353,6 +348,22 @@ impl Backend {
         match self {
             Self::Real(r) => r.vars(op, cancel).await,
             Self::Demo(d) => d.vars(op, cancel).await,
+        }
+    }
+
+    /// `Effect::Access`: the access options at the deployed commit and as the fleet is now.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn access(
+        &self,
+        op: &AccessRequest,
+        cancel: &CancellationToken,
+    ) -> Result<AccessAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.access(op, cancel).await,
+            Self::Demo(d) => d.access(op, cancel).await,
         }
     }
 
@@ -1319,6 +1330,28 @@ impl Real {
             timeout: Duration::from_secs(op.timeout_seconds),
         };
         closure::pending(&op.store_path, &params, cancel).await
+    }
+
+    /// `Effect::Access` with the real `git` and `nix`, under `op.timeout_seconds`.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired: the process group has been killed and reaped.
+    pub async fn access(
+        &self,
+        op: &AccessRequest,
+        cancel: &CancellationToken,
+    ) -> Result<AccessAnswer, Cancelled> {
+        let flake = match FlakeRef::new(&op.flake) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(self.fleet_error(&op.flake, &e.0))),
+        };
+        let params = AccessParams {
+            nix: &self.nix,
+            git: &self.git,
+            timeout: Duration::from_secs(op.timeout_seconds.max(1)),
+        };
+        access::access(&params, &flake, &op.machine, &op.commit, cancel).await
     }
 
     /// The fleet repository's state (one `git status`), bounded by `timeout`.

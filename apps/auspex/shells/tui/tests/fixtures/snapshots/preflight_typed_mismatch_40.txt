@@ -1,8 +1,10 @@
 ┌ machines (18) ───────────────────────┐
-│ ✓    alfrost         in sync         │
-│ ✓    callisto        in sync         │
 ┌ confirm ─────────────────────────────┐
 │fleet repository: HEAD 5e1f0c9a47b3   │
+│                                      │
+│warning: cannot compare the access    │
+│  options: it was deployed from a tree│
+│  with uncommitted changes            │
 │                                      │
 │update cypramundi to 8jx7iv6h         │
 │nixos-system-cypramundi-25.11.202611  │
@@ -16,8 +18,6 @@
 │Enter confirms the exact name; Esc    │
 │cancels                               │
 └──────────────────────────────────────┘
-│ !    vulcan          eval error      │
-│                                      │
 │                                      │
 └──────────────────────────────────────┘
 log: eval results stored in the cache: …

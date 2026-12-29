@@ -228,7 +228,7 @@ impl Input {
             }
             if self.diff_open {
                 self.diff_open = false;
-                return Vec::new();
+                return vec![Event::AccessViewClosed];
             }
             if self.runners_open {
                 self.runners_open = false;
@@ -397,7 +397,7 @@ impl Input {
             Action::Diff => {
                 self.diff_open = true;
                 self.diff_scroll = 0;
-                Vec::new()
+                vec![Event::AccessViewOpened]
             }
             Action::Runners => {
                 self.runners_open = true;
@@ -620,7 +620,10 @@ impl Input {
     /// rather than quitting auspex from under it.
     fn diff_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
         match action {
-            Action::Quit | Action::Diff => self.diff_open = false,
+            Action::Quit | Action::Diff => {
+                self.diff_open = false;
+                return vec![Event::AccessViewClosed];
+            }
             Action::Down => self.diff_scroll = self.diff_scroll.saturating_add(n),
             Action::Up => self.diff_scroll = self.diff_scroll.saturating_sub(n),
             Action::HalfPageDown => {

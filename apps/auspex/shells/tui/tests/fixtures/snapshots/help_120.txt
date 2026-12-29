@@ -11,7 +11,7 @@
 │ ↑◆   luna                 upda│N             previous match                          │                               │
 │ ✗⚠   mars                 unre│enter tab     machine detail (narrow)                 │                               │
 │ ✓    mechanicus-forge-wo… in s│L             log tab: action output (Tab: notes)     │te with HEAD                   │
-│ ✓    phobos               in s│d             package diff (q closes)                 │                               │
+│ ✓    phobos               in s│d             packages, access diff (q closes)        │                               │
 │ ↑◆   sol                  upda│R             CI runners tab (q closes)               │sed, 128.3 GiB free            │
 │ ✓⚠   terra                in s│J             failed unit's journal (again: next)     │                               │
 │ ✓    titan                in s│H             timeline and generations (q closes)     │eus)                           │
