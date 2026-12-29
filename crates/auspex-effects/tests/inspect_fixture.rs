@@ -38,6 +38,11 @@ const FLAKE: &str = r#"{
       "a.b" = 1;
       "\${abort \"pwned\"}" = 2;
       "q\"uote\\\n:q" = 3;
+      neighbour = let dbPassword = "NEIGHBOUR-SECRET"; r = { inherit dbPassword; }; in r.missing;
+      typed = builtins.length "HUNTER-typed";
+      multi = throw "first line\nHUNTER-second\nerror: HUNTER-third";
+      nested = builtins.addErrorContext "while doing \"HUNTER-ctx\"" (throw "inner \"HUNTER-q\" failed");
+      many = builtins.listToAttrs (builtins.genList (i: { name = "n${toString i}"; value = i; }) 2001);
     };
   };
 }
@@ -56,6 +61,10 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one repl, asked about every kind of value"
+)]
 async fn the_fixture_with_a_real_nix_repl() {
     for tool in ["nix", "git"] {
         if find_on_path(tool).is_none() {
@@ -152,6 +161,24 @@ async fn the_fixture_with_a_real_nix_repl() {
     let looped = ask(&["loop"], true).await.node.unwrap_err();
     assert!(looped.contains("infinite recursion"), "{looped}");
     assert_eq!(ask(&["password"], false).await.node, Ok(Value::Withheld));
+    // Nix prints values and source lines in errors: none of it gets through.
+    for (name, said) in [
+        ("neighbour", "attribute 'missing' missing"),
+        ("typed", "expected a list but found a string: …"),
+        ("multi", "the message is hidden"),
+        ("nested", "inner \"…\" failed"),
+    ] {
+        let why = ask(&[name], true).await.node.unwrap_err();
+        assert!(why.contains(said), "{name}: {why}");
+        assert!(
+            !why.contains("HUNTER") && !why.contains("NEIGHBOUR") && !why.contains('|'),
+            "{name}: {why}"
+        );
+    }
+    let Ok(Value::Set { total, names }) = ask(&["many"], true).await.node else {
+        panic!("not a set");
+    };
+    assert_eq!((total, names.len()), (2001, 2000));
     // Cut in the middle of a character: still an answer.
     let Ok(Value::Str { bytes, text }) = ask(&["long"], true).await.node else {
         panic!("not a string");

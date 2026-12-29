@@ -153,6 +153,8 @@ pub struct InspectorView {
     pub filter: String,
     /// The node being evaluated.
     pub evaluating: Option<String>,
+    /// Something to tell the operator about the tree.
+    pub notice: Option<String>,
     /// Nothing has been answered yet: the flake is still being loaded.
     pub loading: bool,
 }

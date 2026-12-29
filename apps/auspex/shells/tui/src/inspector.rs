@@ -1,7 +1,7 @@
 //! The config inspector (`i`) on screen: its keys and its drawing. What the tree holds and
 //! what a key does to it are the core's; this keeps only what is typed and scrolled here.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use auspex_core::{Event, InspectEvent, InspectorView};
 use auspex_domain::inspect::{Row, RowKind};
@@ -18,6 +18,9 @@ use crate::ui::{cut, spinner, wrap};
 
 /// The rows the value under the cursor gets, below the tree.
 const DETAIL_ROWS: usize = 4;
+
+/// After this long a running evaluation can be given up with `x`.
+const SLOW: Duration = Duration::from_secs(2);
 
 /// The shell's own state of the view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,6 +86,9 @@ impl Inspector {
             }
             KeyCode::Esc => return send(InspectEvent::Close),
             KeyCode::Char('v') if !key.ctrl => return send(InspectEvent::Reveal),
+            KeyCode::Char('x') if !key.ctrl && self.slow(Instant::now()) => {
+                return send(InspectEvent::GiveUp);
+            }
             _ => {}
         }
         let mut keys = std::mem::take(&mut self.pending);
@@ -117,6 +123,13 @@ impl Inspector {
         }
     }
 
+    /// Whether the node being evaluated has taken long enough to be given up.
+    fn slow(&self, now: Instant) -> bool {
+        self.since
+            .as_ref()
+            .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= SLOW)
+    }
+
     /// The view, over the whole of `area`.
     pub fn draw(
         &mut self,
@@ -128,17 +141,10 @@ impl Inspector {
         now: Instant,
     ) {
         frame.render_widget(Clear, area);
-        let title = format!(
-            " config: {} · {} ",
-            view.machine,
-            view.source.as_deref().unwrap_or("revision not known yet")
-        );
+        let title = title(view, usize::from(area.width.saturating_sub(2)));
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(Span::styled(
-                cut(&title, usize::from(area.width.saturating_sub(2))),
-                theme.style(Role::Title),
-            ))
+            .title(Span::styled(title, theme.style(Role::Title)))
             .border_style(theme.style(Role::Dim))
             .style(theme.base());
         let inner = block.inner(area);
@@ -193,7 +199,7 @@ impl Inspector {
                 };
                 row.detail
                     .iter()
-                    .flat_map(|l| wrap(l, width.max(1)))
+                    .flat_map(|l| wrap_indented(l, width.max(1)))
                     .map(|l| Line::from(Span::styled(l, theme.style(role))))
                     .collect()
             })
@@ -208,12 +214,7 @@ impl Inspector {
         let keys = if self.typing {
             format!("filter: {}_  (enter keep, esc clear)", self.filter)
         } else {
-            let filtered = if view.filter.is_empty() {
-                String::new()
-            } else {
-                format!("[{}] ", view.filter)
-            };
-            format!("{filtered}enter open  ← close  / filter  r again  v reveal  esc leave")
+            footer(&view.filter, width)
         };
         lines.push(Line::from(Span::styled(
             cut(&keys, width),
@@ -230,9 +231,13 @@ impl Inspector {
         now: Instant,
         width: usize,
     ) -> Line<'static> {
+        let notice = view.notice.as_deref();
         let Some(node) = &view.evaluating else {
             self.since = None;
-            return Line::default();
+            return Line::from(Span::styled(
+                cut(notice.unwrap_or_default(), width),
+                theme.style(Role::Warning),
+            ));
         };
         let since = match &self.since {
             Some((n, since)) if n == node => *since,
@@ -246,11 +251,13 @@ impl Inspector {
         } else {
             format!("evaluating {node}")
         };
-        let text = format!(
-            "{} {what} ({} s)",
-            spinner(ticks),
-            now.saturating_duration_since(since).as_secs()
-        );
+        let secs = now.saturating_duration_since(since).as_secs();
+        // Ahead of the name, which a narrow screen cuts.
+        let hint = if self.slow(now) { ", x gives up" } else { "" };
+        let mut text = format!("{} ({secs} s{hint}) {what}", spinner(ticks));
+        if let Some(notice) = notice {
+            text = format!("{notice} · {text}");
+        }
         Line::from(Span::styled(cut(&text, width), theme.style(Role::Warning)))
     }
 
@@ -258,6 +265,64 @@ impl Inspector {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+/// The title, the machine's name giving way before what is said about the revision.
+fn title(view: &InspectorView, width: usize) -> String {
+    let source = view.source.as_deref().unwrap_or("revision not known yet");
+    let full = format!(" config: {} · {source} ", view.machine);
+    if full.width() <= width {
+        return full;
+    }
+    let room = width.saturating_sub(source.width() + 5);
+    if room >= 2 {
+        format!(" {} · {source} ", cut(&view.machine, room))
+    } else {
+        cut(&format!(" {source} "), width)
+    }
+}
+
+/// The keys, as many as fit: `v` and `esc` are kept longest.
+fn footer(filter: &str, width: usize) -> String {
+    // Each with when it is dropped: the lowest first.
+    let mut keys = vec![
+        ("enter open", 3),
+        ("← close", 2),
+        ("/ filter", 1),
+        ("r again", 0),
+        ("v reveal", 4),
+        ("esc leave", 5),
+    ];
+    let mut filtered = if filter.is_empty() {
+        String::new()
+    } else {
+        format!("[{filter}] ")
+    };
+    loop {
+        let shown: Vec<&str> = keys.iter().map(|(k, _)| *k).collect();
+        let text = format!("{filtered}{}", shown.join("  "));
+        if text.width() <= width {
+            return text;
+        }
+        let Some(lowest) = keys.iter().map(|(_, p)| *p).min().filter(|p| *p < 4) else {
+            if filtered.is_empty() {
+                return cut(&text, width);
+            }
+            filtered.clear();
+            continue;
+        };
+        keys.retain(|(_, p)| *p != lowest);
+    }
+}
+
+/// [`wrap`], keeping a line's indentation, on the lines it runs on to as well.
+fn wrap_indented(line: &str, width: usize) -> Vec<String> {
+    let rest = line.trim_start_matches(' ');
+    let indent = (line.len() - rest.len()).min(width / 2);
+    wrap(rest, (width - indent).max(1))
+        .into_iter()
+        .map(|l| format!("{:indent$}{l}", ""))
+        .collect()
 }
 
 fn row_line(row: &Row, selected: bool, width: usize, theme: &Theme) -> Line<'static> {
@@ -291,5 +356,66 @@ fn row_line(row: &Row, selected: bool, width: usize, theme: &Theme) -> Line<'sta
         line.style(theme.style(Role::Selected))
     } else {
         line
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(inspector: &mut Inspector, c: char) -> Vec<Event> {
+        inspector.key(Key::plain(KeyCode::Char(c)), &Keymap::defaults())
+    }
+
+    /// What the core is asked, by name: its events are not comparable.
+    fn asked(inspector: &mut Inspector, c: char) -> String {
+        format!("{:?}", key(inspector, c))
+    }
+
+    #[test]
+    fn r_asks_again() {
+        assert_eq!(asked(&mut Inspector::default(), 'r'), "[Inspect(Again)]");
+    }
+
+    #[test]
+    fn x_gives_up_only_what_has_taken_a_while() {
+        let mut inspector = Inspector::default();
+        assert_eq!(asked(&mut inspector, 'x'), "[]");
+        inspector.since = Some(("c.a".to_owned(), Instant::now()));
+        assert_eq!(asked(&mut inspector, 'x'), "[]");
+        inspector.since = Instant::now()
+            .checked_sub(SLOW)
+            .map(|since| ("c.a".to_owned(), since));
+        assert_eq!(asked(&mut inspector, 'x'), "[Inspect(GiveUp)]");
+    }
+
+    #[test]
+    fn a_narrow_screen_keeps_v_esc_and_the_uncommitted_changes() {
+        let footer = footer("", 38);
+        assert!(footer.ends_with("v reveal  esc leave"), "{footer}");
+        assert!(footer.width() <= 38);
+        assert_eq!(super::footer("abc", 20), "v reveal  esc leave");
+        let view = InspectorView {
+            machine: "a-rather-long-machine".to_owned(),
+            attribute: String::new(),
+            source: Some("rev 9f3c2a1 + uncommitted changes".to_owned()),
+            tree: auspex_domain::inspect::Rows {
+                rows: Vec::new(),
+                cursor: 0,
+            },
+            selected: String::new(),
+            filter: String::new(),
+            evaluating: None,
+            notice: None,
+            loading: false,
+        };
+        let title = title(&view, 38);
+        assert!(title.contains("+ uncommitted changes"), "{title}");
+        assert!(title.width() <= 38, "{title}");
+    }
+
+    #[test]
+    fn wrapped_lines_keep_their_indentation() {
+        assert_eq!(wrap_indented("  aaa bbb", 6), ["  aaa", "  bbb"]);
     }
 }

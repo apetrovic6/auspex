@@ -120,6 +120,7 @@ pub async fn session(mut jobs: UnboundedReceiver<Job>, cancel: CancellationToken
         let answer = after(wait, &job.cancel).await.map(|()| Answer {
             source: Some("rev 9f3c2a1 + uncommitted changes".to_owned()),
             node: node(&job.machine, &job.path, job.reveal),
+            loaded: None,
         });
         loaded |= answer.is_ok();
         let _ = job.reply.send(answer);

@@ -34,6 +34,8 @@ pub enum InspectEvent {
     Reveal,
     /// `/`: the text to filter names by.
     Filter(String),
+    /// Stops waiting for the node being evaluated.
+    GiveUp,
     /// [`InspectRequest`] answered. Built by the core.
     Answered {
         id: RequestId,
@@ -68,9 +70,9 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
             open.pending = None;
             open.answered = true;
             if answer.source.is_some() {
-                open.source = answer.source;
+                open.source.clone_from(&answer.source);
             }
-            open.tree.answered(answer.node);
+            open.tree.receive(answer);
         }
         other => {
             if let Some(open) = &mut model.inspect {
@@ -84,11 +86,13 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
                     InspectEvent::Again => tree.again(),
                     InspectEvent::Reveal => tree.reveal(),
                     InspectEvent::Filter(text) => tree.set_filter(&text),
+                    InspectEvent::GiveUp => tree.give_up(),
                     InspectEvent::Open | InspectEvent::Close | InspectEvent::Answered { .. } => {}
                 }
             }
         }
     }
+    commands.extend(abandoned(model));
     commands.extend(ask(model));
     commands.push(render());
     Command::all(commands)
@@ -144,6 +148,13 @@ fn ask(model: &mut Model) -> Option<Command<Effect, Event>> {
     )
 }
 
+/// The request out for a node the tree no longer waits for is cancelled.
+fn abandoned(model: &mut Model) -> Option<Command<Effect, Event>> {
+    let open = model.inspect.as_mut().filter(|o| !o.tree.busy())?;
+    let id = open.pending.take()?;
+    Some(Command::notify_shell(CancelRequest { id }).into())
+}
+
 /// Closes the view: what is being evaluated is cancelled and the evaluator ended.
 fn close(model: &mut Model) -> Vec<Command<Effect, Event>> {
     let Some(open) = model.inspect.take() else {
@@ -177,6 +188,7 @@ pub(super) fn view(model: &Model) -> Option<InspectorView> {
         selected: open.tree.selected(),
         filter: open.tree.filter().to_owned(),
         evaluating: open.tree.evaluating(),
+        notice: open.tree.notice().map(str::to_owned),
         loading: !open.answered,
     })
 }

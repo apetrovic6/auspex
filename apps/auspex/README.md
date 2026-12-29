@@ -995,26 +995,39 @@ runs, and the status bar still says what that is doing.
 | up, down, page up/down, home, end (and your list keys) | move |
 | `/` | filter the names among what is loaded (Enter keeps the filter, Esc clears it) |
 | `r` | evaluate the node again |
+| `x` | give up an evaluation that has run for 2 s |
 | `v` | show a hidden value, or hide it again |
 | Esc, `q` | leave (`Ctrl-C` quits auspex) |
 
 Opening a node evaluates its children one at a time; nothing below them is touched until you open it.
+The children of the node you opened last go first, and a node you ask for with `r` or `v` before
+those. A slow one is given up with `x`, or by closing its parent; its row says so and `r` tries again.
+With a filter, a matching node still shows everything you open under it.
 A leaf shows its value, with the whole of it under the tree. An option that throws shows nix's error
 on its own row and the rest of the tree goes on. A derivation shows its name and is not opened, a
 function says so, and long strings (2000 bytes), lists (200 elements) and sets (2000 names) are cut,
 with the cut shown. Trees are opened to 64 levels.
 
-**Secrets.** A value whose name, or an enclosing name, looks like a password, secret, token, private
-key, preshared key or API key shows `hidden` and is not even read from the evaluator until you press
-`v` on it. That is by name only: a secret under an innocent name is shown like any value, on your own
+**Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
+token, private or preshared key (`psk`), API or access key, credential, cookie, or has `pass` as a
+word (`passFile`, `smtpPass`) shows `hidden` and is not even read from the evaluator until you press
+`v` on it. An error of such a node says only that it is hidden. That is by name only: a secret under an innocent name is shown like any value, on your own
 terminal. Values never reach the action log, any other log, `--json` or a notification, and auspex
 never reads a file the configuration points to (a path is shown as text).
+
+**Error texts.** nix itself may print a value in an error, or the source lines around it. auspex
+drops that on arrival, for every node: it keeps the message's first line and the `file:line` positions,
+and cuts source excerpts, traces, definition values, printed values and quoted text that is not an
+option path, a name or a file path. There is no switch for the raw text; run `nix eval` yourself to
+see it. A value a configuration writes bare into its own `throw` message is shown.
 
 **The evaluator** is one `nix repl` child per view, started by `i` and killed, with its process group,
 on leaving, on quit, and when a request passes `timeouts.eval` (300 s) or prints more than 1 MiB; the
 next request starts a new one. `eval.max_memory_mb` caps its heap (`GC_MAXIMUM_HEAP_SIZE`). The flake
 is loaded once when the view opens (the progress line says so, and it can take a minute on a real
-fleet), so after editing it, leave and open the view again: `r` re-evaluates the same snapshot. Like
+fleet), so after editing it, leave and open the view again: `r` re-evaluates the same snapshot. A new
+`nix repl` (after a timeout, a crash or `x`) loads the flake again; unless its revision or hash is the
+same, the tree is reloaded from the root, with what was open still open, and the view says so. Like
 any evaluation it can build what the configuration imports from derivations. `--demo` has a small
 made-up tree.
 

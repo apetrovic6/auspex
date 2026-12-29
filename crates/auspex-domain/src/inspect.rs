@@ -80,6 +80,17 @@ pub struct Answer {
     pub source: Option<String>,
     /// The node, or why it could not be evaluated.
     pub node: Result<Value, String>,
+    /// The evaluator that answered, when one did.
+    pub loaded: Option<Loaded>,
+}
+
+/// An evaluator and the flake it loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    /// Another number is another process.
+    pub repl: u32,
+    /// The locked revision, or the hash of a dirty tree. `None` when nix gave neither.
+    pub fingerprint: Option<String>,
 }
 
 impl Answer {
@@ -89,6 +100,7 @@ impl Answer {
         Self {
             source: None,
             node: Err(why.into()),
+            loaded: None,
         }
     }
 }
@@ -140,14 +152,34 @@ pub fn parse_answer(header: &str, payload: &str) -> Result<Value, String> {
     })
 }
 
+/// The words of a name: split at `_`, `-`, `.`, spaces and where camelCase starts a new one.
+fn words(name: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut lower = false;
+    for c in name.chars() {
+        let split = matches!(c, '_' | '-' | ' ' | '.') || (lower && c.is_uppercase());
+        lower = c.is_lowercase() || c.is_numeric();
+        if split {
+            out.push(String::new());
+        }
+        if !matches!(c, '_' | '-' | ' ' | '.')
+            && let Some(word) = out.last_mut()
+        {
+            word.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
 /// Whether a name looks like it holds a secret.
 #[must_use]
 pub fn looks_secret(name: &str) -> bool {
-    let plain: String = name
-        .chars()
-        .filter(|c| !matches!(c, '_' | '-' | ' ' | '.'))
-        .flat_map(char::to_lowercase)
-        .collect();
+    let words = words(name);
+    // `pass` only as a word of its own: `passthru`, `bypass` and `compass` are not secrets.
+    if words.iter().any(|w| w == "pass") {
+        return true;
+    }
+    let plain = words.concat();
     [
         "password",
         "passwd",
@@ -157,6 +189,10 @@ pub fn looks_secret(name: &str) -> bool {
         "privatekey",
         "presharedkey",
         "apikey",
+        "accesskey",
+        "credential",
+        "cookie",
+        "psk",
     ]
     .iter()
     .any(|w| plain.contains(w))
@@ -167,6 +203,35 @@ pub fn looks_secret(name: &str) -> bool {
 pub fn secret_path(path: &[Segment]) -> bool {
     path.iter()
         .any(|s| matches!(s, Segment::Attr(a) if looks_secret(a)))
+}
+
+/// What an error of a node kept back says, instead of what nix said.
+pub const HIDDEN_ERROR: &str =
+    "could not be evaluated (the text is hidden: it may hold the secret)";
+
+/// A line made safe for a terminal, its indentation kept.
+fn keep_indent(line: &str) -> String {
+    let rest = line.trim_start_matches([' ', '\t']);
+    let indent = line.len() - rest.len();
+    format!("{:indent$}{}", "", sanitize_line(rest))
+}
+
+/// A value's texts made safe, once, as it arrives.
+fn cleaned(value: Value) -> Value {
+    match value {
+        Value::Str { bytes, text } => Value::Str {
+            bytes,
+            text: text
+                .split('\n')
+                .map(keep_indent)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        },
+        Value::Scalar(t) => Value::Scalar(sanitize_line(&t)),
+        Value::Path(t) => Value::Path(sanitize_line(&t)),
+        Value::Derivation(t) => Value::Derivation(sanitize_line(&t)),
+        other => other,
+    }
 }
 
 /// A name as Nix would write it in a path: quoted when it is not a plain identifier.
@@ -216,6 +281,8 @@ enum State {
     Evaluating,
     Done(Value),
     Failed(String),
+    /// Cancelled by the operator while it ran.
+    GivenUp,
 }
 
 #[derive(Clone, Default)]
@@ -223,6 +290,8 @@ struct Node {
     state: State,
     open: bool,
     revealed: bool,
+    /// When the operator last opened it: a later one's children are evaluated first.
+    opened: u64,
     children: Vec<(Segment, Self)>,
 }
 
@@ -232,6 +301,19 @@ impl Node {
             .iter()
             .find(|(s, _)| s == segment)
             .map(|(_, n)| n)
+    }
+
+    /// Forgets every value, keeping what was open.
+    fn forget(&mut self) {
+        self.state = State::Unevaluated;
+        self.revealed = false;
+        if self.open {
+            for (_, child) in &mut self.children {
+                child.forget();
+            }
+        } else {
+            self.children.clear();
+        }
     }
 
     const fn has_children(&self) -> bool {
@@ -295,8 +377,22 @@ pub struct Tree {
     root: Node,
     cursor: Path,
     filter: String,
-    queue: VecDeque<Path>,
+    /// Asked for by hand: these go first.
+    asked: VecDeque<Path>,
+    /// The children of open nodes, a batch per node, the one opened last first.
+    queue: Vec<Batch>,
     current: Option<Path>,
+    /// How many times a node has been opened.
+    opens: u64,
+    /// The evaluator that answered last.
+    loaded: Option<Loaded>,
+    notice: Option<String>,
+}
+
+#[derive(Clone)]
+struct Batch {
+    opened: u64,
+    paths: VecDeque<Path>,
 }
 
 impl fmt::Debug for Tree {
@@ -310,6 +406,7 @@ struct Line<'a> {
     path: Path,
     node: &'a Node,
     note: Option<String>,
+    open: bool,
 }
 
 impl Tree {
@@ -325,8 +422,12 @@ impl Tree {
             },
             cursor: Vec::new(),
             filter: String::new(),
-            queue: VecDeque::from([Vec::new()]),
+            asked: VecDeque::from([Vec::new()]),
+            queue: Vec::new(),
             current: None,
+            opens: 0,
+            loaded: None,
+            notice: None,
         }
     }
 
@@ -349,7 +450,7 @@ impl Tree {
         if self.current.is_some() {
             return None;
         }
-        while let Some(path) = self.queue.pop_front() {
+        while let Some(path) = self.pop() {
             let secret = secret_path(&path);
             let Some(node) = self.node_mut(&path) else {
                 continue;
@@ -363,6 +464,67 @@ impl Tree {
             return Some((path, reveal));
         }
         None
+    }
+
+    fn pop(&mut self) -> Option<Path> {
+        if let Some(path) = self.asked.pop_front() {
+            return Some(path);
+        }
+        loop {
+            let batch = self.queue.first_mut()?;
+            if let Some(path) = batch.paths.pop_front() {
+                return Some(path);
+            }
+            self.queue.remove(0);
+        }
+    }
+
+    /// Takes `answer` for the node asked about. An evaluator other than the last one, with a
+    /// flake that is not certainly the same, reloads the tree from its root instead.
+    pub fn receive(&mut self, answer: Answer) {
+        if let Some(now) = answer.loaded {
+            let before = self.loaded.replace(now.clone());
+            if before.is_some_and(|before| {
+                before.repl != now.repl
+                    && (now.fingerprint.is_none() || now.fingerprint != before.fingerprint)
+            }) {
+                self.reload();
+                return;
+            }
+        }
+        self.answered(answer.node);
+    }
+
+    fn reload(&mut self) {
+        self.current = None;
+        self.queue.clear();
+        self.root.forget();
+        self.root.state = State::Queued;
+        self.asked = VecDeque::from([Vec::new()]);
+        self.notice = Some("the flake may have changed: reloaded from the root".to_owned());
+    }
+
+    /// Whether a node is being evaluated.
+    #[must_use]
+    pub const fn busy(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// Gives up the node being evaluated: its row says so, and `r` tries it again.
+    pub fn give_up(&mut self) {
+        let Some(path) = self.current.take() else {
+            return;
+        };
+        if let Some(node) = self.node_mut(&path) {
+            node.children = Vec::new();
+            node.state = State::GivenUp;
+        }
+    }
+
+    /// What the operator should be told about the tree.
+    #[must_use]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// What the evaluator found for the node [`Self::next_request`] named.
@@ -387,6 +549,7 @@ impl Tree {
                 return;
             }
             Ok(value) => {
+                let value = cleaned(value);
                 let segments: Vec<Segment> = match &value {
                     Value::Set { names, .. } => names.iter().cloned().map(Segment::Attr).collect(),
                     Value::List { total } => {
@@ -409,7 +572,21 @@ impl Tree {
             }
             Err(why) => {
                 node.children = Vec::new();
-                node.state = State::Failed(why);
+                if secret && !revealed {
+                    node.state = State::Failed(HIDDEN_ERROR.to_owned());
+                } else if secret && why == HIDDEN_ERROR {
+                    // Asked for while it was out without `v`: ask again.
+                    node.state = State::Failed(why);
+                    self.want_first(&path);
+                    return;
+                } else {
+                    let lines: Vec<String> = why
+                        .lines()
+                        .map(keep_indent)
+                        .filter(|l| !l.trim().is_empty())
+                        .collect();
+                    node.state = State::Failed(lines.join("\n"));
+                }
             }
         }
         if self.node(&path).is_some_and(|n| n.open) {
@@ -417,7 +594,8 @@ impl Tree {
         }
     }
 
-    /// Queues the children of an open node that have not been looked at.
+    /// Queues the children of an open node that have not been looked at, in their order,
+    /// ahead of those of nodes opened before it.
     fn want_children(&mut self, path: &[Segment]) {
         if path.len() >= MAX_DEPTH {
             return;
@@ -425,16 +603,37 @@ impl Tree {
         let Some(node) = self.node_mut(path) else {
             return;
         };
-        let mut wanted = Vec::new();
+        let opened = node.opened;
+        let mut wanted = VecDeque::new();
         for (segment, child) in &mut node.children {
-            if matches!(child.state, State::Unevaluated) {
+            if matches!(child.state, State::Unevaluated | State::Queued) {
                 child.state = State::Queued;
                 let mut p = path.to_vec();
                 p.push(segment.clone());
-                wanted.push(p);
+                wanted.push_back(p);
             }
         }
-        self.queue.extend(wanted);
+        for batch in &mut self.queue {
+            batch
+                .paths
+                .retain(|p| !(p.len() == path.len() + 1 && p.starts_with(path)));
+        }
+        self.queue.retain(|b| !b.paths.is_empty());
+        wanted.retain(|p| !self.asked.contains(p));
+        if !wanted.is_empty() {
+            let at = self
+                .queue
+                .iter()
+                .position(|b| b.opened <= opened)
+                .unwrap_or(self.queue.len());
+            self.queue.insert(
+                at,
+                Batch {
+                    opened,
+                    paths: wanted,
+                },
+            );
+        }
     }
 
     /// Puts `path` in front of everything waiting.
@@ -443,37 +642,77 @@ impl Tree {
             && !matches!(node.state, State::Evaluating)
         {
             node.state = State::Queued;
-            self.queue.retain(|p| p != path);
-            self.queue.push_front(path.to_vec());
+            for batch in &mut self.queue {
+                batch.paths.retain(|p| p != path);
+            }
+            self.asked.retain(|p| p != path);
+            self.asked.push_front(path.to_vec());
         }
+    }
+
+    /// The row the cursor is highlighted on, which a filter or a closed node can make another
+    /// than where it was: the cursor goes there, so a key never acts on a row out of sight.
+    fn visible(&self) -> Option<Path> {
+        let paths = self.paths();
+        paths.get(position(&paths, &self.cursor)).cloned()
+    }
+
+    fn paths(&self) -> Vec<Path> {
+        self.lines()
+            .into_iter()
+            .filter(|l| l.note.is_none())
+            .map(|l| l.path)
+            .collect()
+    }
+
+    /// Where an operator's key acts. `None` with no row.
+    fn on(&mut self) -> Option<Path> {
+        let path = self.visible()?;
+        self.cursor.clone_from(&path);
+        self.notice = None;
+        Some(path)
     }
 
     /// Enter: opens a set or list, or looks at a node that has not been looked at.
     pub fn open(&mut self) {
-        let path = self.cursor.clone();
+        let Some(path) = self.on() else {
+            return;
+        };
         if path.len() >= MAX_DEPTH {
             return;
         }
+        self.opens += 1;
+        let opens = self.opens;
         let Some(node) = self.node_mut(&path) else {
             return;
         };
         node.open = true;
+        node.opened = opens;
         match node.state {
             State::Unevaluated | State::Queued => self.want_first(&path),
             State::Done(_) => self.want_children(&path),
-            State::Evaluating | State::Failed(_) => {}
+            State::Evaluating | State::Failed(_) | State::GivenUp => {}
         }
     }
 
     /// Left: closes an open node, or goes to the parent of a closed one.
     pub fn close(&mut self) {
-        let path = self.cursor.clone();
+        let Some(path) = self.on() else {
+            return;
+        };
         let Some(node) = self.node_mut(&path) else {
             return;
         };
         if node.open && node.has_children() {
             node.open = false;
             self.drop_queued(&path);
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.len() > path.len() && c.starts_with(&path))
+            {
+                self.give_up();
+            }
         } else {
             self.cursor.pop();
         }
@@ -482,13 +721,18 @@ impl Tree {
     /// Forgets what was queued under `path`.
     fn drop_queued(&mut self, path: &[Segment]) {
         let mut gone = Vec::new();
-        self.queue.retain(|p| {
+        let mut keep = |p: &Path| {
             let under = p.len() > path.len() && p.starts_with(path);
             if under {
                 gone.push(p.clone());
             }
             !under
-        });
+        };
+        self.asked.retain(&mut keep);
+        for batch in &mut self.queue {
+            batch.paths.retain(&mut keep);
+        }
+        self.queue.retain(|b| !b.paths.is_empty());
         for p in gone {
             if let Some(node) = self.node_mut(&p) {
                 node.state = State::Unevaluated;
@@ -498,7 +742,9 @@ impl Tree {
 
     /// `r`: evaluates the node under the cursor again, and what is open under it.
     pub fn again(&mut self) {
-        let path = self.cursor.clone();
+        let Some(path) = self.on() else {
+            return;
+        };
         if matches!(
             self.node(&path).map(|n| &n.state),
             Some(State::Evaluating) | None
@@ -514,7 +760,9 @@ impl Tree {
 
     /// `v`: shows a secret-looking leaf, or hides it again (and forgets its value).
     pub fn reveal(&mut self) {
-        let path = self.cursor.clone();
+        let Some(path) = self.on() else {
+            return;
+        };
         if !secret_path(&path) {
             return;
         }
@@ -526,17 +774,20 @@ impl Tree {
         }
         node.revealed = !node.revealed;
         if node.revealed {
-            if matches!(node.state, State::Done(Value::Withheld)) {
+            if matches!(node.state, State::Done(Value::Withheld) | State::Failed(_)) {
                 self.want_first(&path);
             }
         } else if matches!(node.state, State::Done(_)) {
             node.state = State::Done(Value::Withheld);
+        } else if matches!(node.state, State::Failed(_)) {
+            node.state = State::Failed(HIDDEN_ERROR.to_owned());
         }
     }
 
     /// `/`: shows the loaded nodes whose name contains `filter`, and the way to them.
     pub fn set_filter(&mut self, filter: &str) {
         filter.clone_into(&mut self.filter);
+        self.notice = None;
         // Onto the first match, so Enter and the arrows start where the eye is.
         if !filter.is_empty() {
             let needle = filter.to_lowercase();
@@ -563,23 +814,25 @@ impl Tree {
         self.current.as_deref().map(|p| show_path(&self.name, p))
     }
 
-    /// The cursor's node, as a path under the root's name.
+    /// The highlighted node, as a path under the root's name.
     #[must_use]
     pub fn selected(&self) -> String {
-        show_path(&self.name, &self.cursor)
+        self.visible().map_or_else(
+            || "no loaded name matches".to_owned(),
+            |p| show_path(&self.name, &p),
+        )
     }
 
     /// Moves the cursor `by` rows, stopping at either end.
     pub fn move_by(&mut self, by: isize) {
-        let paths: Vec<Path> = self
-            .lines()
-            .into_iter()
-            .filter(|l| l.note.is_none())
-            .map(|l| l.path)
-            .collect();
+        let paths = self.paths();
+        if paths.is_empty() {
+            return;
+        }
         let at = position(&paths, &self.cursor);
         let to = at.saturating_add_signed(by).min(paths.len() - 1);
         self.cursor.clone_from(&paths[to]);
+        self.notice = None;
     }
 
     pub fn first(&mut self) {
@@ -599,10 +852,10 @@ impl Tree {
             .filter(|l| l.note.is_none())
             .map(|l| l.path.clone())
             .collect();
-        let on = &nodes[position(&nodes, &self.cursor)];
+        let on = nodes.get(position(&nodes, &self.cursor));
         let cursor = lines
             .iter()
-            .position(|l| l.note.is_none() && &l.path == on)
+            .position(|l| l.note.is_none() && Some(&l.path) == on)
             .unwrap_or(0);
         let rows = lines.into_iter().map(|l| self.row(&l)).collect();
         Rows { rows, cursor }
@@ -611,7 +864,7 @@ impl Tree {
     fn lines(&self) -> Vec<Line<'_>> {
         let mut out = Vec::new();
         let filter = self.filter.to_lowercase();
-        walk(&self.root, &mut Vec::new(), &filter, &mut out);
+        walk(&self.root, &mut Vec::new(), &filter, false, &mut out);
         out
     }
 
@@ -637,14 +890,15 @@ impl Tree {
             State::Failed(_) if secret && !revealed => (
                 RowKind::Error,
                 "error (hidden, v shows it)".to_owned(),
+                vec![HIDDEN_ERROR.to_owned()],
+            ),
+            State::GivenUp => (
+                RowKind::Waiting,
+                "given up (r tries again)".to_owned(),
                 Vec::new(),
             ),
             State::Failed(why) => {
-                let detail: Vec<String> = why
-                    .lines()
-                    .map(sanitize_line)
-                    .filter(|l| !l.is_empty())
-                    .collect();
+                let detail: Vec<String> = why.lines().map(str::to_owned).collect();
                 // Nix says what went wrong on its `error:` line, and where on the ones after.
                 let short = detail
                     .iter()
@@ -660,7 +914,7 @@ impl Tree {
             depth: line.path.len(),
             label,
             kind,
-            open: node.has_children() && (node.open || !self.filter.is_empty()),
+            open: line.open,
             summary,
             detail,
         }
@@ -682,25 +936,35 @@ fn position(paths: &[Path], cursor: &[Segment]) -> usize {
         .unwrap_or(0)
 }
 
-/// Appends `node`'s lines. With a filter, whether anything here matched it.
-fn walk<'a>(node: &'a Node, path: &mut Path, filter: &str, out: &mut Vec<Line<'a>>) -> bool {
+/// Appends `node`'s lines. With a filter, only what matched, the way to it and, `under` an open
+/// node that matched, everything open. Returns whether anything here matched.
+fn walk<'a>(
+    node: &'a Node,
+    path: &mut Path,
+    filter: &str,
+    under: bool,
+    out: &mut Vec<Line<'a>>,
+) -> bool {
     let at = out.len();
     out.push(Line {
         path: path.clone(),
         node,
         note: None,
+        open: false,
     });
-    let mut matched = !filter.is_empty()
+    let filtering = !filter.is_empty();
+    let mut matched = filtering
         && path
             .last()
             .is_some_and(|s| label(s).to_lowercase().contains(filter));
-    if node.open || !filter.is_empty() {
+    let all = filtering && node.open && (matched || under);
+    if node.open || filtering {
         for (segment, child) in &node.children {
             path.push(segment.clone());
-            matched |= walk(child, path, filter, out);
+            matched |= walk(child, path, filter, all, out);
             path.pop();
         }
-        if filter.is_empty() {
+        if !filtering || all {
             let cut = match &node.state {
                 State::Done(Value::Set { total, names }) => total.saturating_sub(names.len()),
                 State::Done(Value::List { total }) => total.saturating_sub(node.children.len()),
@@ -711,12 +975,16 @@ fn walk<'a>(node: &'a Node, path: &mut Path, filter: &str, out: &mut Vec<Line<'a
                     path: path.clone(),
                     node,
                     note: Some(format!("… {cut} more not shown")),
+                    open: false,
                 });
             }
         }
     }
-    // The root stays, so there is always a row to be on.
-    if !filter.is_empty() && !matched && !path.is_empty() {
+    let below = out.len() > at + 1;
+    if let Some(line) = out.get_mut(at) {
+        line.open = node.has_children() && if filtering { below } else { node.open };
+    }
+    if filtering && !matched && !under {
         out.truncate(at);
     }
     matched
@@ -728,7 +996,7 @@ fn describe(value: &Value) -> (RowKind, String, Vec<String>) {
         Value::Set { total, .. } => (RowKind::Branch, format!("{{{total}}}"), Vec::new()),
         Value::List { total } => (RowKind::Branch, format!("[{total}]"), Vec::new()),
         Value::Str { bytes, text } => {
-            let mut detail: Vec<String> = text.split('\n').map(sanitize_line).collect();
+            let mut detail: Vec<String> = text.split('\n').map(str::to_owned).collect();
             let cut = *bytes > STRING_BYTES;
             let mut summary = format!("\"{}\"", detail.join("⏎"));
             if cut {
@@ -738,9 +1006,9 @@ fn describe(value: &Value) -> (RowKind, String, Vec<String>) {
             }
             (RowKind::Leaf, summary, detail)
         }
-        Value::Scalar(text) | Value::Path(text) => leaf(sanitize_line(text)),
+        Value::Scalar(text) | Value::Path(text) => leaf(text.clone()),
         Value::Function => leaf("«function»".to_owned()),
-        Value::Derivation(name) => leaf(format!("«derivation {}»", sanitize_line(name))),
+        Value::Derivation(name) => leaf(format!("«derivation {name}»")),
         Value::Withheld => (
             RowKind::Hidden,
             "hidden (v shows it)".to_owned(),
@@ -912,7 +1180,277 @@ mod tests {
         assert_eq!(labels, ["config", "services", "n"]);
         assert_eq!(t.selected(), "config.services.n");
         t.set_filter("zzz");
+        assert_eq!(t.rows().rows, []);
+    }
+
+    /// The path the next request is for.
+    fn next(t: &mut Tree) -> String {
+        t.next_request()
+            .map_or_else(String::new, |(p, _)| show_path("", &p))
+    }
+
+    #[test]
+    fn secret_names() {
+        for name in [
+            "psk",
+            "pskRaw",
+            "credential",
+            "credentialsFile",
+            "accessKey",
+            "access_key_id",
+            "cookie",
+            "pass",
+            "passFile",
+            "smtpPass",
+            "smtp_pass",
+            "SMTP-PASS",
+        ] {
+            assert!(looks_secret(name), "{name}");
+        }
+        for name in [
+            "passthru",
+            "bypass",
+            "compass",
+            "passive",
+            "bypassCache",
+            "compassUrl",
+            "publicKey",
+            "access",
+            "keyFile",
+        ] {
+            assert!(!looks_secret(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_node_opened_last_goes_first_and_one_asked_by_hand_before_it() {
+        let mut t = Tree::new("c");
+        t.next_request();
+        t.answered(set(&["big", "small"]));
+        next(&mut t);
+        t.answered(set(&["x", "y"]));
+        next(&mut t);
+        t.answered(set(&["m", "n"]));
+        // `big` was opened first: nothing is open in it yet.
+        t.move_by(1);
+        t.open();
+        t.move_by(3);
+        assert_eq!(t.selected(), "c.small");
+        t.open();
+        assert_eq!(next(&mut t), ".small.m");
+        t.answered(text("1"));
+        // Opened again: its waiting children come to the front.
+        t.first();
+        t.move_by(1);
+        t.open();
+        assert_eq!(next(&mut t), ".big.x");
+        t.answered(text("1"));
+        t.last();
+        t.again();
+        assert_eq!(next(&mut t), ".small.n");
+    }
+
+    #[test]
+    fn children_of_a_later_open_overtake_and_a_node_asked_for_overtakes_both() {
+        let mut t = Tree::new("c");
+        t.next_request();
+        t.answered(set(&["a", "b"]));
+        next(&mut t);
+        t.answered(set(&["x", "y"]));
+        next(&mut t);
+        t.answered(set(&["m", "n"]));
+        t.first();
+        t.move_by(1);
+        t.open();
+        t.last();
+        t.open();
+        assert_eq!(next(&mut t), ".b.m");
+        t.answered(text("1"));
+        t.first();
+        t.move_by(2);
+        assert_eq!(t.selected(), "c.a.x");
+        t.move_by(1);
+        t.again();
+        assert_eq!(next(&mut t), ".a.y");
+    }
+
+    #[test]
+    fn a_filter_shows_what_is_open_under_a_match() {
+        let mut t = loaded();
+        t.set_filter("services");
+        t.open();
+        t.next_request();
+        t.answered(Ok(Value::Scalar("1".to_owned())));
+        let labels: Vec<String> = t.rows().rows.into_iter().map(|r| r.label).collect();
+        assert_eq!(labels, ["config", "services", "n"]);
+    }
+
+    #[test]
+    fn keys_act_on_the_highlighted_row_and_on_nothing_without_one() {
+        let mut t = loaded();
+        t.move_by(3);
+        assert_eq!(t.selected(), "config.password");
+        t.set_filter("zzz");
+        assert_eq!(t.rows().rows, []);
+        t.reveal();
+        t.again();
+        t.open();
+        t.close();
+        t.move_by(1);
+        assert_eq!(t.next_request(), None);
+        // A match elsewhere: the key acts there, not on the row out of sight.
+        t.set_filter("boom");
+        assert_eq!(t.selected(), "config.boom");
+        t.set_filter("");
+        t.move_by(2);
+        t.set_filter("a");
+        let rows = t.rows();
+        assert_eq!(rows.rows[rows.cursor].label, "a");
+        t.reveal();
+        t.again();
+        assert_eq!(next(&mut t), ".a");
+    }
+
+    #[test]
+    fn the_error_of_a_secret_is_not_kept_until_asked_for() {
+        let mut t = loaded();
+        t.move_by(3);
+        t.again();
+        t.next_request();
+        t.answered(Err("error: LEAK".to_owned()));
+        let shows = |t: &Tree| {
+            t.rows()
+                .rows
+                .iter()
+                .any(|r| r.summary.contains("LEAK") || r.detail.iter().any(|l| l.contains("LEAK")))
+        };
+        assert!(!shows(&t));
+        assert!(matches!(
+            t.node(&[attr("password")]).map(|n| &n.state),
+            Some(State::Failed(why)) if why == HIDDEN_ERROR
+        ));
+        // `v` asks again, and shows what comes.
+        t.reveal();
+        assert_eq!(t.next_request(), Some((vec![attr("password")], true)));
+        t.answered(Err("error: LEAK".to_owned()));
+        assert!(shows(&t));
+        t.reveal();
+        assert!(!shows(&t));
+    }
+
+    #[test]
+    fn error_text_is_made_safe_on_arrival() {
+        let mut t = loaded();
+        t.move_by(1);
+        t.again();
+        t.next_request();
+        t.answered(Err("error: \u{1b}[2Jbad\u{202e}\n  in\u{7}".to_owned()));
+        let row = t.rows().rows[1].clone();
+        assert_eq!(row.summary, "error: bad");
+        assert_eq!(row.detail, ["error: bad", "  in"]);
+    }
+
+    #[test]
+    fn a_multi_line_string_keeps_its_indentation() {
+        let mut t = loaded();
+        t.move_by(1);
+        t.again();
+        t.next_request();
+        t.answered(text("a {\n  b\u{1b}[2J\n}"));
+        assert_eq!(t.rows().rows[1].detail, ["a {", "  b", "}"]);
+    }
+
+    #[test]
+    fn v_on_a_set_marks_nothing_revealed() {
+        let mut t = Tree::new("c");
+        t.next_request();
+        t.answered(set(&["secrets"]));
+        t.next_request();
+        t.answered(set(&[]));
+        t.last();
+        t.reveal();
+        t.again();
+        assert_eq!(t.next_request(), Some((vec![attr("secrets")], false)));
+    }
+
+    #[test]
+    fn evaluating_again_forgets_the_children_it_had() {
+        let mut t = loaded();
+        t.again();
         assert_eq!(t.rows().rows.len(), 1);
+        t.next_request();
+        t.answered(set(&["a"]));
+        assert_eq!(next(&mut t), ".a");
+    }
+
+    #[test]
+    fn closing_the_parent_of_a_running_node_gives_it_up() {
+        let mut t = Tree::new("c");
+        t.next_request();
+        t.answered(set(&["a", "b"]));
+        next(&mut t);
+        assert!(t.busy());
+        t.close();
+        assert!(!t.busy());
+        assert_eq!(t.next_request(), None);
+        t.open();
+        assert_eq!(t.rows().rows[1].summary, "given up (r tries again)");
+        assert_eq!(next(&mut t), ".b");
+        t.give_up();
+        t.move_by(1);
+        t.again();
+        assert_eq!(next(&mut t), ".a");
+    }
+
+    fn from(repl: u32, print: Option<&str>, node: Result<Value, String>) -> Answer {
+        Answer {
+            source: None,
+            node,
+            loaded: Some(Loaded {
+                repl,
+                fingerprint: print.map(str::to_owned),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_new_evaluator_reloads_unless_the_flake_is_certainly_the_same() {
+        let open_services = |print: Option<&str>| {
+            let mut t = Tree::new("c");
+            t.next_request();
+            t.receive(from(1, print, set(&["services", "z"])));
+            t.next_request();
+            t.receive(from(1, print, set(&["n"])));
+            t.next_request();
+            t.receive(from(1, print, text("z")));
+            t.move_by(1);
+            t.open();
+            t.next_request();
+            t.receive(from(1, print, text("old")));
+            t.last();
+            t.again();
+            t.next_request();
+            t
+        };
+        let mut same = open_services(Some("a"));
+        same.receive(from(2, Some("a"), text("new z")));
+        assert_eq!(same.notice(), None);
+        assert_eq!(same.next_request(), None);
+        for (before, after) in [(Some("a"), Some("b")), (Some("a"), None), (None, None)] {
+            let mut t = open_services(before);
+            t.receive(from(2, after, text("new z")));
+            assert!(t.notice().is_some(), "{before:?} {after:?}");
+            assert_eq!(t.next_request(), Some((vec![], true)));
+            t.receive(from(2, after, set(&["services", "z"])));
+            // `services` was open: it stays open and its children are asked for again.
+            assert_eq!(next(&mut t), ".services");
+            t.receive(from(2, after, set(&["n"])));
+            let mut asked = vec![next(&mut t)];
+            t.receive(from(2, after, text("new")));
+            asked.push(next(&mut t));
+            asked.sort();
+            assert_eq!(asked, [".services.n", ".z"]);
+        }
     }
 
     #[test]

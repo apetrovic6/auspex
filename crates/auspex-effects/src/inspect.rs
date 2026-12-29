@@ -23,6 +23,13 @@
 //! cannot set one.)
 //!
 //! Nothing an answer holds is logged here: not values, not error texts.
+//!
+//! # Error texts
+//!
+//! Nix prints values in errors. Each error is cut down here ([`clean`]) before it leaves this
+//! module, and a node with a secret-looking name that was not asked to be shown gets none of it.
+
+pub mod clean;
 
 use std::ffi::OsString;
 use std::hash::{BuildHasher as _, Hasher as _};
@@ -30,7 +37,8 @@ use std::time::Duration;
 
 use auspex_domain::fleet::MachineClass;
 use auspex_domain::inspect::{
-    Answer, NAMES_SHOWN, Path, STRING_BYTES, Segment, Value, parse_answer,
+    Answer, HIDDEN_ERROR, Loaded, NAMES_SHOWN, Path, STRING_BYTES, Segment, Value, parse_answer,
+    secret_path,
 };
 use auspex_domain::text::sanitize_line;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -47,8 +55,6 @@ use crate::process::{OnExit, PIPE_GRACE, Spawned, command, spawn};
 pub const ANSWER_CAP: usize = 1024 * 1024;
 /// The stderr kept: its end, where the error is.
 const STDERR_KEPT: usize = 64 * 1024;
-/// How many lines of an error are kept.
-const ERROR_LINES: usize = 12;
 
 /// What the evaluator runs and how long it may take.
 #[derive(Debug, Clone)]
@@ -150,7 +156,22 @@ fn describe_line() -> String {
 
 /// The line that asks which revision the flake is.
 const SOURCE_EXPR: &str = "builtins.toJSON { rev = __auspex_f.sourceInfo.shortRev or null; \
-                           dirty = __auspex_f.sourceInfo.dirtyShortRev or null; }";
+                           dirty = __auspex_f.sourceInfo.dirtyShortRev or null; \
+                           full = __auspex_f.sourceInfo.rev or null; \
+                           hash = __auspex_f.sourceInfo.narHash or null; \
+                           modified = __auspex_f.sourceInfo.lastModified or null; }";
+
+/// What tells one state of the flake from another: the locked revision, or for a dirty tree the
+/// hash of its files (failing that, when it was last modified).
+fn fingerprint(json: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(json).unwrap_or_default();
+    ["full", "hash", "modified"].iter().find_map(|k| {
+        value
+            .get(k)
+            .filter(|v| !v.is_null())
+            .map(|v| format!("{k} {v}"))
+    })
+}
 
 fn shown_source(json: &[u8]) -> String {
     let value: serde_json::Value = serde_json::from_slice(json).unwrap_or_default();
@@ -192,29 +213,6 @@ fn unquote(line: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The part of nix's stderr that says what went wrong.
-fn error_text(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let lines: Vec<String> = text
-        .lines()
-        .map(sanitize_line)
-        .filter(|l| !l.is_empty() && !l.starts_with('…'))
-        .collect();
-    let from = lines
-        .iter()
-        .rposition(|l| l.starts_with("error:"))
-        .unwrap_or_else(|| lines.len().saturating_sub(ERROR_LINES));
-    let mut kept: Vec<&str> = lines[from..]
-        .iter()
-        .take(ERROR_LINES)
-        .map(String::as_str)
-        .collect();
-    if kept.is_empty() {
-        kept.push("error: nix said nothing");
-    }
-    kept.join("\n")
-}
-
 fn marker() -> String {
     // `RandomState` is seeded from the system; no dependency for one unguessable word.
     let word = || {
@@ -237,6 +235,7 @@ struct Repl {
     stdout: ChildStdout,
     stderr: ChildStderr,
     source: Option<String>,
+    loaded_as: Loaded,
     /// What this repl was loaded with.
     loaded: (String, String, MachineClass),
 }
@@ -260,7 +259,7 @@ fn line_with(buf: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 impl Repl {
-    fn start(params: &Params, job: &Job) -> Result<Self, String> {
+    fn start(params: &Params, job: &Job, number: u32) -> Result<Self, String> {
         let mut cmd = command(&params.program)
             .map_err(|e| format!("cannot run {}: {e}", params.program.to_string_lossy()))?;
         cmd.args([
@@ -295,6 +294,10 @@ impl Repl {
             stdout,
             stderr,
             source: None,
+            loaded_as: Loaded {
+                repl: number,
+                fingerprint: None,
+            },
             loaded: (job.flake.clone(), job.machine.clone(), job.class),
         })
     }
@@ -336,7 +339,7 @@ impl Repl {
             if out_eof && err_eof {
                 return Err(Broken::Failed(format!(
                     "nix repl ended\n{}",
-                    error_text(&err)
+                    clean::error_text(&err)
                 )));
             }
             tokio::select! {
@@ -399,9 +402,10 @@ impl Repl {
         self.ask(&lines, deadline, cancel).await?;
         let said = self.ask(SOURCE_EXPR, deadline, cancel).await?;
         let Some(json) = said.out.as_deref().and_then(unquote) else {
-            return Err(Broken::Failed(error_text(&said.err)));
+            return Err(Broken::Failed(clean::error_text(&said.err)));
         };
         self.source = Some(shown_source(&json));
+        self.loaded_as.fingerprint = fingerprint(&json);
         Ok(())
     }
 
@@ -418,7 +422,7 @@ impl Repl {
         );
         let said = self.ask(&line, deadline, cancel).await?;
         let Some(printed) = said.out.as_deref().and_then(unquote) else {
-            return Ok(Err(error_text(&said.err)));
+            return Ok(Err(clean::error_text(&said.err)));
         };
         let split = printed.iter().position(|&b| b == b'\n').unwrap_or(0);
         let header = String::from_utf8_lossy(&printed[..split]);
@@ -432,6 +436,7 @@ async fn run(
     repl: &mut Option<Repl>,
     params: &Params,
     job: &Job,
+    started: &mut u32,
     cancel: &CancellationToken,
 ) -> Result<Answer, Broken> {
     let deadline = Instant::now() + params.timeout;
@@ -442,8 +447,9 @@ async fn run(
         old.child.kill_and_reap().await;
     }
     if repl.is_none() {
-        let started = repl.insert(Repl::start(params, job).map_err(Broken::Failed)?);
-        started.load(job, deadline, cancel).await?;
+        *started += 1;
+        let new = repl.insert(Repl::start(params, job, *started).map_err(Broken::Failed)?);
+        new.load(job, deadline, cancel).await?;
     }
     let Some(repl) = repl.as_mut() else {
         return Err(Broken::Failed("no nix repl".to_owned()));
@@ -452,6 +458,7 @@ async fn run(
     Ok(Answer {
         source: repl.source.clone(),
         node,
+        loaded: Some(repl.loaded_as.clone()),
     })
 }
 
@@ -463,6 +470,7 @@ pub async fn session(
     cancel: CancellationToken,
 ) {
     let mut repl: Option<Repl> = None;
+    let mut started = 0;
     loop {
         let job = tokio::select! {
             biased;
@@ -475,7 +483,7 @@ pub async fn session(
         // The session's end cancels the job in hand too.
         let stop = job.cancel.child_token();
         let result = tokio::select! {
-            r = run(&mut repl, &params, &job, &stop) => r,
+            r = run(&mut repl, &params, &job, &mut started, &stop) => r,
             () = cancel.cancelled() => Err(Broken::Cancelled),
         };
         let answer = match result {
@@ -490,6 +498,13 @@ pub async fn session(
                 }
             }
         };
+        // A node with a secret-looking name that is not to be shown: none of what was said.
+        let answer = answer.map(|mut a| {
+            if a.node.is_err() && !job.reveal && secret_path(&job.path) {
+                a.node = Err(HIDDEN_ERROR.to_owned());
+            }
+            a
+        });
         let _ = job.reply.send(answer);
     }
     if let Some(mut repl) = repl {
@@ -524,13 +539,6 @@ mod tests {
         let line = b"\x1b[35;1m\"a\\\"b\\\\n\\n\\${x}\"\x1b[0m";
         assert_eq!(unquote(line).unwrap(), b"a\"b\\n\n${x}");
         assert_eq!(unquote(b"no quotes"), None);
-    }
-
-    #[test]
-    fn errors_keep_what_went_wrong() {
-        let stderr =
-            "banner\nerror:\n       … while evaluating\n       at x:\n\n       error: boom\n";
-        assert_eq!(error_text(stderr.as_bytes()), "error: boom");
     }
 
     #[test]

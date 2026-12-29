@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 /// A repl that does what the looked-at name says.
 const REPL: &str = r#"echo $$ >> '@dir@/pids'
 printf '%s\n' "$*" >> '@dir@/argv'
+printf '%s\n' "$GC_MAXIMUM_HEAP_SIZE" >> '@dir@/heap'
 echo 'Nix fake' >&2
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '@dir@/lines'
@@ -29,7 +30,8 @@ while IFS= read -r line; do
       printf 'trace: %s\n' "$m" >&2
       printf '\033[35;1m"%s"\033[0m\n' "$m" ;;
     '__auspex_'*' = '*) ;;
-    builtins.toJSON*) printf '%s\n' '"{\"rev\":\"abc\",\"dirty\":null}"' ;;
+    builtins.toJSON*) printf '%s\n' '"{\"rev\":\"abc\",\"dirty\":null,\"full\":\"abcdef\"}"' ;;
+    *'"leak"') printf '%s\n' 'error: cannot coerce a set to a string: { a = "HUNTER"; }' >&2 ;;
     *'"normal"') printf '\033[35;1m%s\033[0m\n\n' '"{\"t\":\"int\"}\n7"' ;;
     *'"error"') printf '%s\n' 'error:' '       … while evaluating' '' '       error: boom' >&2 ;;
     *'"hang"') '@sleep@' 150 & echo $! >> '@dir@/pids'; wait ;;
@@ -77,6 +79,17 @@ impl Fake {
         CancellationToken,
         oneshot::Receiver<Result<Answer, Cancelled>>,
     ) {
+        self.send_as(name, true)
+    }
+
+    fn send_as(
+        &self,
+        name: &str,
+        reveal: bool,
+    ) -> (
+        CancellationToken,
+        oneshot::Receiver<Result<Answer, Cancelled>>,
+    ) {
         let cancel = CancellationToken::new();
         let (reply, answer) = oneshot::channel();
         self.jobs
@@ -85,7 +98,7 @@ impl Fake {
                 machine: "luna".to_owned(),
                 class: MachineClass::Nixos,
                 path: vec![Segment::Attr(name.to_owned())],
-                reveal: true,
+                reveal,
                 cancel: cancel.clone(),
                 reply,
             })
@@ -143,6 +156,12 @@ async fn one_repl_answers_values_and_errors() {
     assert_eq!(f.pids(1).len(), 1, "one child for the session");
     let argv = f.read("argv");
     assert!(argv.starts_with("repl --quiet"), "{argv}");
+    // A flake's own `nixConfig` is not taken.
+    assert!(
+        argv.contains("--option accept-flake-config false"),
+        "{argv}"
+    );
+    assert_eq!(f.read("heap"), format!("{}\n", 256 << 20));
     let lines = f.read("lines");
     assert!(
         lines.contains("__auspex_f = builtins.getFlake \"github:o/r\""),
@@ -152,6 +171,31 @@ async fn one_repl_answers_values_and_errors() {
         lines.contains("__auspex_c = __auspex_f.nixosConfigurations.\"luna\".config"),
         "{lines}"
     );
+    f.end().await;
+}
+
+#[tokio::test]
+async fn errors_are_cleaned_and_say_nothing_for_a_secret_not_asked_for() {
+    let Some(f) = fake(PATIENT) else { return };
+    let shown = f.ask("leak").await;
+    assert_eq!(why(&shown), "error: cannot coerce a set to a string: …");
+    let (_cancel, answer) = f.send_as("password", false);
+    let kept = answer.await.unwrap().unwrap();
+    assert_eq!(why(&kept), auspex_domain::inspect::HIDDEN_ERROR);
+    f.end().await;
+}
+
+#[tokio::test]
+async fn each_repl_says_which_it_is_and_what_it_loaded() {
+    let Some(f) = fake(PATIENT) else { return };
+    let loaded = |a: &Answer| a.loaded.clone().unwrap();
+    let first = loaded(&f.ask("normal").await);
+    assert_eq!(first.fingerprint.as_deref(), Some("full \"abcdef\""));
+    assert_eq!(loaded(&f.ask("normal").await), first);
+    f.ask("crash").await;
+    let second = loaded(&f.ask("normal").await);
+    assert_ne!(second.repl, first.repl);
+    assert_eq!(second.fingerprint, first.fingerprint);
     f.end().await;
 }
 
