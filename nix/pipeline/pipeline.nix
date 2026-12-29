@@ -69,6 +69,11 @@
   # replacing it, or it drops the stale-lock preflight (`cargoLockPreflight`) and the fast L1
   # symlink hook (`cargoLinkInherit`); a layer of its own starts from `layerArgs`.
   extraStages ? { },
+  # Extra `cargo check` argument strings for L1, one pass each over the workspace selection, never
+  # unified with each other. For a stage that resolves features the workspace passes do not (a
+  # `cargo doc --features ...`): without a pass it recompiles those third-party units on every
+  # commit. L1 only, so L0 stays the layer every product shares.
+  extraCheckPasses ? [ ],
   # Forge-specific surface (decision 8): where CI pushes to and substitutes from. Not read
   # by any derivation today; threaded through so the workflow and docs have one home for it.
   cache ? {
@@ -88,6 +93,7 @@ let
     optionalAttrs
     optionalString
     concatStrings
+    concatMapStrings
     concatStringsSep
     concatMap
     concatMapStringsSep
@@ -1415,7 +1421,8 @@ let
       cargoWithProfile build ${cargoExtraArgs} 2>&1 | tee -a "$NIX_BUILD_TOP/cargo.log" >&2
       ${nativeOffCheckTee}
       ${soloPassesTee}
-    '';
+    ''
+    + concatMapStrings (args: "cargoWithProfile check ${cargoExtraArgs} ${args}\n") extraCheckPasses;
     checkPhaseCargoCommand = ''
       cargoWithProfile test ${cargoExtraArgs} --no-run 2>&1 | tee -a "$NIX_BUILD_TOP/cargo.log" >&2
       # Distinct registry crates, not a raw `Compiling` count: a raw count double-counts
@@ -2256,6 +2263,8 @@ let
 
   # --- stage: enabled-ness -----------------------------------------------------
 
+  protoToolchain = import ../proto-tools.nix { inherit pkgs inputs; };
+
   # A stage is enabled by default when the tree has what it needs.
   autoEnabled = {
     "ci-fmt" = true;
@@ -2264,7 +2273,9 @@ let
     "ci-test" = true;
     "ci-typos" = true;
     "ci-xtask-check" = true;
-    "ci-proto-check" = lib.pathExists (r + "/proto/buf.yaml");
+    # Off where the tools cannot be built (nix/proto-tools.nix says why): `buf generate` cannot run
+    # its template without all of them.
+    "ci-proto-check" = lib.pathExists (r + "/proto/buf.yaml") && protoToolchain.available;
     "ci-i18n-data" = lib.pathExists (r + "/crates/i18n");
     "ci-trunk-build" = disc.trunkCrates != [ ];
     "ci-android-generated" = disc.androidApps != [ ];
@@ -2285,7 +2296,7 @@ let
       null
     else
       let
-        protoTools = (import ../proto-tools.nix { inherit pkgs inputs; }).packages;
+        protoTools = protoToolchain.packages;
         protoSrc = stageSource (
           lib.fileset.unions (
             map maybe [
