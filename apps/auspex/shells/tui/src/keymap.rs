@@ -150,6 +150,27 @@ impl Action {
         }
     }
 
+    /// The description for a help drawn in two columns: at most 24 cells.
+    #[must_use]
+    pub const fn brief(self) -> &'static str {
+        match self {
+            Self::Log => "log tab (Tab: notes)",
+            Self::Diff => "package diff",
+            Self::Runners => "CI runners tab",
+            Self::Journal => "failed unit's journal",
+            Self::History => "timeline, generations",
+            Self::Vars => "vars tab",
+            Self::Act => "toggle act mode",
+            Self::Update => "update (act mode)",
+            Self::UpdateAll => "update all (act mode)",
+            Self::Build => "build it here",
+            Self::Shell => "ssh to it (act mode)",
+            Self::Reboot => "reboot (act mode)",
+            Self::Freeze => "freeze or unfreeze",
+            _ => self.description(),
+        }
+    }
+
     /// What the help overlay says it does.
     #[must_use]
     pub const fn description(self) -> &'static str {

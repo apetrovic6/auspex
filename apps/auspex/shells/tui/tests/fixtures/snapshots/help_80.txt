@@ -1,0 +1,24 @@
+┌ machines (18) ───────────────────────────────────────────────────────────────┐
+┌ help ────────────────────────────────────────────────────────────────────────┐
+│j down     down (count: 5j)             H             timeline, generations   │
+│k up       up (count: 5k)               v             vars tab                │
+│ctrl-d     half a page down             A             toggle act mode         │
+│ctrl-u     half a page up               u             update (act mode)       │
+│gg home    first row (5gg: row 5)       U             update all (act mode)   │
+│G end      last row (5G: row 5)         b             build it here           │
+│/          search names                 s             ssh to it (act mode)    │
+│n          next match                   X             reboot (act mode)       │
+│N          previous match               f             freeze or unfreeze      │
+│enter tab  machine detail (narrow)      r             scan again              │
+│L          log tab (Tab: notes)         :             command (:q, :refresh)  │
+│d          package diff (q closes)      ?             this help               │
+│R          CI runners tab               q esc ctrl-c  quit                    │
+│J          failed unit's journal                                              │
+│⠋ checking                ⠋ evaluating              ✓ in sync                 │
+│↑ update pending          ◆ cached                  ⚠ failed units / alerts   │
+│⟳ reboot needed           ? not installed           ✗ unreachable             │
+│! eval error              ❄ frozen                                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+└──────────────────────────────────────────────────────────────────────────────┘
+log: eval results stored in the cache: cypramundi, deimos, luna
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

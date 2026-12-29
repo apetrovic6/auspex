@@ -1040,10 +1040,14 @@ fn centred(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 /// The help overlay's lines, from the live keymap: every action with its keys (an unbound
-/// one says so), the prompt's commands, and the badges.
+/// one says so). The badges are drawn under them.
 #[must_use]
 pub fn help_lines(keymap: &Keymap) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Action::ALL
+    help_entries(keymap, None)
+}
+
+fn help_entries(keymap: &Keymap, room: Option<usize>) -> Vec<(String, String)> {
+    Action::ALL
         .into_iter()
         .map(|a| {
             let keys = keymap.keys_for(a);
@@ -1052,20 +1056,19 @@ pub fn help_lines(keymap: &Keymap) -> Vec<(String, String)> {
             } else {
                 keys.join(" ")
             };
+            let brief = room.is_some_and(|room| a.description().width() > room);
             let what = match a {
                 // Its key inside the tab is whatever scans.
-                Action::Vars => keymap.keys_for(Action::Refresh).first().map_or_else(
+                Action::Vars if !brief => keymap.keys_for(Action::Refresh).first().map_or_else(
                     || "vars tab".to_owned(),
                     |k| format!("vars tab ({k} there: ask again)"),
                 ),
+                _ if brief => a.brief().to_owned(),
                 _ => a.description().to_owned(),
             };
             (keys, what)
         })
-        .collect();
-    // One row for both: every row of the overlay costs a short pane a badge of the legend.
-    out.push((":q :refresh".to_owned(), "quit, scan again".to_owned()));
-    out
+        .collect()
 }
 
 /// How wide the help overlay is, where the terminal allows it.
@@ -1088,11 +1091,11 @@ const LEGEND: [Badge; 11] = [
     Badge::Frozen,
 ];
 
-/// The badges' lines in a help overlay over `area`, `per_row` of them to a row where they fit.
-fn legend_lines(area: Rect, theme: &Theme, per_row: usize) -> Vec<Line<'static>> {
+/// The badges' lines in a help overlay `inner_cells` wide, `per_row` of them to a row where they
+/// fit.
+fn legend_lines(inner_cells: usize, theme: &Theme, per_row: usize) -> Vec<Line<'static>> {
     // Two a row also needs the width for it. In a narrow pane each takes what its label needs,
     // and a pair too long for one row takes two: no label is cut in the middle.
-    let inner_cells = usize::from(centred(area, HELP_CELLS, 3).width.saturating_sub(2));
     let wide = inner_cells >= 2 * (2 + LEGEND_CELLS);
     let mut lines = Vec::new();
     for pair in LEGEND.chunks(per_row) {
@@ -1123,29 +1126,65 @@ fn legend_lines(area: Rect, theme: &Theme, per_row: usize) -> Vec<Line<'static>>
     lines
 }
 
-fn draw_help(frame: &mut Frame, area: Rect, ctx: &Context<'_>) {
-    let theme = ctx.theme;
-    let entries = help_lines(ctx.keymap);
-    let keys_cells = entries
+/// How wide the two-column help is, where the terminal allows it, and the least it needs.
+const HELP_WIDE_CELLS: u16 = 80;
+const HELP_WIDE_MIN_CELLS: u16 = 76;
+
+fn help_entry(theme: &Theme, keys: &str, what: &str, keys_cells: usize) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(fit(keys, keys_cells), theme.style(Role::Title)),
+        Span::raw("  "),
+        Span::styled(what.to_owned(), theme.style(Role::Text)),
+    ]
+}
+
+fn keys_cells(entries: &[(String, String)]) -> usize {
+    entries
         .iter()
         .map(|(k, _)| k.width())
         .max()
         .unwrap_or(0)
-        .min(20);
-    let mut lines: Vec<Line> = entries
+        .min(20)
+}
+
+/// The keys in two columns, `inner_cells` wide, and the badges three to a row under them: for a
+/// pane too short for one column, as 80 by 24 is.
+fn help_wide(keymap: &Keymap, inner_cells: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let column = inner_cells.saturating_sub(2) / 2;
+    let keys = keys_cells(&help_entries(keymap, None));
+    let entries = help_entries(keymap, Some(column.saturating_sub(keys + 2)));
+    let (left, right) = entries.split_at(entries.len().div_ceil(2));
+    let (left_keys, right_keys) = (keys_cells(left), keys_cells(right));
+    let mut lines: Vec<Line> = left
         .iter()
-        .map(|(k, d)| {
-            Line::from(vec![
-                Span::styled(fit(k, keys_cells), theme.style(Role::Title)),
-                Span::raw("  "),
-                Span::styled(d.clone(), theme.style(Role::Text)),
-            ])
+        .enumerate()
+        .map(|(row, (k, d))| {
+            let what = fit(d, column.saturating_sub(left_keys + 2));
+            let mut spans = help_entry(theme, k, &what, left_keys);
+            if let Some((k, d)) = right.get(row) {
+                spans.push(Span::raw("  "));
+                spans.extend(help_entry(theme, k, d, right_keys));
+            }
+            Line::from(spans)
         })
         .collect();
+    lines.extend(legend_lines(inner_cells, theme, 3));
+    lines
+}
+
+/// The keys in one column, and the badges under them.
+fn help_tall(keymap: &Keymap, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
+    let entries = help_entries(keymap, None);
+    let cells = keys_cells(&entries);
+    let mut lines: Vec<Line> = entries
+        .iter()
+        .map(|(k, d)| Line::from(help_entry(theme, k, d, cells)))
+        .collect();
+    let inner_cells = usize::from(centred(area, HELP_CELLS, 3).width.saturating_sub(2));
     // The blank line between the keys and the legend is the first thing to go when the keys
     // have grown past what the pane holds, and then the legend takes two badges a row: a help
     // that loses its last badge looks broken. Counted as drawn: a narrow pane splits pairs.
-    let one_a_row = legend_lines(area, theme, 1);
+    let one_a_row = legend_lines(inner_cells, theme, 1);
     let height = usize::from(area.height);
     let room = lines.len() + one_a_row.len();
     if room + 4 <= height {
@@ -1154,12 +1193,24 @@ fn draw_help(frame: &mut Frame, area: Rect, ctx: &Context<'_>) {
     if lines.len() + one_a_row.len() + 2 <= height {
         lines.extend(one_a_row);
     } else {
-        lines.extend(legend_lines(area, theme, 2));
+        lines.extend(legend_lines(inner_cells, theme, 2));
+    }
+    lines
+}
+
+fn draw_help(frame: &mut Frame, area: Rect, ctx: &Context<'_>) {
+    let theme = ctx.theme;
+    let mut lines = help_tall(ctx.keymap, area, theme);
+    let mut width = HELP_CELLS;
+    if lines.len() + 2 > usize::from(area.height) && area.width >= HELP_WIDE_MIN_CELLS {
+        width = HELP_WIDE_CELLS;
+        let inner_cells = usize::from(area.width.min(width).saturating_sub(2));
+        lines = help_wide(ctx.keymap, inner_cells, theme);
     }
     // Where even that is too tall, `centred` keeps the overlay in the pane: the last badges go
     // and the frame stays.
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let rect = centred(area, HELP_CELLS, height);
+    let rect = centred(area, width, height);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .title(Span::styled(" help ", theme.style(Role::Title)))
@@ -1887,17 +1938,6 @@ fn draw_runners(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ct
 }
 
 /// The vars tab (`v`): over the list, wrapped, scrolled by the same keys. Read-only.
-/// [`wrap`] that keeps a line's leading spaces, on every row it takes: a file's line is told
-/// from a generator's by its indent.
-fn indented(text: &str, width: usize) -> Vec<String> {
-    let body = text.trim_start_matches(' ');
-    let pad = &text[..(text.len() - body.len()).min(width.saturating_sub(1))];
-    wrap(body, width - pad.len())
-        .into_iter()
-        .map(|row| format!("{pad}{row}"))
-        .collect()
-}
-
 fn draw_vars(frame: &mut Frame, area: Rect, vars: &VarsView, ui: &mut Ui, ctx: &Context<'_>) {
     use crate::vars::{self, Kind as VKind};
     let theme = ctx.theme;

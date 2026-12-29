@@ -106,6 +106,10 @@ pub struct Input {
 }
 
 /// What is on screen, as far as a key's meaning depends on it.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says whether one thing is open, as the view does"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Screen {
     /// The core's help overlay is open.

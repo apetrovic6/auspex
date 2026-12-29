@@ -103,7 +103,7 @@ async fn r_asks_again_esc_closes_and_other_keys_do_nothing_behind_it() {
     let (mut ui, km) = (Ui::default(), Keymap::defaults());
     open(&shell, &mut ui, &km, "luna").await;
     let selected = shell.view().selected;
-    type_keys(&shell, &mut ui, &km, "jfdRLJ:uUbsAXy");
+    type_keys(&shell, &mut ui, &km, "jfdRL:uUbsAXy");
     let view = shell.view();
     assert_eq!(view.mode, Mode::Observe);
     assert!(view.confirm.is_none() && view.action.is_none() && view.journal.is_none());

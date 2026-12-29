@@ -879,6 +879,8 @@ with home-manager it is in the Nix store too.
 check]` one that nix's list does not have. No value, public or secret, is read or shown. The tab
 names `clan vars generate <machine>` or `clan vars fix <machine>` and runs neither.
 
+`J`, `H` and `v` are views of one machine: each opens over the others, and at most one is open.
+
 Two reads, made only when the tab opens or on `r`, never by a scan, `--plain` or `--json`:
 
 1. `clan vars check <machine>`, with the `clan` the fleet's lock pins (the one `u` runs). Only the

@@ -15,8 +15,9 @@
 │ ↑◆   sol                  upda│R             CI runners tab (q closes)               │sed, 128.3 GiB free            │
 │ ✓⚠   terra                in s│J             failed unit's journal (again: next)     │                               │
 │ ✓    titan                in s│H             timeline and generations (q closes)     │eus)                           │
-│ ✗    triton               unre│A             toggle act mode (asks first)            │ee (prometheus)                │
-│ !    vulcan               eval│u             update the machine (act mode)           │                               │
+│ ✗    triton               unre│v             vars tab (r there: ask again)           │ee (prometheus)                │
+│ !    vulcan               eval│A             toggle act mode (asks first)            │                               │
+│                               │u             update the machine (act mode)           │                               │
 │                               │U             update all that are pending (act mode)  │                               │
 │                               │b             build its pending system here           │                               │
 │                               │s             ssh to the machine (act mode)           │                               │
@@ -26,7 +27,6 @@
 │                               │:             command (:q, :refresh)                  │                               │
 │                               │?             this help                               │                               │
 │                               │q esc ctrl-c  quit                                    │                               │
-│                               │:q :refresh   quit, scan again                        │                               │
 │                               │⠋ checking                ⠋ evaluating                │                               │
 │                               │✓ in sync                 ↑ update pending            │                               │
 │                               │◆ cached                  ⚠ failed units / alerts     │                               │
