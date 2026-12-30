@@ -513,30 +513,36 @@ let
     services.xserver.enable = true;
     services.xserver.desktopManager.xfce.enable = true;
   };
-  row = lockout: name: before: after: {
+  # `alike`: nothing auspex reads differs, which is the point of the row. Every other row has
+  # to differ, or it tests nothing.
+  row = alike: lockout: name: before: after: {
     inherit
+      alike
       name
       lockout
       before
       after
       ;
   };
-  ordinary = row false;
-  real = row true;
+  ordinary = row false false;
+  real = row false true;
+  unseen = row true false;
   both = f: f "iptables" iptables ++ f "nftables" nftables;
   rows = [
-    (ordinary "a new release"
+    (unseen "a new release"
       [
         (keys [ key ])
         olderSshd
       ]
       [ (keys [ key ]) ]
     )
-    (ordinary "a desktop turned on"
+    # Not GNOME, which turns NetworkManager on: that asks.
+    (ordinary "a desktop with KDE Connect turned on"
       [ (keys [ key ]) ]
       [
         (keys [ key ])
         desktop
+        { programs.kdeconnect.enable = true; }
       ]
     )
     (ordinary "a key added"
@@ -560,7 +566,7 @@ let
       ]
     )
     # The other lines the sshd module writes itself.
-    (ordinary "other host keys"
+    (unseen "other host keys"
       [ ]
       [
         (openssh {
@@ -573,9 +579,9 @@ let
         })
       ]
     )
-    (ordinary "X11 forwarding on" [ ] [ (openssh { settings.X11Forwarding = true; }) ])
+    (unseen "X11 forwarding on" [ ] [ (openssh { settings.X11Forwarding = true; }) ])
     # With iptables this also takes the ip6tables rules away, which does ask.
-    (ordinary "nftables: IPv6 off"
+    (unseen "nftables: IPv6 off"
       [ nftables ]
       [
         nftables

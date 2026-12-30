@@ -60,6 +60,9 @@ pub(super) struct Store {
     /// The clean tree the last look at the fleet repository saw; `None` when it was dirty, or
     /// nothing was seen since the last refresh.
     tree: Option<String>,
+    /// The machine of the last dialog look and the tree it saw, while that question is about:
+    /// an answer for another machine moves `tree`, and must not move what the dialog judges by.
+    looked: Option<(String, Option<String>)>,
     /// What is out, and whether it was asked a second time for a dialog that had looked at
     /// another tree.
     pending: BTreeMap<RequestId, (Key, bool)>,
@@ -71,9 +74,13 @@ pub(super) struct Store {
 
 impl Store {
     fn cached(&self, key: &Key) -> Option<&Sides> {
+        let tree = match &self.looked {
+            Some((machine, tree)) if *machine == key.machine => tree,
+            _ => &self.tree,
+        };
         self.cache
             .iter()
-            .find(|e| e.key == *key && (e.tree.is_none() || e.tree == self.tree))
+            .find(|e| e.key == *key && (e.tree.is_none() || e.tree == *tree))
             .map(|e| &e.sides)
     }
 }
@@ -112,6 +119,12 @@ pub(super) fn identity(tree: &Result<TreeState, String>) -> Option<String> {
 pub(super) fn seen_tree(model: &mut Model, tree: Option<String>) {
     model.access.tree = tree;
     model.access.cache.retain(|e| e.tree.is_some());
+}
+
+/// The look a dialog about `machine` opens with.
+pub(super) fn dialog_looked(model: &mut Model, machine: &str, tree: Option<String>) {
+    model.access.looked = Some((machine.to_owned(), tree.clone()));
+    seen_tree(model, tree);
 }
 
 /// What a comparison for `machine` would be about, or why there can be none.
@@ -203,7 +216,10 @@ pub(super) fn cached_lockouts(model: &Model, machine: &str) -> Vec<String> {
 
 /// Whether `machine` has a comparison of this tree with everything in it read.
 pub(super) fn is_compared(model: &Model, machine: &str) -> bool {
-    matches!(status(model, machine), Status::Compared(d) if d.unreadable.is_empty())
+    matches!(
+        status(model, machine),
+        Status::Compared(d) if d.unreadable.is_empty() && !d.tree_unsure
+    )
 }
 
 /// The dialog's lines; none when the check is off.
@@ -281,11 +297,16 @@ pub(super) fn answered(
             }
         }
         Ok((old, new, tree)) => {
+            // Not kept past whoever is looking, and no word on where the fleet stands.
+            let tree = tree.filter(|_| !new.tree_unsure);
+            let looked_again = !new.tree_unsure;
             model.access.cache.retain(|e| e.key != key);
             if model.access.cache.len() >= CACHE_CAP {
                 model.access.cache.remove(0);
             }
-            model.access.tree.clone_from(&tree);
+            if looked_again {
+                model.access.tree.clone_from(&tree);
+            }
             model.access.cache.push(Entry {
                 key,
                 tree,
@@ -347,6 +368,19 @@ pub(super) fn reap(model: &mut Model) -> Vec<Command<Effect, Event>> {
             .iter()
             .any(|w| w.as_ref() == Some(machine))
     };
+    let asked_or_rechecking = |machine: &String| {
+        [&asking, &rechecking]
+            .iter()
+            .any(|w| w.as_ref() == Some(machine))
+    };
+    if !model
+        .access
+        .looked
+        .as_ref()
+        .is_some_and(|(machine, _)| asked_or_rechecking(machine))
+    {
+        model.access.looked = None;
+    }
     let mut commands = Vec::new();
     model.access.pending.retain(|id, (key, _)| {
         let keep = wanted(&key.machine);
@@ -392,24 +426,29 @@ pub(super) fn refresh(model: &mut Model) -> Vec<Command<Effect, Event>> {
         .collect()
 }
 
+/// A line as a shell draws it.
+pub(super) fn line(n: Notice, public: bool) -> AccessLine {
+    AccessLine {
+        lockout: n.lockout,
+        alarm: n.lockout && public,
+        checking: n.checking,
+        text: n.text,
+    }
+}
+
 pub(super) fn view(model: &Model) -> Option<AccessView> {
     let machine = model.access.view.as_ref()?;
     if !enabled(model) {
         return None;
     }
     let status = status(model, machine);
-    let lockout = is_lockout(status.state());
     let public = model
         .config
         .as_ref()
         .is_some_and(|c| c.public_machines.contains(machine));
     let lines = view_lines(status.state())
         .into_iter()
-        .map(|text| AccessLine {
-            lockout: text.starts_with("lockout risk:"),
-            alarm: lockout && public && text.starts_with("lockout risk:"),
-            text,
-        })
+        .map(|n| line(n, public))
         .collect();
     Some(AccessView {
         machine: machine.clone(),

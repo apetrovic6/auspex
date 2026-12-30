@@ -26,6 +26,7 @@ const SCREEN: Screen = Screen {
     vars: false,
     inspector: false,
     panel: false,
+    preview: false,
     page: 20,
     matches: 3,
     listing_for: None,
@@ -657,12 +658,13 @@ fn a_typed_confirmation_takes_text_and_only_enter_submits() {
     for key in [
         ctrl('y'),
         ctrl('m'),
-        Key::plain(KeyCode::Tab),
         Key::plain(KeyCode::Up),
         Key::plain(KeyCode::F(5)),
     ] {
         assert_eq!(feed_one(key), NOTHING, "{key}");
     }
+    // Tab is no character of a name: it asks what the update would restart.
+    assert_eq!(feed_one(Key::plain(KeyCode::Tab)), ["PreviewAsked"]);
     // And no count or pending key survives into the dialog.
     let mut input = Input::default();
     let _ = feed(&mut input, &km, SCREEN, &chars("5g"));

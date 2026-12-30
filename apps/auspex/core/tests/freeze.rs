@@ -106,6 +106,8 @@ const fn end() -> ActionEnd {
         exit_code: Some(0),
         summary: Vec::new(),
         explanation: None,
+        preview: None,
+        switch_lock: None,
     }
 }
 

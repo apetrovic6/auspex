@@ -8,6 +8,7 @@
 //! only for the request the tab is waiting for.
 
 use auspex_domain::fleet::is_plain_name;
+use auspex_domain::vars::VarStatus;
 use crux_core::Command;
 use crux_core::render::render;
 
@@ -141,6 +142,14 @@ pub(super) fn answered(
         return Command::done();
     };
     open.pending = None;
+    if let Ok(report) = &answer {
+        let machine = open.view.machine.clone();
+        if report.rows.iter().any(|r| r.status == VarStatus::Missing) {
+            model.missing_vars.insert(machine);
+        } else {
+            model.missing_vars.remove(&machine);
+        }
+    }
     open.view.state = match answer {
         Ok(report) => VarsState::Read(report),
         Err(why) => VarsState::Failed(why),

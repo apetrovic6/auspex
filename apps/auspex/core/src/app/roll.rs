@@ -217,6 +217,29 @@ pub(super) struct Roll {
 }
 
 impl Roll {
+    /// A roll that is running, with nothing in it: for the preview's guard test.
+    #[cfg(test)]
+    pub(super) const fn running_for_test() -> Self {
+        Self {
+            log: RequestId(0),
+            status: Status::Running,
+            order: Vec::new(),
+            entries: BTreeMap::new(),
+            groups: Vec::new(),
+            free: VecDeque::new(),
+            parallel: 1,
+            ready_timeout_seconds: 0,
+            poll_interval_seconds: 0,
+            context: None,
+            kubeconfig: None,
+            tree_warnings: Vec::new(),
+            tree: None,
+            lock: RequestId(0),
+            left_cordoned: Vec::new(),
+            ids: BTreeMap::new(),
+        }
+    }
+
     pub(super) const fn active(&self) -> bool {
         !matches!(self.status, Status::Ended)
     }
@@ -927,6 +950,12 @@ pub(super) enum LockWait {
     },
     /// A reboot of this machine, confirmed.
     Reboot { id: RequestId, machine: String },
+    /// A preview of this pending system of this machine, confirmed.
+    Preview {
+        id: RequestId,
+        machine: String,
+        path: StorePath,
+    },
     /// The lock for a `u` is held and the repository is being read once more: `id` is that
     /// request, `lock` the lock's. The update starts only if the tree is still as the dialog
     /// showed it.
@@ -948,6 +977,7 @@ impl LockWait {
         match self {
             Self::Update { id, .. }
             | Self::Reboot { id, .. }
+            | Self::Preview { id, .. }
             | Self::UpdateTree { id, .. }
             | Self::Roll { id, .. } => *id,
         }
@@ -982,6 +1012,19 @@ pub(super) fn lock_for_reboot(model: &mut Model, machine: String) -> Command<Eff
     Command::all([lock_command(id, what), render()])
 }
 
+/// A preview was confirmed: take the fleet's lock, so that no other auspex updates the machine
+/// while its dry run holds the switch lock there.
+pub(super) fn lock_for_preview(
+    model: &mut Model,
+    machine: String,
+    path: StorePath,
+) -> Command<Effect, Event> {
+    let id = model.fresh_id();
+    let what = format!("preview {machine}");
+    model.lock_wait = Some(LockWait::Preview { id, machine, path });
+    Command::all([lock_command(id, what), render()])
+}
+
 /// The shell's answer about the lock.
 pub(super) fn lock_answered(
     model: &mut Model,
@@ -994,6 +1037,7 @@ pub(super) fn lock_answered(
     if let Err(why) = answer {
         let doing = match wait {
             LockWait::Reboot { .. } => "rebooting",
+            LockWait::Preview { .. } => "previewing",
             _ => "updating",
         };
         return model.notice(format!("not {doing}: {why}"));
@@ -1038,6 +1082,9 @@ pub(super) fn lock_answered(
             ])
         }
         LockWait::Reboot { machine, .. } => super::act::reboot_locked(model, machine, id),
+        LockWait::Preview { machine, path, .. } => {
+            super::act::preview_locked(model, machine, path, id)
+        }
         // Not the lock's answer: that is a tree look, which has its own.
         LockWait::UpdateTree { .. } => Command::done(),
         LockWait::Roll { planned, .. } => start(model, &planned, id),
@@ -1327,6 +1374,7 @@ fn begin(model: &mut Model, roll: &mut Roll, name: &str, out: &mut Vec<Command<E
             machine: name.to_owned(),
             flake,
             store_path: shown.store_path,
+            target: model.target_of(name),
             timeout_seconds,
         })
         .then_send(move |answer| Event::PreflightAnswered { id, answer }),

@@ -327,6 +327,8 @@ pub struct AccessConfig {
     /// What is shown of each inline key, by user and identity. Not part of what is compared:
     /// a key moved into a key file, where only its identity is known, is the same key.
     shown: Shown,
+    /// The fleet could not be looked at again after this side was read from it.
+    pub tree_unsure: bool,
 }
 
 type Shown = BTreeMap<String, BTreeMap<String, String>>;
@@ -358,7 +360,11 @@ pub fn parse_config(json: &str) -> Result<AccessConfig, String> {
         };
         items.insert(*name, item);
     }
-    Ok(AccessConfig { items, shown })
+    Ok(AccessConfig {
+        items,
+        shown,
+        tree_unsure: false,
+    })
 }
 
 /// Each user's keys as `{keys: [identity], files: [what was not read into identities]}`,
@@ -523,12 +529,16 @@ impl AccessConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AccessDiff {
     pub changes: Vec<Change>,
+    /// How many further changes there are than `changes` keeps.
+    pub more: usize,
     /// One sentence each, naming what changes.
     pub lockouts: Vec<String>,
     /// What should be read but locks nobody out.
     pub warnings: Vec<String>,
     /// Options that could not be evaluated on a side.
     pub unreadable: Vec<String>,
+    /// The tree may have changed while the pending side was read.
+    pub tree_unsure: bool,
 }
 
 /// The most changes kept for the view.
@@ -539,7 +549,10 @@ const MAX_SHOWN: usize = 160;
 /// Every difference between `old` (deployed) and `new` (pending), and the lockout rules.
 #[must_use]
 pub fn compare(old: &AccessConfig, new: &AccessConfig, login: Login<'_>) -> AccessDiff {
-    let mut out = AccessDiff::default();
+    let mut out = AccessDiff {
+        tree_unsure: new.tree_unsure,
+        ..AccessDiff::default()
+    };
     for (name, _) in OPTIONS {
         let (a, b) = (old.items.get(name), new.items.get(name));
         if a == Some(&Item::Failed) || b == Some(&Item::Failed) {
@@ -596,6 +609,7 @@ pub fn compare(old: &AccessConfig, new: &AccessConfig, login: Login<'_>) -> Acce
     rules_changed(&sides, login, &mut out.lockouts, &mut out.warnings);
     reverse_path_stricter(&sides, &mut out.lockouts);
     ports_forwarded(&sides, login, &mut out.lockouts, &mut out.warnings);
+    out.more = out.changes.len().saturating_sub(MAX_CHANGES);
     out.changes.truncate(MAX_CHANGES);
     out
 }
@@ -923,7 +937,10 @@ fn keys_removed(
     let user = clip(login.user);
     if lost == 0 {
     } else if new.is_empty() {
-        lockouts.push(format!("the last authorised key of {user} is removed"));
+        lockouts.push(format!(
+            "the last declared authorised key of {user} is removed \
+             (one kept on the machine is not seen)"
+        ));
     } else if lost == old.len() {
         lockouts.push(format!("none of {user}'s old authorised keys is kept"));
     } else {
@@ -974,7 +991,8 @@ fn password_off_without_keys(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<Stri
         && keyless(s.new, login.user)
     {
         out.push(format!(
-            "password login is turned off and {} has no authorised key",
+            "password login is turned off and no authorised key of {} is declared: \
+             cannot tell whether one is on the machine",
             clip(login.user)
         ));
     }
@@ -1046,10 +1064,15 @@ fn login_refused(s: &Sides<'_>, login: Login<'_>, out: &mut Vec<String>) {
         let keyless = matches!(now, Some("prohibit-password" | "without-password"))
             && was == Some("yes")
             && keyless(s.new, login.user);
-        if was != now && (shut || keyless) {
+        let now_said = now.unwrap_or_default();
+        if was != now && shut {
             out.push(format!(
-                "root may no longer log in (PermitRootLogin {})",
-                now.unwrap_or_default()
+                "root may no longer log in (PermitRootLogin {now_said})"
+            ));
+        } else if was != now && keyless {
+            out.push(format!(
+                "cannot tell whether root may still log in (PermitRootLogin {now_said}, \
+                 and no authorised key of root is declared)"
             ));
         }
     }
@@ -1356,6 +1379,8 @@ pub struct Notice {
     pub text: String,
     /// It is a lockout-class change.
     pub lockout: bool,
+    /// The comparison has not answered yet.
+    pub checking: bool,
 }
 
 /// Whether the state holds a lockout-class change: only a comparison can say so, and it only
@@ -1372,37 +1397,47 @@ fn unreadable_line(diff: &AccessDiff) -> String {
     )
 }
 
+const UNSURE_LINE: &str = "the tree may have changed (it could not be looked at again)";
+
+const fn plain(text: String) -> Notice {
+    Notice {
+        text,
+        lockout: false,
+        checking: false,
+    }
+}
+
+fn risk(lockout: &str) -> Notice {
+    Notice {
+        lockout: true,
+        ..plain(format!("lockout risk: {lockout}"))
+    }
+}
+
 /// What the update dialog says. Nothing only when everything was compared and nothing differs.
 #[must_use]
 pub fn dialog_lines(state: State<'_>) -> Vec<Notice> {
-    let plain = |text| Notice {
-        text,
-        lockout: false,
-    };
     match state {
-        State::Checking => vec![plain(
-            "checking the access options (ssh, firewall, network)…".to_owned(),
-        )],
+        State::Checking => vec![Notice {
+            checking: true,
+            ..plain("checking the access options (ssh, firewall, network)…".to_owned())
+        }],
         State::Cannot(why) => vec![plain(format!("cannot compare the access options: {why}"))],
         State::Compared(diff) => {
-            let mut out: Vec<Notice> = diff
-                .lockouts
-                .iter()
-                .map(|l| Notice {
-                    text: format!("lockout risk: {l}"),
-                    lockout: true,
-                })
-                .collect();
+            let mut out: Vec<Notice> = diff.lockouts.iter().map(|l| risk(l)).collect();
             out.extend(diff.warnings.iter().cloned().map(plain));
             if !diff.unreadable.is_empty() {
                 out.push(plain(unreadable_line(diff)));
             }
             if diff.lockouts.is_empty() && !diff.changes.is_empty() {
+                let count = diff.changes.len() + diff.more;
                 out.push(plain(format!(
-                    "{} access option{} changed (d shows them)",
-                    diff.changes.len(),
-                    if diff.changes.len() == 1 { "" } else { "s" }
+                    "{count} access option{} changed (d shows them)",
+                    if count == 1 { "" } else { "s" }
                 )));
+            }
+            if diff.tree_unsure {
+                out.push(plain(UNSURE_LINE.to_owned()));
             }
             out
         }
@@ -1411,26 +1446,28 @@ pub fn dialog_lines(state: State<'_>) -> Vec<Notice> {
 
 /// The lines of the diff view's "access" section.
 #[must_use]
-pub fn view_lines(state: State<'_>) -> Vec<String> {
+pub fn view_lines(state: State<'_>) -> Vec<Notice> {
     let State::Compared(diff) = state else {
-        return dialog_lines(state).into_iter().map(|n| n.text).collect();
+        return dialog_lines(state);
     };
-    let mut out: Vec<String> = diff
-        .lockouts
-        .iter()
-        .map(|l| format!("lockout risk: {l}"))
-        .collect();
-    out.extend(diff.warnings.iter().cloned());
+    let mut out: Vec<Notice> = diff.lockouts.iter().map(|l| risk(l)).collect();
+    out.extend(diff.warnings.iter().cloned().map(plain));
     out.extend(
         diff.changes
             .iter()
-            .map(|c| format!("{}: {} → {}", c.option, c.old, c.new)),
+            .map(|c| plain(format!("{}: {} → {}", c.option, c.old, c.new))),
     );
+    if diff.more > 0 {
+        out.push(plain(format!("and {} more", diff.more)));
+    }
     if !diff.unreadable.is_empty() {
-        out.push(unreadable_line(diff));
+        out.push(plain(unreadable_line(diff)));
+    }
+    if diff.tree_unsure {
+        out.push(plain(UNSURE_LINE.to_owned()));
     }
     if out.is_empty() {
-        out.push("no change in the compared options".to_owned());
+        out.push(plain("no change in the compared options".to_owned()));
     }
     out
 }

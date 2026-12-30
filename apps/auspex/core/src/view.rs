@@ -9,6 +9,17 @@ use auspex_domain::vars::VarsReport;
 
 use crate::effects::{ActionEnd, ActionKind, Generation};
 
+/// The preview of what an update would restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewView {
+    /// The machine.
+    pub machine: String,
+    /// The pending system it is of, as the update dialog shows it.
+    pub system: String,
+    /// What would happen, the stops and restarts first.
+    pub lines: Vec<auspex_domain::restarts::Line>,
+}
+
 /// Everything a shell draws, and nothing it has to compute.
 ///
 /// The machine rows are [`FleetReport::machines`]: the same values `--json` prints, so the
@@ -58,6 +69,8 @@ pub struct ViewModel {
     pub inspector: Option<InspectorView>,
     /// The option diff for the open diff view, when it has a machine to show it for.
     pub access: Option<AccessView>,
+    /// What an update would restart, while that is open.
+    pub preview: Option<PreviewView>,
     /// The user asked to quit and nothing is left running. The shell exits once it has drawn
     /// this: every outstanding request has been cancelled, and an action that was running has
     /// been killed, reaped and answered.
@@ -355,6 +368,8 @@ pub enum Mode {
 /// Which question is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
+    /// `y` makes a preview of what an update would restart.
+    Preview,
     /// Turn act mode on.
     Act,
     /// The checks before an update are running (the shell is reading the fleet repository and
@@ -419,6 +434,8 @@ pub struct AccessLine {
     pub lockout: bool,
     /// A lockout-class change on a public machine: shown in red.
     pub alarm: bool,
+    /// The comparison has not answered yet.
+    pub checking: bool,
 }
 
 /// A name the operator has to type to confirm an update.

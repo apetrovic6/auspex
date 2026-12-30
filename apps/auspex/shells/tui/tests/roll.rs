@@ -1577,6 +1577,7 @@ async fn a_node_is_committed_when_clan_is_spawned_and_not_before() {
                     log: None,
                     wait_seconds: 0,
                     poll_seconds: 0,
+                    preview: None,
                 },
                 move |_, end| {
                     let _ = tx.send(end);

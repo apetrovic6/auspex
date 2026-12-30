@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use auspex_core::{
     ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView,
-    HistoryView, JournalView, Mode, Phase, SourceStatus, VarsView, ViewModel,
+    HistoryView, JournalView, Mode, Phase, PreviewView, SourceStatus, VarsView, ViewModel,
 };
 use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
@@ -22,6 +22,7 @@ use auspex_domain::files;
 use auspex_domain::fleet::{Lint, TargetSource};
 use auspex_domain::observe::{HealthSource, StorePath};
 use auspex_domain::report::MachineReport;
+use auspex_domain::restarts::LineKind;
 use auspex_domain::status::Badge;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -73,6 +74,9 @@ pub struct Ui {
     /// first did. A question is answered only after it has been on screen for
     /// [`QUESTION_DWELL`]: see [`Ui::key`].
     pub confirm_seen: Option<(u64, Instant)>,
+    /// The preview the last frame drew (its machine and system), and when a frame first did. It
+    /// opens by itself, so it takes no key before [`QUESTION_DWELL`] has passed.
+    pub preview_seen: Option<(String, Instant)>,
 }
 
 /// How long a question must have been on screen, whole, before a key may answer it.
@@ -99,7 +103,7 @@ impl Ui {
         keymap: &Keymap,
         now: Instant,
     ) -> Vec<Event> {
-        if self.question_unseen(view, now) {
+        if self.question_unseen(view, now) || self.preview_unseen(view, now) {
             return Vec::new();
         }
         let query = view
@@ -142,6 +146,17 @@ impl Ui {
             events.extend(self.key(Key::char(c), view, since_refresh, keymap, now));
         }
         events
+    }
+
+    /// A preview is over the screen and was drawn less than [`QUESTION_DWELL`] ago: the key
+    /// was meant for what it covered.
+    fn preview_unseen(&self, view: &ViewModel, now: Instant) -> bool {
+        view.confirm.is_none()
+            && !self.input.typing(view.inspector.is_some())
+            && view.preview.as_ref().is_some_and(|p| {
+                !matches!(&self.preview_seen, Some((seen, since))
+                    if *seen == p.system && now.saturating_duration_since(*since) >= QUESTION_DWELL)
+            })
     }
 
     /// A question is open that has not been on screen, whole, for [`QUESTION_DWELL`] at `now`.
@@ -291,6 +306,23 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
         ui.input
             .inspector
             .draw(frame, over, inspector, theme, ui.frame, ctx.now);
+    }
+    // It opens by itself when its answer arrives, so it lies over whatever is open.
+    let typing = ui.input.typing(view.inspector.is_some());
+    ui.preview_seen = match (&view.preview, typing) {
+        (Some(p), false) => match ui.preview_seen.take() {
+            Some((seen, since)) if seen == p.system => Some((seen, since)),
+            _ => Some((p.system.clone(), ctx.now)),
+        },
+        _ => None,
+    };
+    if let Some(preview) = view.preview.as_ref().filter(|_| !typing) {
+        ui.input.preview_of.clone_from(&preview.machine);
+        let over = Rect {
+            height: main.height + prompt_row.height,
+            ..main
+        };
+        draw_preview(frame, over, preview, ui, ctx);
     }
     // A question counts as drawn only if all of it fitted; one that did not (a small pane, a
     // resize that shrank it) starts its dwell afresh when it does.
@@ -1403,11 +1435,11 @@ fn confirm_tail(confirm: &ConfirmView, cells: usize, theme: &Theme) -> Vec<Line<
     }
     tail.push(Line::default());
     let hint = match confirm.kind {
+        ConfirmKind::Update => "y confirms; Tab previews; else no",
         ConfirmKind::Refused => "any key closes",
         ConfirmKind::Checking | ConfirmKind::CheckingCluster => "any key cancels",
-        ConfirmKind::UpdateTyped | ConfirmKind::RebootTyped => {
-            "Enter confirms the exact name; Esc cancels"
-        }
+        ConfirmKind::UpdateTyped => "Enter confirms the name; Tab previews; Esc cancels",
+        ConfirmKind::RebootTyped => "Enter confirms the exact name; Esc cancels",
         _ => "y confirms; any other key cancels",
     };
     tail.extend(
@@ -1606,6 +1638,68 @@ fn draw_confirm(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(lines), inner);
     whole
+}
+
+/// The preview of what an update would restart, scrollable, its lines wrapped.
+fn draw_preview(
+    frame: &mut Frame,
+    area: Rect,
+    preview: &PreviewView,
+    ui: &mut Ui,
+    ctx: &Context<'_>,
+) {
+    let theme = ctx.theme;
+    frame.render_widget(Clear, area);
+    let title = format!(" would restart: {} → {} ", preview.machine, preview.system);
+    let cells = usize::from(area.width.saturating_sub(2)).max(1);
+    let rows: Vec<(LineKind, String)> = preview
+        .lines
+        .iter()
+        .flat_map(|l| wrap(&l.text, cells).into_iter().map(move |t| (l.kind, t)))
+        .collect();
+    let height = usize::from(area.height.saturating_sub(2));
+    let last_start = rows.len().saturating_sub(height.max(1));
+    ui.input.preview_scroll = ui.input.preview_scroll.min(last_start);
+    let start = ui.input.preview_scroll;
+    let position = if rows.len() > height {
+        format!(
+            "{}–{}/{}  ",
+            start + 1,
+            (start + height).min(rows.len()),
+            rows.len()
+        )
+    } else {
+        String::new()
+    };
+    let update = ctx.keymap.keys_for(Action::Update).join(" ");
+    let block = Block::bordered()
+        .title(Span::styled(
+            cut(&title, usize::from(area.width.saturating_sub(4))),
+            theme.style(Role::Title),
+        ))
+        .title_bottom(Span::styled(
+            format!(" {position}{update} update  q/esc close "),
+            theme.style(Role::Dim),
+        ))
+        .border_style(theme.style(Role::Dim))
+        .style(theme.base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let shown: Vec<Line> = rows
+        .into_iter()
+        .skip(start)
+        .take(height)
+        .map(|(kind, text)| {
+            let role = match kind {
+                LineKind::Heading => Role::Title,
+                LineKind::Marked => Role::Warning,
+                LineKind::Unit | LineKind::Other => Role::Text,
+                LineKind::Note => Role::Dim,
+            };
+            Line::from(Span::styled(text, theme.style(role)))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
 }
 
 /// The package diff overlay (`d`): the selected machine's full list, scrollable.

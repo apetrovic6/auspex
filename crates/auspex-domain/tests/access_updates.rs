@@ -25,6 +25,11 @@ fn an_ordinary_update_asks_for_no_name_and_a_real_lockout_does() {
         let new = side(&file["base"], &row["after"]);
         let d = compare(&old, &new, login);
         let lockout = row["lockout"].as_bool().unwrap();
+        // A row that should differ and does not tests nothing.
+        let alike = row["alike"].as_bool().unwrap();
+        if (row["before"] == row["after"]) != alike {
+            wrong.push(format!("{}: alike is {}", row["name"], !alike));
+        }
         if d.lockouts.is_empty() == lockout || !d.unreadable.is_empty() {
             wrong.push(format!(
                 "{}: lockouts {:?}, unreadable {:?}",

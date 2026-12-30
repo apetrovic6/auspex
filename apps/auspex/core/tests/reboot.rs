@@ -156,6 +156,8 @@ fn the_typed_name_reboots_the_selected_machine_under_the_fleets_lock() {
             exit_code: None,
             summary: Vec::new(),
             explanation: None,
+            preview: None,
+            switch_lock: None,
         },
     );
     assert_eq!(s.unlocks, [s.lock_requests[0].id]);
@@ -181,6 +183,8 @@ fn every_end_lets_the_lock_go_and_probes_the_machine_again() {
                 exit_code: None,
                 summary: Vec::new(),
                 explanation: None,
+                preview: None,
+                switch_lock: None,
             },
         );
         assert_eq!(s.unlocks, [s.lock_requests[0].id], "{result:?}");
@@ -514,6 +518,8 @@ fn quitting_during_a_reboot_says_it_goes_ahead() {
             exit_code: None,
             summary: Vec::new(),
             explanation: None,
+            preview: None,
+            switch_lock: None,
         },
     );
     assert!(s.view().quit);

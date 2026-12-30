@@ -36,6 +36,9 @@ use crate::text::lossy;
 /// The most one side may print.
 pub const STDOUT_CAP: usize = 512 * 1024;
 
+/// What the last look at the tree has at least, however much the evaluations used.
+pub const LAST_LOOK: Duration = Duration::from_secs(5);
+
 /// The most of a reason that is kept.
 const WHY_CHARS: usize = 300;
 
@@ -45,6 +48,9 @@ const DEAD_PROXY: &str = "http://127.0.0.1:1";
 /// The deployed side, the pending one and the tree the pending one is: `HEAD`'s commit when the
 /// tree was clean before and after both evaluations, else `None`. Or why they cannot be
 /// compared.
+///
+/// When the look after them failed, the tree is the one seen before and the pending side says so
+/// ([`AccessConfig::tree_unsure`]).
 pub type AccessAnswer = Result<(AccessConfig, AccessConfig, Option<String>), String>;
 
 /// What the comparison runs with.
@@ -113,6 +119,11 @@ pub fn eval_argv(installable: &str) -> Vec<String> {
     ]
 }
 
+/// What is left of the one budget.
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 /// The flake as it was at `commit`.
 fn at_commit(flake: &FlakeRef, commit: &DeployedCommit) -> String {
     let reference = flake.shallow_safe();
@@ -123,16 +134,14 @@ fn at_commit(flake: &FlakeRef, commit: &DeployedCommit) -> String {
 /// `HEAD`'s commit when no tracked file has changes: then the worktree, which the pending side
 /// is evaluated from, is that commit. Judged by the same look as the update dialog's
 /// ([`tree_state`]), so the two cannot disagree about what counts as a change.
+/// The inner error is a look that failed, which says nothing about the tree.
 async fn clean_head(
     git: &GitParams<'_>,
     dir: &Path,
     cancel: &CancellationToken,
-) -> Result<Option<String>, Cancelled> {
+) -> Result<Result<Option<String>, String>, Cancelled> {
     let tree = tree_state(git, dir, cancel).await?;
-    Ok(tree
-        .ok()
-        .filter(|t| t.changed_files == 0)
-        .and_then(|t| t.head))
+    Ok(tree.map(|t| t.head.filter(|_| t.changed_files == 0)))
 }
 
 fn installable(reference: &str, machine: &str) -> String {
@@ -168,7 +177,7 @@ pub async fn access(
     };
     let mut git = GitParams::new();
     git.program = params.git;
-    git.timeout = params.timeout;
+    git.timeout = left(deadline);
     let object = format!("{}^{{commit}}", commit.id());
     let args = ["rev-parse", "--verify", "--quiet", &object];
     match git_offline(&git, &dir, &args, 4096, cancel).await? {
@@ -181,14 +190,15 @@ pub async fn access(
         }
         Err(e) => return Ok(Err(clip(&e.into_message()))),
     }
-    let before = clean_head(&git, &dir, cancel).await?;
+    git.timeout = left(deadline);
+    let before = clean_head(&git, &dir, cancel).await?.ok().flatten();
     let old = installable(&at_commit(flake, commit), machine);
     let new = installable(flake.as_str(), machine);
     let old = match side(params, "deployed", &old, deadline, cancel).await? {
         Ok(c) => c,
         Err(why) => return Ok(Err(why)),
     };
-    let new = match side(params, "pending", &new, deadline, cancel).await? {
+    let mut new = match side(params, "pending", &new, deadline, cancel).await? {
         Ok(c) => c,
         Err(why) => return Ok(Err(why)),
     };
@@ -197,8 +207,14 @@ pub async fn access(
             return Ok(Err(format!("the {which} configuration: {why}")));
         }
     }
-    let after = clean_head(&git, &dir, cancel).await?;
-    let tree = before.filter(|b| after.as_ref() == Some(b));
+    // Both sides are read: a lockout found in them must not be lost to a late look.
+    git.timeout = left(deadline).max(LAST_LOOK);
+    let tree = if let Ok(after) = clean_head(&git, &dir, cancel).await? {
+        before.filter(|b| after.as_ref() == Some(b))
+    } else {
+        new.tree_unsure = true;
+        before
+    };
     Ok(Ok((old, new, tree)))
 }
 

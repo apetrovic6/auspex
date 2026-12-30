@@ -51,6 +51,7 @@ fn dirty_and_unpushed() -> PreflightAnswer {
             edits: Edits::Digest(DIGEST.to_owned()),
         }),
         closure: Ok(vec![(StorePath::new(GLIBC).unwrap(), 2_469_606_195)]),
+        present: None,
     }
 }
 
@@ -241,6 +242,7 @@ const DIGEST: &str = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3
 
 fn request(flake: &str) -> PreflightRequest {
     PreflightRequest {
+        target: None,
         id: RequestId(1),
         machine: "luna".to_owned(),
         flake: flake.to_owned(),
@@ -321,6 +323,7 @@ async fn the_real_backend_answers_both_checks_from_git_and_nix_and_runs_exactly_
                 (StorePath::new(GLIBC).unwrap(), 1000),
                 (StorePath::new(SYSTEM).unwrap(), 2000)
             ]),
+            present: None,
         }
     );
     // git: one status, in the fleet directory.
@@ -707,6 +710,7 @@ async fn a_lockout_risk_is_never_dropped_for_room_and_is_red_on_a_public_machine
         text: text.to_owned(),
         lockout: true,
         alarm: true,
+        checking: false,
     };
     let mut confirm = question(ConfirmKind::UpdateTyped, true);
     confirm.access = vec![

@@ -313,6 +313,7 @@ async fn the_gate_before_ssh_refuses_a_frozen_machine() {
             log: None,
             wait_seconds: 1,
             poll_seconds: 1,
+            preview: None,
         },
         move |_, end| {
             let _ = tx.send(end);
@@ -389,6 +390,7 @@ fn request(machine: &str) -> auspex_core::ActionRequest {
         log: None,
         wait_seconds: 1,
         poll_seconds: 1,
+        preview: None,
     }
 }
 

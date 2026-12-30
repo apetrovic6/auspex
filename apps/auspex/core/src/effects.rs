@@ -603,6 +603,8 @@ pub struct PreflightRequest {
     pub flake: String,
     /// The pending toplevel, whose closure is sized.
     pub store_path: StorePath,
+    /// The machine, to ask which of that closure it has already.
+    pub target: Option<String>,
     /// `timeouts.diff`.
     pub timeout_seconds: u64,
 }
@@ -617,6 +619,8 @@ pub struct PreflightAnswer {
     /// known. The core leaves out the paths the machine already has (when it knows its closure)
     /// and sums the rest.
     pub closure: Result<Vec<(StorePath, u64)>, String>,
+    /// The paths of the closure the machine itself said it has, when it could be asked.
+    pub present: Option<std::collections::BTreeSet<StorePath>>,
 }
 
 impl Operation for PreflightRequest {
@@ -652,16 +656,21 @@ pub enum ActionKind {
     Build,
     /// `systemctl reboot` on the machine, over ssh, and a wait for it to come back.
     Reboot,
+    /// The preview of what an update would restart: build here, copy to the machine, and run
+    /// the new system's `switch-to-configuration dry-activate` there as root. Switches nothing.
+    Preview,
 }
 
 impl ActionKind {
-    /// The word for the status bar and the confirmation: `update`, `build`, `reboot`.
+    /// The word for the status bar and the confirmation: `update`, `build`, `reboot`,
+    /// `preview`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Update => "update",
             Self::Build => "build",
             Self::Reboot => "reboot",
+            Self::Preview => "preview",
         }
     }
 }
@@ -716,6 +725,9 @@ pub struct ActionRequest {
     pub wait_seconds: u64,
     /// A reboot: how often that wait tries, in seconds (`update.poll_interval`).
     pub poll_seconds: u64,
+    /// A preview: the pending system the operator was shown, the only one that is built,
+    /// copied and tried. `None` for the others.
+    pub preview: Option<StorePath>,
 }
 
 impl ActionRequest {
@@ -733,6 +745,12 @@ impl ActionRequest {
             ActionKind::Reboot => {
                 return format!(
                     "rebooting {} over ssh: nothing is drained or cordoned",
+                    sanitize_line(&self.machine)
+                );
+            }
+            ActionKind::Preview => {
+                return format!(
+                    "preview of {}: built here, copied there, dry run as root; nothing is switched",
                     sanitize_line(&self.machine)
                 );
             }
@@ -797,6 +815,12 @@ pub struct ActionEnd {
     /// Plain words about a deploy that failed at ssh, and the fix
     /// ([`auspex_domain::act::explain_ssh_failure`]).
     pub explanation: Option<String>,
+    /// A preview that succeeded: the lines the dry run printed, sanitised, which the core reads
+    /// with [`auspex_domain::restarts::parse`].
+    pub preview: Option<Vec<String>>,
+    /// Set by a preview that lost sight of its dry run, which may then hold the switch lock of
+    /// the machine: until when. The shell sends [`crate::Event::SwitchLockFree`] at that time.
+    pub switch_lock: Option<String>,
 }
 
 impl Operation for ActionRequest {

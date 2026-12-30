@@ -591,6 +591,35 @@ pub(crate) async fn connect(
     Ok(outcome)
 }
 
+/// Whether a shared connection to `target` is there now. Asked of ssh each time, never
+/// connecting.
+pub(crate) async fn connected(
+    target: &Target,
+    params: &ProbeParams<'_>,
+    cancel: &CancellationToken,
+) -> Result<bool, Cancelled> {
+    let mut options = SshOptions::new(params.control_dir.as_str());
+    options.connect_timeout = params.connect_timeout;
+    options.control_persist = params.control_persist;
+    options.operation = auspex_domain::fleet::SshOperation::Check;
+    let (Ok(args), Ok(mut cmd)) = (ssh_args(target, &options), params.ssh_command()) else {
+        return Ok(false);
+    };
+    cmd.args(&args);
+    let limits = Limits {
+        stdout: STDOUT_CAP,
+        stderr: STDERR_CAP,
+        memory: None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(params.connect_timeout.seconds());
+    let ran = run(cmd, None, OnExit::LeaveGroup, limits, deadline, cancel).await;
+    match ran.map(|r| r.end) {
+        Ok(End::Cancelled) => Err(Cancelled),
+        Ok(End::Exited(status)) => Ok(status.success()),
+        _ => Ok(false),
+    }
+}
+
 /// A check never connects; only a missing master starts the separately bounded approval.
 async fn connect_once(
     target: &Target,

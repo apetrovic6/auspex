@@ -17,7 +17,7 @@
 │ ✓    titan         │> y▏                                                                        │h uncommitted       │
 │ ✗    triton        │that is not cypramundi                                                      │                    │
 │ !    vulcan        │                                                                            │                    │
-│                    │Enter confirms the exact name; Esc cancels                                  │GiB free            │
+│                    │Enter confirms the name; Tab previews; Esc cancels                          │GiB free            │
 │                    └────────────────────────────────────────────────────────────────────────────┘                    │
 │                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
 │                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │

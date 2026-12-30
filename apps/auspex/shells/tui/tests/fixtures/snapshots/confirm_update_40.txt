@@ -13,7 +13,7 @@
 │nixos-system-luna-25.11.20261101.6a2  │
 │f1c0? y/N                             │
 │                                      │
-│y confirms; any other key cancels     │
+│y confirms; Tab previews; else no     │
 └──────────────────────────────────────┘
 │ ✗    triton          unreachable     │
 │ !    vulcan          eval error      │

@@ -516,6 +516,7 @@ impl Internal for auspex_core::effects::PreflightAnswer {
         Self {
             tree: Err(internal_error(why)),
             closure: Err(internal_error(why)),
+            present: None,
         }
     }
 }
@@ -538,6 +539,8 @@ impl Internal for auspex_core::ActionEnd {
             exit_code: None,
             summary: vec![internal_error(why)],
             explanation: None,
+            preview: None,
+            switch_lock: None,
         }
     }
 }

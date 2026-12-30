@@ -10,7 +10,7 @@
 │update luna to g1j4m7qa               │
 │nixos-system-luna-25.11? y/N          │
 │                                      │
-│y confirms; any other key cancels     │
+│y confirms; Tab previews; else no     │
 └──────────────────────────────────────┘
 fleet demo:omnissiah
 OBSERVE │ settled │ 0 pending │ prom: o…

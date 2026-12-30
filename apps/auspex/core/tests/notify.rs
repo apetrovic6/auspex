@@ -143,6 +143,8 @@ fn end(result: ActionResult) -> ActionEnd {
         exit_code: None,
         summary: vec!["secret output".to_owned()],
         explanation: None,
+        preview: None,
+        switch_lock: None,
     }
 }
 

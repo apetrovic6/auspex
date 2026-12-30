@@ -56,7 +56,7 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s` and `X` onl
 
 | Key | What it does |
 |---|---|
-| `u` | Act mode only. Runs the checks below, then asks `update luna to 0a1b2c3d nixos-system-luna-…? y/N` (the pending system as the detail panel shows it, hash prefix first; the machine's name typed, for a public one), then runs exactly `clan machines update --host-key-check strict --flake <fleet> -- luna` with the fleet's pinned `clan` (found from its lock, never from `PATH`). One machine, named, validated against the inventory; one action at a time. |
+| `u` | Act mode only. Runs the checks below, then asks `update luna to 0a1b2c3d nixos-system-luna-…? y/N` (the pending system as the detail panel shows it, hash prefix first; the machine's name typed, for a public one), then runs exactly `clan machines update --host-key-check strict --flake <fleet> -- luna` with the fleet's pinned `clan` (found from its lock, never from `PATH`). One machine, named, validated against the inventory; one action at a time. Tab in the question asks what the update would restart (see below). |
 | `U` | Act mode only. Updates **every machine with an update pending**, rolling per tag (see *Updating everything* below): one question for the whole plan (the order, what runs in parallel, what is skipped and why), then each machine goes through the checks of `u` at its turn. Frozen machines are skipped, and while it is unknown which are frozen `U` refuses outright, as `u` does. TUI only: `--plain` and `--json` never have it. |
 | `b` | Builds the machine's pending system here (`nix build --no-link --print-out-paths --no-write-lock-file <fleet>#nixosConfigurations.luna.config.system.build.toplevel`; `darwinConfigurations.<m>.system` for darwin). Changes nothing on any machine, so it needs no act mode. Refused for a machine of another system than this one. |
 | `s` | Act mode only. Suspends the TUI and opens `ssh` to the selected machine (see below); when ssh ends the TUI is back, and the status bar says `ssh to luna exited (code N)`. |
@@ -173,7 +173,9 @@ says how many machines were not compared.
 It costs two `nix eval` runs, only when the dialog or `d` asks, under `timeouts.diff` and
 `eval.max_memory_mb`. Answers from a clean tree are reused while the tree is unchanged. The
 dialog never shows an answer about another tree than the one it looked at: it asks once more,
-then says the fleet keeps changing.
+then says the fleet keeps changing. The look at the tree after the two evaluations has at least
+5 s of its own; if it fails all the same, what was found still counts (a lockout asks for the
+name), the dialog says the tree may have changed, and the answer is not reused.
 
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
 not there, and nix may build nothing. An input that is not in the store is "cannot compare".
@@ -197,6 +199,71 @@ second `Ctrl-C`) kills the whole process group, waits until it is gone, logs the
 `cancelled` and only then exits; a third `Ctrl-C` stops waiting for that answer (the shell still
 gives the kill up to 5 s to finish). `SIGTERM`, `SIGINT` and
 `SIGHUP` take the same path without the question.
+
+### What would the update restart?
+
+**Tab in the update dialog** asks for a preview, after saying what it does: it builds the pending
+system here, copies it to the machine and runs that system's
+`switch-to-configuration dry-activate` there as root. Only `y` starts it. It switches nothing and
+sets no profile or boot entry, **but the dry run does run things on the machine** (see below). It
+never runs by itself, from `U`, `--json` or a refresh.
+
+1. Root is checked on the machine (root, or `sudo -n`, which fails rather than ask).
+2. `nix build` **here**, whatever `deploy.buildHost` says. The result must be the system the dialog
+   showed, so the update finds or gets exactly this build. Where the inventory names another build
+   host, or none, the question says so.
+3. **What the dry run would run is read from the built system**, before anything is copied. Only
+   these are let through, by name and content: nixpkgs' `users` script, sops-nix's secrets steps,
+   and nixpkgs' `switchInhibitors` and `no-nix-channel` pre-switch checks. Anything else is no
+   preview, naming it. In particular clan's `password-store` and `age` secret backends are refused:
+   their installers call themselves dry-activatable and replace the live secrets. So are snippets
+   and checks your fleet defines, and a `sops-install-secrets` that is not a compiled program.
+   Of `bin/switch-to-configuration` only the line naming its checks is read: a fleet that
+   replaces that script is not noticed.
+4. `nix copy --to ssh-ng://[user@]host --no-check-sigs --substitute-on-destination <system>`, with
+   `BatchMode=yes`, no control master, and the target's port and options in `NIX_SSHOPTS`.
+5. The dry run, limited to 120 s **on the machine** by `timeout`.
+
+The answer lists what would be stopped, restarted, reloaded and started, stops and restarts first.
+Units that can cut you off or matter most are marked with why (`sshd`, the network daemons, the
+firewall, VPNs, k3s and kubelet, `docker`, `display-manager`). A line auspex does not know is shown
+as it is. Not in the list: **user units**, what only a reboot brings in (kernel, initrd, kernel
+parameters), and services that restart because a secret changed under `sysusers` or `userborn`.
+`j`/`k` scroll, `u` asks about updating the previewed machine, `q` closes; Tab in the next dialog
+shows it again. The answer is dropped when the fleet is read again or the machine's pending or
+deployed system changes.
+
+**What still happens on the machine, as root:**
+
+- the `users` script, which resets the modes of `/root` and `/home`;
+- sops-nix decrypts the **pending** system's secrets into a new directory under `/run/secrets.d` and
+  leaves them there, and removes `/run/secrets` if it is not a symlink. The live secrets are not
+  replaced;
+- `/run/nixos` (the directory, the switch lock, the dry activation's own lists), a sync of the
+  store's filesystem, syslog;
+- the closure stays in the store, with no garbage collector root.
+
+clan generates a missing var before it builds, which can give another system than the previewed
+one. auspex says so when the vars tab (`v`) last showed one missing.
+
+**The switch lock.** If you stop or quit during the dry run, or it times out, or the connection is
+lost, it may go on for up to 130 s and holds the lock, on which an update fails half-way. auspex
+then refuses `u`, `X`, `U` (for that machine) and a new preview until the time is over. Another
+auspex, or a `clan machines update` by hand, does not know.
+
+There is no preview, and the update stays possible as before, when the machine is a Mac or of
+another system than this one, the fleet repository has uncommitted changes (clan builds such a tree
+without its dirty revision), the dry run would run something not on the list above, the machine
+cannot be reached, root needs a password, the build or copy fails, or the script exits non-zero,
+prints more than 256 KiB, or never says it got to the activation.
+
+The preview is an action: one at a time, under the fleet's lock, stopped by quitting, its output in
+the Log tab. The action log records it as a `build`, with "preview" in its detail.
+
+The disk check of `u` asks the machine which paths of the pending closure it has already (one
+`nix-store --check-validity`), so that what a preview copied is not counted twice. It asks only
+over a shared ssh connection that is already there, never opening one for this; without one the
+estimate is as if nothing had been asked.
 
 ## Rebooting a machine: `X`
 

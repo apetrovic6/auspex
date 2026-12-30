@@ -373,6 +373,7 @@ fn request(kind: ActionKind, machine: &str, system: Option<&str>, flake: &str) -
         log: None,
         wait_seconds: 0,
         poll_seconds: 0,
+        preview: None,
     }
 }
 

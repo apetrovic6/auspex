@@ -398,12 +398,13 @@ Design-level; refine after step 3.
 - **Package diff:** `nix path-info -r --store ssh-ng://<host>` against the new closure,
   compared by name and version in Rust (nvd-style). Kernel, systemd and major-version bumps
   are highlighted.
-- **Service restart preview:** `switch-to-configuration dry-activate` on the target.
+- **Service restart preview:** `switch-to-configuration dry-activate` on the target. *Done*
+  (AUS-22 part 2): Tab in the update dialog, for machines clan builds here. See the auspex README.
 - **Lockout warning:** highlight changes to openssh, firewall and networking options; red on
   public hosts. This feeds the typed-confirmation rule.
 - **Option-level diff** between deployed and pending. *Done* (AUS-22 part 1): a fixed list of
   option subtrees, one `nix eval` per side, lockout-class changes ask for the typed name. See
-  the auspex README. The `dry-activate` restart preview above is AUS-22's other part.
+  the auspex README.
 - **Generations:** a generations list, and rollback to one. After a deploy, if the machine
   stops answering or units fail within a few minutes, offer a one-key rollback.
 - **A per-machine timeline** (deploys, reboots, failures), and closure size per deploy. Built
