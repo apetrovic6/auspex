@@ -31,7 +31,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -111,13 +111,38 @@ struct RowSlot {
     exit_code: Option<i32>,
     /// What happened to the machine before its row closes: the drain, the update's summary.
     notes: Vec<String>,
-    /// Disconnects when the row's task is done with the log ([`Shell::record_left`]).
-    written: std::sync::mpsc::Receiver<()>,
+}
+
+/// How long [`Shell::record_left`] tries for the lock on the held rows.
+const ROWS_LOCK_WAIT: Duration = Duration::from_millis(500);
+
+/// Counts a row's task as at the log for as long as it lives ([`Shell::record_left`]).
+struct AtTheLog(Arc<AtomicUsize>);
+
+impl AtTheLog {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for AtTheLog {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// How long [`Shell::terminate`] waits for the core to stop what runs (and uncordon what it can)
 /// before it cancels everything.
 pub const TERMINATE_BOUND: Duration = Duration::from_secs(20);
+
+/// The detail of a row closed because the loop thread panicked.
+fn left_detail(notes: Vec<String>, lines: &[String]) -> String {
+    let mut detail = notes;
+    detail.push("auspex panicked before this was over".to_owned());
+    detail.extend(lines.iter().cloned());
+    detail.join(" | ")
+}
 
 /// The core, the adapters behind it, and every request in flight.
 pub struct Shell {
@@ -187,6 +212,12 @@ pub struct Shell {
     /// Action-log rows held open for the machines of an update of all, by the core's run number:
     /// a machine's row is closed when its run ends, with how it ended (drain, update, wait).
     rows: Mutex<HashMap<u64, RowSlot>>,
+    /// Cancelled when the loop thread has panicked: every row still open closes as interrupted,
+    /// saying `left_lines` ([`Shell::record_left`]).
+    left: CancellationToken,
+    left_lines: OnceLock<Vec<String>>,
+    /// How many rows' tasks are not done with the log yet.
+    at_the_log: Arc<AtomicUsize>,
     /// The id of each deploy's row, by [`DeployedNote::action`], sent once the row is finished:
     /// where what the deploy made is written ([`Shell::record_deployed`]).
     made: Mutex<HashMap<RequestId, oneshot::Receiver<ActionId>>>,
@@ -248,6 +279,9 @@ impl Shell {
             locks: Mutex::new(HashMap::new()),
             cordons: Arc::new(Cordons::default()),
             rows: Mutex::new(HashMap::new()),
+            left: CancellationToken::new(),
+            left_lines: OnceLock::new(),
+            at_the_log: Arc::default(),
             made: Mutex::new(HashMap::new()),
             view_ssh: Semaphore::new(1),
             exit_report: Mutex::new(Vec::new()),
@@ -1428,24 +1462,15 @@ impl Shell {
         new: NewAction,
         deploy: Option<RequestId>,
     ) -> oneshot::Sender<Outcome> {
-        self.log_row_then(new, deploy, None)
-    }
-
-    /// [`Shell::log_row`], with `done` dropped when the row's task is over.
-    fn log_row_then(
-        self: &Arc<Self>,
-        new: NewAction,
-        deploy: Option<RequestId>,
-        done_with_log: Option<std::sync::mpsc::Sender<()>>,
-    ) -> oneshot::Sender<Outcome> {
         let (done, outcome) = oneshot::channel();
         let shell = Arc::clone(self);
         let (written, row) = oneshot::channel();
         if let Some(deploy) = deploy {
             lock(&self.made).insert(deploy, row);
         }
+        let at_the_log = AtTheLog::new(&self.at_the_log);
         self.tasks.spawn(async move {
-            let _done_with_log = done_with_log;
+            let _at_the_log = at_the_log;
             let Some(log) = shell.action_log().await else {
                 return;
             };
@@ -1457,12 +1482,24 @@ impl Shell {
                 }
             };
             // The sender is dropped without a result only if the action's task is gone
-            // (a panic): the row then says so rather than staying "running".
-            let outcome = outcome.await.unwrap_or(Outcome {
-                result: LoggedResult::Interrupted,
-                exit_code: None,
-                detail: None,
-            });
+            // (a panic): the row then says so rather than staying "running". A result that is
+            // there counts before the loop's panic does.
+            let outcome = tokio::select! {
+                biased;
+                outcome = outcome => outcome.unwrap_or(Outcome {
+                    result: LoggedResult::Interrupted,
+                    exit_code: None,
+                    detail: None,
+                }),
+                () = shell.left.cancelled() => Outcome {
+                    result: LoggedResult::Interrupted,
+                    exit_code: None,
+                    detail: Some(left_detail(
+                        Vec::new(),
+                        shell.left_lines.get().map_or(&[], Vec::as_slice),
+                    )),
+                },
+            };
             match log.finish(id, outcome).await {
                 // Nobody waits unless the machine says what it runs.
                 Ok(()) => drop(written.send(id)),
@@ -1472,35 +1509,39 @@ impl Shell {
         done
     }
 
-    /// The loop thread panicked and auspex is going, with no way out that closes rows: closes the
-    /// open ones now, naming what is still cordoned with the commands (`lines`), and waits for them
-    /// to be written, at most [`REAP_GRACE`]. Called from the panic hook, so it takes no lock it
-    /// would wait for.
+    /// The loop thread panicked and auspex is going, with no way out that closes rows: closes
+    /// every open one now, naming what is still cordoned with the commands (`lines`), and waits
+    /// for them to be written, at most [`REAP_GRACE`]. Called from the panic hook, so no wait
+    /// here is without a limit.
     pub fn record_left(&self, lines: &[String]) {
-        let mut rows = match self.rows.try_lock() {
-            Ok(rows) => rows,
-            Err(std::sync::TryLockError::Poisoned(rows)) => rows.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+        // Tried again and again: a task holds this lock for a moment. Where the panicking thread
+        // holds it itself (a panic inside `open_row`) no try gets it: those rows still close,
+        // below, with `lines`, but without their notes (the drain, the update's summary) and
+        // exit code.
+        let until = std::time::Instant::now() + ROWS_LOCK_WAIT;
+        let held = loop {
+            match self.rows.try_lock() {
+                Ok(mut rows) => break std::mem::take(&mut *rows),
+                Err(TryLockError::Poisoned(rows)) => break std::mem::take(&mut *rows.into_inner()),
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => break HashMap::new(),
+            }
         };
-        let held = std::mem::take(&mut *rows);
-        drop(rows);
-        let written: Vec<_> = held
-            .into_values()
-            .map(|slot| {
-                let mut detail = slot.notes;
-                detail.push("auspex panicked before this was over".to_owned());
-                detail.extend(lines.iter().cloned());
-                let _ = slot.sender.send(Outcome {
-                    result: LoggedResult::Interrupted,
-                    exit_code: slot.exit_code,
-                    detail: Some(detail.join(" | ")),
-                });
-                slot.written
-            })
-            .collect();
+        for slot in held.into_values() {
+            let _ = slot.sender.send(Outcome {
+                result: LoggedResult::Interrupted,
+                exit_code: slot.exit_code,
+                detail: Some(left_detail(slot.notes, lines)),
+            });
+        }
+        // After the sends above, which the rows' tasks then see first.
+        let _ = self.left_lines.set(lines.to_vec());
+        self.left.cancel();
         let until = std::time::Instant::now() + REAP_GRACE;
-        for row in written {
-            let _ = row.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+        while self.at_the_log.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1710,7 +1751,6 @@ impl Shell {
     fn open_row(self: &Arc<Self>, key: u64, machine: &str, note: Option<&str>) {
         let mut held = lock(&self.rows);
         let slot = held.entry(key).or_insert_with(|| {
-            let (done, written) = std::sync::mpsc::channel();
             let row = NewAction {
                 kind: LoggedKind::Deploy,
                 machine: machine.to_owned(),
@@ -1718,10 +1758,9 @@ impl Shell {
                 fleet_dirty: None,
             };
             RowSlot {
-                sender: self.log_row_then(row, Some(RequestId(key)), Some(done)),
+                sender: self.log_row(row, Some(RequestId(key))),
                 exit_code: None,
                 notes: Vec::new(),
-                written,
             }
         });
         if let Some(note) = note {
@@ -1924,6 +1963,12 @@ impl Shell {
             };
             shell.forget(op.id);
             let started = started.load(Ordering::SeqCst);
+            // The switch runs in a unit of its own on the machine and goes on without auspex, which
+            // only stops a rollback on its way out.
+            let left_switching = matches!(
+                ran,
+                Ok(Did::Rollback(RollbackEnd::Cancelled { sent: true }))
+            );
             let mut end = match ran {
                 Ok(Did::Ran(ran)) => {
                     action_end(&shell.output, key, &op, gate_refused, started, ran)
@@ -1933,6 +1978,10 @@ impl Shell {
                 Ok(Did::Rollback(end)) => rollback_end(&shell.output, key, &op, end),
                 Err(why) => panicked_end(&shell.output, key, &op, gate_refused, started, &why),
             };
+            if left_switching {
+                let machine = auspex_domain::text::sanitize_line(&op.machine);
+                lock(&shell.exit_report).push(format!("{machine}: {}", end.summary.join(" | ")));
+            }
             if may_hold.load(Ordering::SeqCst) {
                 end.switch_lock = Some(switch_lock_until());
             }
@@ -2569,6 +2618,8 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
+    use auspex_effects::deploylog::Identity;
+
     use super::*;
 
     #[test]
@@ -3430,5 +3481,190 @@ if [ ! -e '{first}' ]; then : > '{first}'; exec sleep 300; fi
             ActionResult::Cancelled
         );
         assert_eq!(end(ActionKind::Build, run, false), ActionResult::Cancelled);
+    }
+
+    fn logged_shell(dir: &std::path::Path) -> (Arc<Shell>, OpenParams) {
+        let params = OpenParams::new(
+            dir.join("state").join("log.sqlite"),
+            Identity {
+                who: "tester".to_owned(),
+                host: "testhost".to_owned(),
+                auspex_version: "0.0.0-test".to_owned(),
+            },
+            // Not the log's own place: the log refuses to live in the fleet's repository.
+            dir.join("fleet"),
+        );
+        let shell = Shell::new(
+            Backend::Demo(crate::demo::Demo::default()),
+            Log::memory(),
+            Duration::from_secs(1),
+        );
+        shell.set_action_log(params.clone());
+        (shell, params)
+    }
+
+    async fn only_detail(params: OpenParams) -> String {
+        let log = ActionLog::open(params).await.unwrap();
+        let rows = log.recent("luna", 10).await.unwrap();
+        log.close().await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows[0].detail.clone().unwrap_or_default()
+    }
+
+    /// A lone `u`, `b` or `R` and a freeze: the row's sender is its task's alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loop_panic_closes_a_row_that_is_not_held_by_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, params) = logged_shell(dir.path());
+        let sender = shell.log_row(
+            NewAction {
+                kind: LoggedKind::Reboot,
+                machine: "luna".to_owned(),
+                fleet_commit: None,
+                fleet_dirty: None,
+            },
+            None,
+        );
+
+        shell.record_left(&["give luna back".to_owned()]);
+
+        assert_eq!(
+            only_detail(params).await,
+            "auspex panicked before this was over | give luna back"
+        );
+        drop(sender);
+    }
+
+    /// Another thread has the lock for a moment: waited for, so the row keeps its notes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loop_panic_waits_a_little_for_the_held_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, params) = logged_shell(dir.path());
+        shell.open_row(1, "luna", Some("drained"));
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let other = Arc::clone(&shell);
+        let holder = std::thread::spawn(move || {
+            let rows = lock(&other.rows);
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            drop(rows);
+        });
+        is_locked.recv().unwrap();
+
+        shell.record_left(&[]);
+
+        holder.join().unwrap();
+        assert_eq!(
+            only_detail(params).await,
+            "drained | auspex panicked before this was over"
+        );
+    }
+
+    /// The panicking thread has the lock itself: no wait gets it, and the row closes anyway.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loop_panic_that_holds_the_rows_still_closes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, params) = logged_shell(dir.path());
+        shell.open_row(1, "luna", Some("drained"));
+        let rows = lock(&shell.rows);
+
+        shell.record_left(&["give luna back".to_owned()]);
+
+        drop(rows);
+        assert_eq!(
+            only_detail(params).await,
+            "auspex panicked before this was over | give luna back"
+        );
+    }
+
+    /// A rollback of luna under way: the script was sent to a fake ssh that never answers it.
+    #[cfg(unix)]
+    async fn rolling_back(dir: &std::path::Path) -> (Arc<Shell>, OpenParams) {
+        let sent = dir.join("sent");
+        let ssh = script(
+            dir,
+            &format!(
+                r#"case " $* " in *" -O "*) exit 0;; esac
+[ -z "$(cat)" ] && exit 0
+: > '{}'
+exec sleep 60"#,
+                sent.display()
+            ),
+        );
+        let real =
+            crate::backend::Real::for_actions("nix".into(), None).with_ssh(ssh, &dir.join("c"));
+        let shell = Shell::new(
+            Backend::Real(Box::new(real)),
+            Log::memory(),
+            Duration::from_secs(1),
+        );
+        let (_, params) = logged_shell(dir);
+        shell.set_action_log(params.clone());
+        let store = auspex_domain::observe::StorePath::new(MADE).unwrap();
+        let op = auspex_core::effects::ActionRequest {
+            wait_seconds: 1,
+            poll_seconds: 1,
+            id: RequestId(1),
+            kind: ActionKind::Rollback,
+            machine: "luna".to_owned(),
+            class: MachineClass::Nixos,
+            system: None,
+            flake: "/fleet".to_owned(),
+            build_host: None,
+            target: Some("root@luna".to_owned()),
+            log: None,
+            preview: None,
+            rollback: Some(auspex_core::Chosen {
+                number: 57,
+                store: store.clone(),
+                shown: store.clone(),
+                profile: 58,
+                profile_store: store,
+            }),
+        };
+        shell.start_action(op, |_, _| {});
+        let started = std::time::Instant::now();
+        while !sent.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "the script was never sent: {:?}",
+                shell.log.lines()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (shell, params)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loop_panic_closes_the_row_of_a_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, params) = rolling_back(dir.path()).await;
+
+        shell.record_left(&[]);
+
+        assert_eq!(
+            only_detail(params).await,
+            "auspex panicked before this was over"
+        );
+        shell.terminate().await;
+    }
+
+    /// A signal ends in [`Shell::terminate_with`]: the exit report says where to look.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_during_a_rollback_is_in_the_exit_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, _) = rolling_back(dir.path()).await;
+
+        shell.terminate().await;
+
+        assert_eq!(
+            shell.exit_report(),
+            [
+                "luna: stopped waiting: a switch to generation 57 may go on on the machine. \
+              Look with: journalctl -u nixos-rebuild-switch-to-configuration"
+            ]
+        );
     }
 }

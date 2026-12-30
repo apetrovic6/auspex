@@ -292,14 +292,20 @@ pub type Tui = ratatui::Terminal<ratatui::backend::CrosstermBackend<Screen>>;
 ///
 /// The terminal cannot be taken.
 pub fn init() -> io::Result<Tui> {
-    crossterm::terminal::enable_raw_mode()?;
+    // On failure the caller only says so and exits: neither its words nor the restore may wait
+    // long for a terminal nobody reads.
+    crossterm::terminal::enable_raw_mode().inspect_err(|_| end())?;
     let mut screen = Screen::default();
     crossterm::execute!(screen, crossterm::terminal::EnterAlternateScreen)
         .and_then(|()| {
             ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(Screen::default()))
         })
-        // The caller only says so and exits: not with the shell left in raw mode.
-        .inspect_err(|_| restore())
+        // Not with the shell left in raw mode.
+        .inspect_err(|_| {
+            end();
+            restore();
+            restore_given_up();
+        })
 }
 
 /// What `ratatui::restore` does, on [`Screen`]: raw mode off, the alternate screen left.
@@ -347,8 +353,8 @@ mod tests {
         assert!(state.ending(), "SIGTERM counts with ssh there too");
     }
 
-    /// Progress restarts the limit: 7 s of writing against a limit of 5 s, with a reader that
-    /// takes some every half second, ten times more often than it has to.
+    /// Progress restarts the limit: some 1.4 s of writing against a limit of 1 s, with a reader
+    /// that takes some every 100 ms, ten times more often than it has to.
     #[test]
     fn a_slow_reader_gets_everything_from_an_auspex_that_is_ending() {
         let (mut reader, writer) = pipe();
@@ -360,14 +366,14 @@ mod tests {
             let mut got = 0;
             let mut chunk = vec![0; 16 * 1024];
             loop {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(100));
                 match io::Read::read(&mut reader, &mut chunk).unwrap() {
                     0 => return got,
                     n => got += n,
                 }
             }
         });
-        write_waiting(&state, Duration::from_secs(5), &writer, &sent).unwrap();
+        write_waiting(&state, Duration::from_secs(1), &writer, &sent).unwrap();
         drop(writer);
         assert_eq!(read.join().unwrap(), total);
         assert!(!state.gave_up());

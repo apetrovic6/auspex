@@ -279,6 +279,8 @@ impl Drop for Pty {
         // A test that failed must not leave auspex (or the fake ssh under it) running.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A paused reader would sleep for good, holding the master: it drains and ends.
+        self.read_again();
     }
 }
 

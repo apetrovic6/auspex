@@ -165,7 +165,7 @@ fn wchan_readable(t: &Tools) -> bool {
 /// Until one thread of `pty`'s process is waiting for room on the terminal: in `nanosleep` in ten
 /// samples running, some 200 ms. auspex has other short sleeps (lock retries, polls of a child),
 /// none that lasts so long in these runs. Any thread: a log line is written by the one that has it.
-fn wait_until_blocked(pty: &Pty) {
+fn wait_until_blocked(pty: &mut Pty) {
     let start = Instant::now();
     let comm = format!("/proc/{}/comm", pty.pid);
     let tasks = format!("/proc/{}/task", pty.pid);
@@ -177,6 +177,12 @@ fn wait_until_blocked(pty: &Pty) {
             common::pty::threads(pty.pid)
         );
         std::thread::sleep(Duration::from_millis(20));
+        // A zombie keeps its name and would be sampled for good.
+        assert!(
+            pty.running(),
+            "auspex exited before it waited for the terminal: {:?}",
+            pty.wait_exit()
+        );
         if !std::fs::read_to_string(&comm).is_ok_and(|c| c.starts_with("auspex")) {
             continue;
         }
@@ -217,7 +223,7 @@ fn a_signal_ends_a_headless_run_whose_log_lines_cannot_be_written() {
     let mut pty = spawn(&cmd, t.get("setsid"));
     pty.stop_reading();
     std::fs::write(dir.path().join("go"), "").unwrap();
-    wait_until_blocked(&pty);
+    wait_until_blocked(&mut pty);
     pty.signal(Signal::TERM);
     assert_eq!(pty.wait_exit().code(), Some(143));
 }
@@ -344,11 +350,44 @@ fn a_signal_ends_a_headless_run_whose_report_cannot_be_written() {
     // Until the main thread is waiting for room to write the report, which is due only after
     // the demo's scan and its wait for the counts of files (some 30 s): a signal before that
     // ends the run on the ordinary way out.
-    wait_until_blocked(&pty);
+    wait_until_blocked(&mut pty);
     std::thread::sleep(PAUSE);
     assert!(pty.running(), "it waits for the terminal");
     pty.signal(Signal::TERM);
     assert_eq!(pty.wait_exit().code(), Some(143));
+}
+
+/// The terminal cannot be taken (no controlling terminal) and stderr is one nobody reads: the
+/// complaint about it must not hold the exit.
+#[test]
+fn a_start_that_fails_ends_auspex_while_stderr_is_not_read() {
+    let Some(t) = tools(&["setsid", "sh", "sleep"]) else {
+        return;
+    };
+    let dir = tempdir();
+    let built = auspex(dir.path());
+    // Held back until the terminal is full. The second `setsid` leaves the controlling terminal
+    // behind, and waits, so that the status is auspex's.
+    let mut cmd = Command::new(t.get("sh"));
+    cmd.arg("-c")
+        .arg(format!(
+            "while [ ! -e '{go}' ]; do '{sleep}' 0.02; done; \
+             exec '{setsid}' --wait \"$0\" --demo </dev/null >/dev/null",
+            go = dir.path().join("go").display(),
+            sleep = t.get("sleep").display(),
+            setsid = t.get("setsid").display(),
+        ))
+        .arg(built.get_program());
+    for (k, v) in built.get_envs() {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    let mut pty = spawn(&cmd, t.get("setsid"));
+    pty.stop_reading();
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    assert_eq!(pty.wait_exit().code(), Some(2));
 }
 
 /// A `clan` that starts a child of its own and waits, both pids recorded.
