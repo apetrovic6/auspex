@@ -254,8 +254,10 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     let area = frame.area();
     let theme = ctx.theme;
     frame.render_widget(Block::default().style(theme.base()), area);
-    let [main, prompt_row, status_row] = Layout::vertical([
+    let offered = offer_lines(view, area, ctx);
+    let [main, offer_rows, prompt_row, status_row] = Layout::vertical([
         Constraint::Fill(1),
+        Constraint::Length(u16::try_from(offered.len()).unwrap_or(0)),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -273,6 +275,7 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
         draw_list(frame, main, view, ui, theme);
     }
 
+    frame.render_widget(Paragraph::new(offered), offer_rows);
     draw_prompt_row(frame, prompt_row, view, ui, ctx);
     draw_status(frame, status_row, view, ui, ctx);
 
@@ -334,6 +337,30 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
         },
         _ => None,
     };
+}
+
+/// The offers to roll back, above the prompt row: the first one, and how many more there are.
+/// Wrapped, so its key is never cut off, and at most a third of a small pane.
+fn offer_lines(view: &ViewModel, area: Rect, ctx: &Context<'_>) -> Vec<Line<'static>> {
+    let Some(first) = view.offers.first() else {
+        return Vec::new();
+    };
+    let key = |action| {
+        ctx.keymap
+            .keys_for(action)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "unbound".to_owned())
+    };
+    let mut text = crate::history::offer(first, &key(Action::Rollback), &key(Action::History));
+    if view.offers.len() > 1 {
+        let _ = write!(text, " (+{} more)", view.offers.len() - 1);
+    }
+    wrap(&text, usize::from(area.width).max(1))
+        .into_iter()
+        .take(usize::from(area.height / 3).max(1))
+        .map(|l| Line::from(Span::styled(l, ctx.theme.style(Role::Warning))))
+        .collect()
 }
 
 fn draw_list(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, theme: &Theme) {
@@ -1090,17 +1117,30 @@ pub fn help_lines(keymap: &Keymap) -> Vec<(String, String)> {
 }
 
 fn help_entries(keymap: &Keymap, room: Option<usize>) -> Vec<(String, String)> {
+    let keys_of = |a| {
+        let keys = keymap.keys_for(a);
+        if keys.is_empty() {
+            "(unbound)".to_owned()
+        } else {
+            keys.join(" ")
+        }
+    };
     Action::ALL
         .into_iter()
+        // Shares the reboot's row: every row of the overlay costs a short pane a badge.
+        .filter(|a| *a != Action::Rollback)
         .map(|a| {
-            let keys = keymap.keys_for(a);
-            let keys = if keys.is_empty() {
-                "(unbound)".to_owned()
-            } else {
-                keys.join(" ")
-            };
+            let mut keys = keys_of(a);
             let brief = room.is_some_and(|room| a.description().width() > room);
             let what = match a {
+                Action::Reboot => {
+                    keys = format!("{keys} {}", keys_of(Action::Rollback));
+                    if brief {
+                        "reboot / roll back".to_owned()
+                    } else {
+                        "reboot / roll back (act mode)".to_owned()
+                    }
+                }
                 // Its key inside the tab is whatever scans.
                 Action::Vars if !brief => keymap.keys_for(Action::Refresh).first().map_or_else(
                     || "vars tab".to_owned(),
@@ -1439,7 +1479,9 @@ fn confirm_tail(confirm: &ConfirmView, cells: usize, theme: &Theme) -> Vec<Line<
         ConfirmKind::Refused => "any key closes",
         ConfirmKind::Checking | ConfirmKind::CheckingCluster => "any key cancels",
         ConfirmKind::UpdateTyped => "Enter confirms the name; Tab previews; Esc cancels",
-        ConfirmKind::RebootTyped => "Enter confirms the exact name; Esc cancels",
+        ConfirmKind::RebootTyped | ConfirmKind::RollbackTyped => {
+            "Enter confirms the exact name; Esc cancels"
+        }
         _ => "y confirms; any other key cancels",
     };
     tail.extend(
@@ -1954,7 +1996,7 @@ fn draw_history(
     };
     frame.render_widget(Clear, rect);
     let width = usize::from(rect.width.saturating_sub(2)).max(1);
-    let rows: Vec<(HKind, String)> = history::lines(history)
+    let rows: Vec<(HKind, String)> = history::lines_with(history, ui.input.history_cursor)
         .into_iter()
         .flat_map(|(kind, text)| indented(&text, width).into_iter().map(move |r| (kind, r)))
         .collect();
@@ -1963,7 +2005,7 @@ fn draw_history(
     // Where the other section starts, as far as the view can scroll.
     ui.input.history_jump = rows
         .iter()
-        .position(|(kind, text)| *kind == HKind::Heading && text.starts_with("generations"))
+        .position(|(kind, _)| *kind == HKind::Section)
         .map_or(0, |row| row.min(last_start));
     let jumps = ctx.keymap.keys_for(Action::Detail);
     let jump = jumps
@@ -1971,6 +2013,17 @@ fn draw_history(
         .find(|k| *k == "tab")
         .or_else(|| jumps.first())
         .map_or_else(String::new, |k| format!("{k} section  "));
+    // A moved cursor is brought onto the screen; scrolling alone never moves it.
+    if std::mem::take(&mut ui.input.history_follow)
+        && let Some(at) = rows.iter().position(|(kind, _)| *kind == HKind::Cursor)
+    {
+        let height = inner_height.max(1);
+        if at < ui.input.history_scroll {
+            ui.input.history_scroll = at;
+        } else if at >= ui.input.history_scroll + height {
+            ui.input.history_scroll = at + 1 - height;
+        }
+    }
     ui.input.history_scroll = ui.input.history_scroll.min(last_start);
     let start = ui.input.history_scroll;
     let position = if inner_height > 0 && rows.len() > inner_height {
@@ -2010,7 +2063,7 @@ fn draw_history(
         .take(inner_height)
         .map(|(kind, text)| {
             let role = match kind {
-                HKind::Heading => Role::Title,
+                HKind::Heading | HKind::Section | HKind::Cursor => Role::Title,
                 HKind::Row => Role::Text,
                 HKind::Note => Role::Dim,
                 HKind::Trouble => Role::Warning,

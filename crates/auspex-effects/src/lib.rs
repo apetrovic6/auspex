@@ -148,6 +148,7 @@ pub mod ntfy;
 pub mod preflight;
 pub mod prometheus;
 pub mod reboot;
+pub mod rollback;
 pub mod runners;
 pub mod ssh;
 pub mod vars;

@@ -19,6 +19,7 @@
 //! - The journal of a failed unit: [`Event::Journal`], see `app/journal.rs`.
 //! - A machine's timeline and generations: [`Event::History`], see `app/history.rs`.
 //! - The vars tab: [`Event::Vars`], see `app/vars.rs`.
+//! - Rolling back ([`Event::Rollback`]) and the offer after an update: see `app/rollback.rs`.
 //! - Freezing: [`Event::ToggleFreeze`] (`f`) keeps a machine out of every update; see
 //!   `app/freeze.rs` for the two sources of a freeze and what "unknown" does.
 //!
@@ -47,16 +48,18 @@ pub use config::{
 pub use crux_core::Core;
 pub use effects::{
     AccessRequest, ActionEnd, ActionKind, ActionRequest, ActionResult, AwaitAnswer, AwaitRequest,
-    BehindAnswer, BehindRequest, DeployedNote, Effect, FilesAnswer, FilesRequest, ForgeHeadAnswer,
-    ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, Generation, GenerationsAnswer,
-    GenerationsRequest, InspectAnswer, InspectOp, InspectRequest, JournalAnswer, JournalRequest,
-    KubeAnswer, KubeOp, KubeReply, KubeRequest, LogOp, LogRequest, NotifyRequest, PreflightAnswer,
-    PreflightRequest, RequestId, RunnersRequest, ShellEnd, ShellRequest, TimelineAnswer,
-    TimelineRequest, VarsAnswer, VarsRequest,
+    BaselineRequest, BehindAnswer, BehindRequest, Chosen, DeployedNote, Effect, FilesAnswer,
+    FilesRequest, ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest,
+    Generation, GenerationsAnswer, GenerationsRequest, InspectAnswer, InspectOp, InspectRequest,
+    JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest, LogOp, LogRequest,
+    NotifyRequest, PreflightAnswer, PreflightRequest, RequestId, RunnersRequest, ShellEnd,
+    ShellRequest, TimelineAnswer, TimelineRequest, VarsAnswer, VarsRequest, WatchAnswer,
+    WatchRequest,
 };
 pub use view::{
     AccessLine, AccessView, ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView,
-    GenerationsState, HistoryView, InspectorView, JournalState, JournalView, Mode, Phase,
-    PreviewView, RefreshView, RollMachineView, RollState, RollStatus, RollView, SearchView,
-    SourceStatus, TimelineState, TypedView, VarsState, VarsView, ViewModel,
+    GenerationsState, HistoryView, InspectorView, JournalState, JournalView, Mode, OfferTrouble,
+    OfferView, OfferedGeneration, Phase, PreviewView, RefreshView, RollMachineView, RollState,
+    RollStatus, RollView, SearchView, SourceStatus, TimelineState, TypedView, VarsState, VarsView,
+    ViewModel,
 };

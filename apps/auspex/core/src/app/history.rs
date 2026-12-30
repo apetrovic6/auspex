@@ -33,6 +33,8 @@ pub const TIMELINE_TIMEOUT_SECONDS: u64 = 10;
 /// An update that has ended and whose machine has not been probed since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Awaited {
+    /// The deploy, as [`DeployedNote::action`] names it.
+    pub(super) action: RequestId,
     /// The system the update was confirmed for.
     pub(super) confirmed: StorePath,
     /// What the machine ran when the update began, when it had said.
@@ -56,6 +58,26 @@ pub(super) struct Open {
     view: HistoryView,
     timeline: Option<RequestId>,
     generations: Option<RequestId>,
+}
+
+impl Open {
+    /// What the view shows.
+    pub(super) const fn view(&self) -> &HistoryView {
+        &self.view
+    }
+
+    /// Moves the cursor `by` rows, staying in the list.
+    pub(super) fn move_cursor(&mut self, by: i64) {
+        let GenerationsState::Read(generations) = &self.view.generations else {
+            return;
+        };
+        let last = generations.list.len().saturating_sub(1);
+        let to = i64::try_from(self.view.cursor)
+            .unwrap_or(i64::MAX)
+            .saturating_add(by)
+            .max(0);
+        self.view.cursor = usize::try_from(to).unwrap_or(last).min(last);
+    }
 }
 
 /// Why nothing is asked of `row`, if nothing is.
@@ -135,6 +157,7 @@ pub(super) fn press(model: &mut Model) -> Command<Effect, Event> {
             darwin,
             timeline: TimelineState::Loading,
             generations: state,
+            cursor: 0,
         },
         timeline: Some(timeline),
         generations,
@@ -247,6 +270,7 @@ pub(super) fn probed(model: &mut Model, name: &str) -> Command<Effect, Event> {
         return Command::done();
     }
     Command::notify_shell(DeployedNote {
+        action: awaited.action,
         machine: name.to_owned(),
         system,
         revision: observed.configuration_revision.clone(),

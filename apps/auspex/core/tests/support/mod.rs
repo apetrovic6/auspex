@@ -10,12 +10,13 @@
 use std::collections::BTreeMap;
 
 use auspex_core::effects::{
-    AccessRequest, ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
-    DeployedClosureRequest, DeployedNote, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest,
-    ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InspectRequest, InventoryRequest,
-    JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest,
+    AccessRequest, ActionRequest, AlertsRequest, AwaitRequest, BaselineRequest, BehindRequest,
+    CacheRequest, DeployedClosureRequest, DeployedNote, EvalAnswer, EvalRequest, FilesRequest,
+    FleetLockRequest, ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InspectRequest,
+    InventoryRequest, JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest,
     PendingClosureRequest, PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest,
     RunnersRequest, SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest, VarsRequest,
+    WatchRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -128,6 +129,7 @@ pub fn full_config() -> Config {
         access_check: false,
         public_machines: std::collections::BTreeSet::new(),
         preflight_timeout_seconds: 90,
+        watch_seconds: 0,
         freeze: FreezeConfig::default(),
         rolling: auspex_core::RollingConfig::default(),
         files: None,
@@ -172,6 +174,10 @@ pub struct Shell {
     pub caches: Vec<Request<CacheRequest>>,
     pub resolves: Vec<Request<ResolveRequest>>,
     pub journals: Vec<Request<JournalRequest>>,
+    pub watches: Vec<Request<WatchRequest>>,
+    pub baselines: Vec<Request<BaselineRequest>>,
+    /// The id of every action request, in order.
+    pub issued_actions: Vec<RequestId>,
     pub timelines: Vec<Request<TimelineRequest>>,
     pub generations: Vec<Request<GenerationsRequest>>,
     pub made: Vec<DeployedNote>,
@@ -247,6 +253,9 @@ impl Shell {
             caches: Vec::new(),
             resolves: Vec::new(),
             journals: Vec::new(),
+            watches: Vec::new(),
+            baselines: Vec::new(),
+            issued_actions: Vec::new(),
             timelines: Vec::new(),
             generations: Vec::new(),
             made: Vec::new(),
@@ -354,9 +363,19 @@ impl Shell {
                     self.journals.push(r);
                 }
                 Effect::Timeline(r) => {
+                    self.issued.push(r.operation.id);
                     self.timelines.push(r);
                 }
+                Effect::Baseline(r) => {
+                    self.issued.push(r.operation.id);
+                    self.baselines.push(r);
+                }
+                Effect::Watch(r) => {
+                    self.issued.push(r.operation.id);
+                    self.watches.push(r);
+                }
                 Effect::Generations(r) => {
+                    self.issued.push(r.operation.id);
                     self.generations.push(r);
                 }
                 Effect::Deployed(r) => self.made.push(r.operation),
@@ -382,6 +401,7 @@ impl Shell {
                 }
                 Effect::RunAction(r) => {
                     self.issued.push(r.operation.id);
+                    self.issued_actions.push(r.operation.id);
                     self.actions.push(r);
                 }
                 Effect::LoadFreezes(mut r) => {

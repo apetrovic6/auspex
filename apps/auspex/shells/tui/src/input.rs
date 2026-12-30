@@ -7,7 +7,7 @@
 //!
 //! Esc's precedence, first that applies: a prompt is cancelled; the help overlay closes; the
 //! package diff closes; the log closes; the narrow layout's detail view closes; a half-typed count or sequence is
-//! dropped. Only then is Esc an ordinary key (by default, quit).
+//! dropped; an offer to roll back is dismissed. Only then is Esc an ordinary key (by default, quit).
 
 use std::time::Duration;
 
@@ -107,6 +107,10 @@ pub struct Input {
     /// What is typed and scrolled in the config inspector (`i`); whether it is open is the
     /// core's ([`Screen::inspector`]).
     pub inspector: crate::inspector::Inspector,
+    /// The history view's keys move the cursor over the generations, not the view.
+    pub history_cursor: bool,
+    /// The next frame scrolls the history view so the cursor is on it.
+    pub history_follow: bool,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -135,6 +139,8 @@ pub struct Screen {
     pub panel: bool,
     /// The core's restart preview is open, over everything else: it takes every key.
     pub preview: bool,
+    /// An offer to roll back is on screen.
+    pub offer: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -163,6 +169,7 @@ impl Screen {
             inspector: view.inspector.is_some(),
             panel: view.inspector.as_ref().is_some_and(|i| i.panel.is_some()),
             preview: view.preview.is_some(),
+            offer: !view.offers.is_empty(),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -260,6 +267,9 @@ impl Input {
                 self.pending.clear();
                 return Vec::new();
             }
+            if screen.offer && !screen.help_open {
+                return vec![Event::OfferDismiss];
+            }
         }
         // A digit is a count unless the keymap binds it (and `0` only continues one).
         if self.pending.is_empty()
@@ -323,7 +333,10 @@ impl Input {
         // A typed confirmation takes text, so its keys are not "y or anything": every
         // character goes to the core, which keeps only what a machine name can contain,
         // and only Enter with the exact name confirms.
-        if matches!(kind, ConfirmKind::UpdateTyped | ConfirmKind::RebootTyped) {
+        if matches!(
+            kind,
+            ConfirmKind::UpdateTyped | ConfirmKind::RebootTyped | ConfirmKind::RollbackTyped
+        ) {
             return typed_confirmation_key(key);
         }
         let yes = matches!(key.text(), Some('y' | 'Y'))
@@ -363,7 +376,7 @@ impl Input {
             return self.journal_action(action, n, half, from == ReadFrom::Top);
         }
         if screen.history {
-            return self.history_action(action, n, half);
+            return self.history_action(action, n, half, screen, keymap);
         }
         if screen.vars {
             return self.vars_action(action, n, half);
@@ -381,15 +394,17 @@ impl Input {
             Action::Act => vec![Event::ToggleAct],
             // Observe mode: the key does nothing but say why. The core refuses too (it is the
             // one that must), but only this layer knows which key the operator bound to act.
-            Action::Update | Action::UpdateAll | Action::Shell | Action::Reboot if !screen.act => {
-                let key = keymap
-                    .keys_for(Action::Act)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| "unbound".to_owned());
-                self.message = Some(format!("act mode is off ({key})"));
+            Action::Update
+            | Action::UpdateAll
+            | Action::Shell
+            | Action::Reboot
+            | Action::Rollback
+                if !screen.act =>
+            {
+                self.act_is_off(keymap);
                 Vec::new()
             }
+            Action::Rollback => vec![Event::Rollback],
             Action::Update => vec![Event::UpdateSelected],
             Action::UpdateAll => vec![Event::UpdateAll],
             Action::Build => vec![Event::BuildSelected],
@@ -462,6 +477,8 @@ impl Input {
             }
             Action::History => {
                 self.history_scroll = 0;
+                self.history_jump = 0;
+                self.history_cursor = false;
                 vec![Event::History]
             }
             Action::Inspect => {
@@ -507,6 +524,7 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
+            | Action::Rollback
             | Action::Freeze => {}
         }
         Vec::new()
@@ -560,20 +578,63 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
+            | Action::Rollback
             | Action::Freeze => {}
         }
         Vec::new()
     }
 
+    fn act_is_off(&mut self, keymap: &Keymap) {
+        let key = keymap
+            .keys_for(Action::Act)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "unbound".to_owned());
+        self.message = Some(format!("act mode is off ({key})"));
+    }
+
     /// What an action does while the history view is open: scroll it, read it again, or close
     /// it. Nothing else, as for the diff.
-    fn history_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
+    fn history_action(
+        &mut self,
+        action: Action,
+        n: usize,
+        half: usize,
+        screen: Screen,
+        keymap: &Keymap,
+    ) -> Vec<Event> {
         let step = n.saturating_mul(half / 2).max(1);
+        if self.history_cursor {
+            let rows = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+            let by = match action {
+                Action::Down => Some(rows(n)),
+                Action::Up => Some(-rows(n)),
+                Action::HalfPageDown => Some(rows(step)),
+                Action::HalfPageUp => Some(-rows(step)),
+                Action::Top => Some(i64::MIN),
+                Action::Bottom => Some(i64::MAX),
+                _ => None,
+            };
+            if let Some(by) = by {
+                self.history_follow = true;
+                return vec![Event::HistoryCursor(by)];
+            }
+        }
         match action {
             Action::Quit => return vec![Event::HistoryClose],
             // Again: read it again. The others open over it.
             Action::Journal | Action::History | Action::Vars | Action::Inspect => {
                 return self.open_view(action);
+            }
+            Action::Rollback if !screen.act => self.act_is_off(keymap),
+            Action::Rollback if self.history_cursor => return vec![Event::Rollback],
+            Action::Rollback => {
+                let key = keymap
+                    .keys_for(Action::Detail)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "unbound".to_owned());
+                self.message = Some(format!("choose a generation first ({key})"));
             }
             Action::Down => self.history_scroll = self.history_scroll.saturating_add(n),
             Action::Up => self.history_scroll = self.history_scroll.saturating_sub(n),
@@ -585,7 +646,9 @@ impl Input {
             Action::Bottom => self.history_scroll = usize::MAX,
             // To the generations, and from there back to the timeline.
             Action::Detail => {
-                self.history_scroll = if self.history_scroll < self.history_jump {
+                self.history_cursor = !self.history_cursor;
+                self.history_follow = self.history_cursor;
+                self.history_scroll = if self.history_cursor {
                     self.history_jump
                 } else {
                     0
@@ -672,6 +735,7 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
+            | Action::Rollback
             | Action::Freeze
             | Action::Inspect => {}
         }
@@ -720,6 +784,7 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
+            | Action::Rollback
             | Action::Freeze
             | Action::Inspect => {}
         }
@@ -785,6 +850,7 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
+            | Action::Rollback
             | Action::Freeze
             | Action::Inspect => {}
         }

@@ -362,6 +362,7 @@ async fn nothing_runs_without_act_mode_or_before_the_answer() {
 
 fn request(kind: ActionKind, machine: &str, system: Option<&str>, flake: &str) -> ActionRequest {
     ActionRequest {
+        rollback: None,
         id: RequestId(1),
         kind,
         machine: machine.to_owned(),

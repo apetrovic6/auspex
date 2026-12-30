@@ -14,8 +14,8 @@ use auspex_core::effects::{
     KubeRequest, LogOp, PreflightAnswer, PreflightRequest,
 };
 use auspex_core::{
-    AlertmanagerConfig, Config, ConfirmKind, Event, FreezeConfig, Mode, Phase, RollState,
-    RollStatus, RollingConfig, SavedFreezes,
+    AlertmanagerConfig, Config, ConfirmKind, Event, FreezeConfig, Mode, OfferTrouble, Phase,
+    RollState, RollStatus, RollingConfig, SavedFreezes, WatchAnswer,
 };
 use auspex_domain::notify::{Counts, Message};
 use auspex_domain::preflight::{Edits, TreeState};
@@ -2437,4 +2437,24 @@ fn a_skipped_machine_that_goes_down_during_a_roll_is_reported_lost_at_the_next_r
             machines: vec!["mars".to_owned()]
         }]
     );
+}
+
+/// The watch of a turn that failed its wait starts after the probe that followed the update has
+/// landed: with no connection to look over, that probe is what is known.
+#[test]
+fn a_machine_dead_after_its_turn_is_said_to_be_dead() {
+    let mut s = settled(Config {
+        watch_seconds: 120,
+        ..config_with(k8s(), 2)
+    });
+    start(&mut s, healthy_cluster());
+    pass_checks(&mut s, "luna");
+    let mut a = take_action(&mut s, "luna");
+    s.resolve(&mut a, ended(ActionResult::Succeeded));
+    s.probe("luna", unreachable("no route"));
+    let mut w = take_await(&mut s, "luna");
+    s.resolve(&mut w, Err("it does not answer".to_owned()));
+    let mut watch = s.watches.remove(0);
+    s.resolve(&mut watch, WatchAnswer::NotLooked);
+    assert_eq!(s.view().offers[0].trouble, OfferTrouble::Unreachable);
 }

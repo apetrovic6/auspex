@@ -80,6 +80,9 @@ pub enum Action {
     Shell,
     /// Reboot the selected machine, after its name is typed (act mode only).
     Reboot,
+    /// Roll the machine back: to the generation under the history view's cursor, or to the one
+    /// an offer after an update names. Asks for the typed name (act mode only).
+    Rollback,
     /// Freeze the selected machine, or (asking first) unfreeze it. Works in observe mode: it
     /// only prevents changes.
     Freeze,
@@ -89,7 +92,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the help overlay lists them.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Down,
         Self::Up,
         Self::HalfPageDown,
@@ -113,6 +116,7 @@ impl Action {
         Self::Build,
         Self::Shell,
         Self::Reboot,
+        Self::Rollback,
         Self::Freeze,
         Self::Refresh,
         Self::Command,
@@ -150,6 +154,7 @@ impl Action {
             Self::Build => "build",
             Self::Shell => "shell",
             Self::Reboot => "reboot",
+            Self::Rollback => "rollback",
             Self::Freeze => "freeze",
             Self::Quit => "quit",
         }
@@ -171,7 +176,9 @@ impl Action {
             Self::UpdateAll => "update all (act mode)",
             Self::Build => "build it here",
             Self::Shell => "ssh to it (act mode)",
-            Self::Reboot => "reboot (act mode)",
+            // These two share a row of the help overlay, which says both.
+            Self::Reboot => "reboot",
+            Self::Rollback => "roll back",
             Self::Freeze => "freeze or unfreeze",
             _ => self.description(),
         }
@@ -207,6 +214,7 @@ impl Action {
             Self::Build => "build its pending system here",
             Self::Shell => "ssh to the machine (act mode)",
             Self::Reboot => "reboot it (act mode, type name)",
+            Self::Rollback => "roll back (from H, or an offer)",
             Self::Freeze => "freeze the machine (asks to unfreeze)",
             Self::Quit => "quit",
         }
@@ -242,6 +250,7 @@ impl Action {
             Self::Build => &["b"],
             Self::Shell => &["s"],
             Self::Reboot => &["X"],
+            Self::Rollback => &["B"],
             Self::Freeze => &["f"],
             Self::Quit => &["q", "esc", "ctrl-c"],
         }

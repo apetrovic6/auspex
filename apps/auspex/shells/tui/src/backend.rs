@@ -24,6 +24,7 @@ use auspex_domain::files::{FilesAnswer, FilesUnknown};
 use auspex_domain::fleet::{ConnectTimeout, Target, is_plain_name};
 use auspex_domain::observe::{ProbeOutcome, StorePath};
 use auspex_domain::preflight::TreeState;
+use auspex_domain::rollback::Layout;
 use auspex_domain::runners::{ForgeAnswer, Scope};
 use auspex_domain::status::NarCache;
 use auspex_domain::text::sanitized_tail;
@@ -39,6 +40,7 @@ use auspex_effects::http::HttpClient;
 use auspex_effects::kube::{self, KubeParams};
 use auspex_effects::nix::{self, EvalItem, EvalMachine, EvalParams, FlakeRef};
 use auspex_effects::reboot::{self, RebootEnd, RebootWait};
+use auspex_effects::rollback::{self, RollbackEnd};
 use auspex_effects::ssh::{self, ControlDir, ProbeParams};
 use auspex_effects::{
     CancellationToken, Cancelled, act, alertmanager, behind, dns, history, journal, narinfo,
@@ -148,6 +150,23 @@ impl Backend {
         match self {
             Self::Real(r) => r.probe(op, cancel, on_approval).await,
             Self::Demo(d) => d.probe(op, cancel).await,
+        }
+    }
+
+    /// `Effect::Baseline` and each look of `Effect::Watch`: a probe over the ssh connection
+    /// that is already there, `None` when there is none. It never asks for an approval.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn probe_if_connected(
+        &self,
+        op: &ProbeRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ProbeOutcome>, Cancelled> {
+        match self {
+            Self::Real(r) => r.probe_if_connected(op, cancel).await,
+            Self::Demo(d) => d.probe(op, cancel).await.map(Some),
         }
     }
 
@@ -536,6 +555,19 @@ impl Backend {
         }
     }
 
+    /// `Effect::RunAction` of a rollback: a script of ours over ssh. `say` gets its lines.
+    pub async fn rollback(
+        &self,
+        op: &ActionRequest,
+        cancel: &CancellationToken,
+        say: &(dyn Fn(Stream, &str) + Sync),
+    ) -> RollbackEnd {
+        match self {
+            Self::Real(r) => r.rollback(op, cancel, say).await,
+            Self::Demo(d) => d.rollback(op, cancel, say).await,
+        }
+    }
+
     /// `Effect::Kube`: one call to the cluster; a drain's output goes to `sink`.
     ///
     /// # Errors
@@ -681,6 +713,8 @@ pub struct Real {
     control_persist: u64,
     approval_deadline: Duration,
     probe_deadline: Duration,
+    /// Where the rollback script looks on the machine.
+    layout: Layout,
     eval_timeout: Duration,
     workers: u32,
     max_memory_mib: u32,
@@ -758,6 +792,7 @@ impl Real {
             control_persist: settings.ssh.control_persist,
             approval_deadline: Duration::from_secs(t.ssh_approval),
             probe_deadline: Duration::from_secs(t.probe),
+            layout: Layout::product(),
             eval_timeout: Duration::from_secs(t.eval),
             workers: settings.eval.workers,
             max_memory_mib: settings.eval.max_memory_mb,
@@ -851,6 +886,7 @@ impl Real {
             control_persist: 60,
             approval_deadline: Duration::from_secs(60),
             probe_deadline: Duration::from_secs(30),
+            layout: Layout::product(),
             eval_timeout: Duration::from_secs(60),
             workers: 1,
             max_memory_mib: 1024,
@@ -899,6 +935,14 @@ impl Real {
     pub fn with_ssh(mut self, ssh: OsString, control_dir: &std::path::Path) -> Self {
         self.ssh = ssh;
         self.control_dir = ControlDir::prepare(control_dir).map_err(|e| e.0);
+        self
+    }
+
+    /// These adapters with the rollback script looking at `layout` instead of the machine's own
+    /// directories: for the tests, which run it on this computer over a temporary root.
+    #[must_use]
+    pub fn with_layout(mut self, layout: Layout) -> Self {
+        self.layout = layout;
         self
     }
 
@@ -1080,6 +1124,22 @@ impl Real {
             max_memory_mib: self.max_memory_mib,
         };
         auspex_effects::inspect::session(params, jobs, cancel).await;
+    }
+
+    async fn probe_if_connected(
+        &self,
+        op: &ProbeRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ProbeOutcome>, Cancelled> {
+        let Ok(control_dir) = &self.control_dir else {
+            return Ok(None);
+        };
+        let mut params = ProbeParams::new(control_dir);
+        params.ssh_program = &self.ssh;
+        params.connect_timeout = self.connect_timeout;
+        params.control_persist = self.control_persist;
+        params.deadline = self.probe_deadline;
+        ssh::probe_if_connected(&op.target, op.class, &params, cancel).await
     }
 
     async fn evaluate(
@@ -1789,6 +1849,50 @@ impl Real {
         .await
     }
 
+    /// The probe's ssh with the rollback script, once, and then what the machine says it
+    /// runs. The name is checked again and the target parsed again.
+    pub async fn rollback(
+        &self,
+        op: &ActionRequest,
+        cancel: &CancellationToken,
+        say: &(dyn Fn(Stream, &str) + Sync),
+    ) -> RollbackEnd {
+        let refused = |why: String| RollbackEnd::NotStarted(why);
+        if !is_plain_name(&op.machine) {
+            return refused("refused: not a plain machine name".to_owned());
+        }
+        let Some(chosen) = &op.rollback else {
+            return refused("refused: no generation was chosen".to_owned());
+        };
+        let target = match op.target.as_deref().map(Target::parse) {
+            Some(Ok(t)) => t,
+            Some(Err(e)) => return refused(format!("refused: {e}")),
+            None => return refused("refused: no usable ssh target".to_owned()),
+        };
+        let control_dir = match &self.control_dir {
+            Ok(d) => d,
+            Err(why) => return refused(format!("ssh cannot be used: {why}")),
+        };
+        let mut params = ProbeParams::new(control_dir);
+        params.ssh_program = &self.ssh;
+        params.connect_timeout = self.connect_timeout;
+        params.control_persist = self.control_persist;
+        params.approval_deadline = self.approval_deadline;
+        params.deadline = self.probe_deadline;
+        let wait = RebootWait {
+            timeout: Duration::from_secs(op.wait_seconds),
+            poll: Duration::from_secs(op.poll_seconds.max(1)),
+        };
+        let say = |stream: clan::Stream, text: &str| {
+            let stream = match stream {
+                clan::Stream::Stdout => Stream::Stdout,
+                clan::Stream::Stderr => Stream::Stderr,
+            };
+            say(stream, text);
+        };
+        rollback::rollback(&target, &params, &self.layout, chosen, wait, cancel, &say).await
+    }
+
     /// `Update`: resolve the fleet's pinned `clan` (a build of `clan-cli` the first time, which
     /// can take minutes and is said in the output), then run it. `Build`: `nix build` here.
     ///
@@ -1847,13 +1951,16 @@ impl Real {
                 let work = act::update(&binary.path, &flake, &op.machine, &params, cancel, tx);
                 pump(work, &mut rx, &forward).await?
             }
-            // [`Self::reboot`]: a reboot has no program here to run.
+            // [`Self::reboot`] and [`Self::rollback`]: neither has a program here to run.
             ActionKind::Reboot => {
                 return Ok(Err("refused: a reboot is not run this way".to_owned()));
             }
             // [`Self::dry_run`].
             ActionKind::Preview => {
                 return Ok(Err("refused: a preview is not run this way".to_owned()));
+            }
+            ActionKind::Rollback => {
+                return Ok(Err("refused: a rollback is not run this way".to_owned()));
             }
             ActionKind::Build => {
                 let local = clan::current_system();

@@ -31,6 +31,7 @@ fn config() -> Config {
         allow_act: true,
         local_system: "x86_64-linux".to_owned(),
         preflight_timeout_seconds: 90,
+        watch_seconds: 0,
         ..Config::default()
     }
 }
@@ -1248,6 +1249,7 @@ fn luna_with_a_preview_of(preview: bool, free_gib: u64, deployed_has_current: bo
         allow_act: true,
         local_system: "x86_64-linux".to_owned(),
         preflight_timeout_seconds: 90,
+        watch_seconds: 0,
         binary_cache: preview,
         diff: preview.then_some(auspex_core::DiffConfig {
             timeout_seconds: 90,

@@ -54,6 +54,9 @@ pub struct Config {
     /// closure the package preview does), enforced by the shell. `0` is treated as one second
     /// by the shell, never as "no limit".
     pub preflight_timeout_seconds: u64,
+    /// How long a machine is watched after an update, for the offer to roll it back
+    /// (`timeouts.settle`). `0` watches nothing.
+    pub watch_seconds: u64,
     /// Which machines are frozen: declared in `config.toml` and saved by `f` (see [`FreezeConfig`]).
     pub freeze: FreezeConfig,
     /// How `U` rolls: which tags update one at a time, and how many other machines at once.

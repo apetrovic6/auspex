@@ -40,6 +40,7 @@ pub use auspex_domain::inspect::Answer as InspectAnswer;
 use auspex_domain::journal::{Journal, UnitName};
 use auspex_domain::observe::{ProbeOutcome, PromSample, StorePath};
 use auspex_domain::preflight::TreeState;
+pub use auspex_domain::rollback::Chosen;
 use auspex_domain::runners::ForgeAnswer;
 use auspex_domain::status::NarCache;
 use auspex_domain::vars::VarsReport;
@@ -488,6 +489,9 @@ impl Operation for GenerationsRequest {
 /// that deploy's row. No answer is expected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeployedNote {
+    /// Which deploy: the id of its action, or for a turn of `U` the id of its run. A second
+    /// deploy of the machine may have started before the first one's probe landed.
+    pub action: RequestId,
     /// The machine.
     pub machine: String,
     /// Its `/run/current-system`.
@@ -659,6 +663,8 @@ pub enum ActionKind {
     /// The preview of what an update would restart: build here, copy to the machine, and run
     /// the new system's `switch-to-configuration dry-activate` there as root. Switches nothing.
     Preview,
+    /// An older generation of the machine's system profile made current, over ssh.
+    Rollback,
 }
 
 impl ActionKind {
@@ -671,6 +677,7 @@ impl ActionKind {
             Self::Build => "build",
             Self::Reboot => "reboot",
             Self::Preview => "preview",
+            Self::Rollback => "rollback",
         }
     }
 }
@@ -728,6 +735,9 @@ pub struct ActionRequest {
     /// A preview: the pending system the operator was shown, the only one that is built,
     /// copied and tried. `None` for the others.
     pub preview: Option<StorePath>,
+    /// For [`ActionKind::Rollback`]: the generation that was confirmed. The shell uses
+    /// `wait_seconds` and `poll_seconds` for a connection lost during the switch.
+    pub rollback: Option<Chosen>,
 }
 
 impl ActionRequest {
@@ -751,6 +761,15 @@ impl ActionRequest {
             ActionKind::Preview => {
                 return format!(
                     "preview of {}: built here, copied there, dry run as root; nothing is switched",
+                    sanitize_line(&self.machine)
+                );
+            }
+            ActionKind::Rollback => {
+                let generation = self.rollback.as_ref().map_or_else(String::new, |c| {
+                    format!(" to generation {} ({})", c.number, c.store)
+                });
+                return format!(
+                    "rolling {} back{generation} over ssh",
                     sanitize_line(&self.machine)
                 );
             }
@@ -1159,6 +1178,81 @@ impl Operation for NotifyRequest {
     type Output = ();
 }
 
+/// Watch a machine after an update, for the offer to roll it back.
+///
+/// Probe it every
+/// `poll_seconds` until `timeout_seconds` are over, and answer each time what it is like differs
+/// from the answer before, then once with [`WatchAnswer::Over`]. A stream. It changes nothing;
+/// cancelling it ends the polling and it answers no more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The machine.
+    pub machine: String,
+    /// Which probe script to run.
+    pub class: MachineClass,
+    /// The resolved, already-validated ssh target.
+    pub target: Target,
+    /// The system the update was to deploy.
+    pub expect: StorePath,
+    /// The update failed: only a machine that runs `expect` is watched further
+    /// ([`WatchAnswer::NotDeployed`] otherwise).
+    pub only_if_deployed: bool,
+    /// The units that had failed before the update, when that was known.
+    pub baseline: Option<Vec<String>>,
+    /// How long to watch (`timeouts.settle`).
+    pub timeout_seconds: u64,
+    /// How long between two looks.
+    pub poll_seconds: u64,
+}
+
+/// What a [`WatchRequest`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchAnswer {
+    /// It answers and no unit has failed that had not before.
+    Well,
+    /// Units failed that had not before the update.
+    Failed {
+        /// Their names.
+        units: Vec<String>,
+    },
+    /// ssh or the probe failed.
+    Unreachable,
+    /// A failed update that did not switch the machine: there is nothing to offer.
+    NotDeployed,
+    /// It did not answer, and the failed update was never seen to have reached it.
+    Unconfirmed,
+    /// There is no ssh connection to it that is ready, and a watch does not ask for one.
+    NotLooked,
+    /// The time is over: nothing more follows.
+    Over,
+}
+
+impl Operation for WatchRequest {
+    type Output = WatchAnswer;
+}
+
+/// What a machine runs just before `u` deploys to it, for the offer to roll that back.
+///
+/// Read over the ssh connection that the update's checks use, and only if there is one: it asks
+/// for no approval of its own. `None` when there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The machine.
+    pub machine: String,
+    /// Which probe to run.
+    pub class: MachineClass,
+    /// Where it is.
+    pub target: Target,
+}
+
+impl Operation for BaselineRequest {
+    type Output = Option<ProbeOutcome>;
+}
+
 /// Stop request `id`: kill its process and drop its `Request`. Fire and forget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CancelRequest {
@@ -1229,6 +1323,10 @@ pub enum Effect {
     Notify(NotifyRequest),
     /// [`ActionRequest`]: an update, a build or a reboot, with its output streamed to the shell's log.
     RunAction(ActionRequest),
+    /// [`WatchRequest`]: a machine just updated, a stream.
+    Watch(WatchRequest),
+    /// [`BaselineRequest`]: a machine about to be updated.
+    Baseline(BaselineRequest),
     /// [`ShellRequest`]: the operator's own ssh session, with the terminal.
     OpenShell(ShellRequest),
     /// [`SaveFreezeRequest`]: keep a freeze or an unfreeze in the state file.

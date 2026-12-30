@@ -23,6 +23,8 @@ fn store(n: u64) -> String {
 fn fresh(case: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("history-{case}-{}", std::process::id()));
+    // A run that was killed may have left one, under a process id that came round again.
+    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -164,7 +166,7 @@ fn answer(total: u64, rows: &[&str]) -> String {
 
 #[test]
 fn a_torn_answer_is_incomplete_not_shorter() {
-    let row = format!("2\t5\t{}\t\t", store(2));
+    let row = format!("2\t5\t{}\t\t\t\t\t1", store(2));
     let whole = answer(2, &[&row, &row.replacen('2', "1", 1)]);
     assert_eq!(parse_generations(&whole).unwrap().list.len(), 2);
     // Cut anywhere after the marker line.
@@ -191,7 +193,7 @@ fn huge_empty_and_hostile_answers_are_refused_or_made_safe() {
     }
     let rows: Vec<String> = (0..=MAX_GENERATIONS as u64)
         .rev()
-        .map(|n| format!("{}\t\t\t\t", n + 1))
+        .map(|n| format!("{}\t\t\t\t\t\t\t0", n + 1))
         .collect();
     let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
     // Refused at the row over the cap, not once they are all held and counted.
@@ -200,25 +202,25 @@ fn huge_empty_and_hostile_answers_are_refused_or_made_safe() {
         "the answer is not one auspex can read"
     );
     for bad in [
-        "x\t\t\t\t",
-        "-1\t\t\t\t",
-        "1\t\t\t",
-        "1\t\t\t\t\t",
-        "99999999999999999999999\t\t\t\t",
+        "x\t\t\t\t\t\t\t1",
+        "-1\t\t\t\t\t\t\t1",
+        "1\t\t\t\t\t\t1",
+        "1\t\t\t\t\t\t\t1\t",
+        "99999999999999999999999\t\t\t\t\t\t\t1",
     ] {
         assert!(parse_generations(&answer(1, &[bad])).is_err(), "{bad:?}");
     }
     let extra = answer(0, &[]).replace("now=100", "evil=1");
     assert!(parse_generations(&extra).is_err(), "an unknown key");
     let long = "v".repeat(500);
-    let row = format!("1\t9e99\t/etc/passwd\t\u{1b}[31mred\u{202e}\t{long}");
+    let row = format!("1\t9e99\t/etc/passwd\t\u{1b}[31mred\u{202e}\t{long}\t\t\t1");
     let read = parse_generations(&answer(1, &[&row])).unwrap();
     let g = &read.list[0];
     assert_eq!((g.made, g.store.as_ref()), (None, None));
     assert_eq!(g.version.as_deref(), Some("red"));
     assert_eq!(g.revision.as_ref().unwrap().len(), 64);
     // Twice the same number is not a list of generations.
-    assert!(parse_generations(&answer(2, &["1\t\t\t\t", "1\t\t\t\t"])).is_err());
+    assert!(parse_generations(&answer(2, &["1\t\t\t\t\t\t\t1", "1\t\t\t\t\t\t\t1"])).is_err());
 }
 
 #[test]
@@ -257,8 +259,8 @@ fn deploy(system: Option<u64>, commit: Option<&str>, dirty: Option<bool>) -> Ent
 #[test]
 fn a_row_names_a_generation_by_path_or_clean_commit_only() {
     let rows = [
-        format!("3\t1\t{}\t\tabc1", store(3)),
-        format!("2\t1\t{}\t\tdef2", store(2)),
+        format!("3\t1\t{}\t\tabc1\t\t\t1", store(3)),
+        format!("2\t1\t{}\t\tdef2\t\t\t1", store(2)),
     ];
     let generations = parse_generations(&answer(2, &[&rows[0], &rows[1]])).unwrap();
     let names = |e: &Entry| made_by(e, &generations);
@@ -272,7 +274,12 @@ fn a_row_names_a_generation_by_path_or_clean_commit_only() {
         [] as [u64; 0],
         "a path that is not listed: its generation is gone, not another one of the commit"
     );
-    assert_eq!(names(&deploy(None, Some("abc1"), None)), [3]);
+    assert_eq!(names(&deploy(None, Some("abc1"), Some(false))), [3]);
+    assert_eq!(
+        names(&deploy(None, Some("abc1"), None)),
+        [] as [u64; 0],
+        "a tree of unknown state is not a clean one"
+    );
     assert!(
         names(&deploy(None, Some("abc1"), Some(true))).is_empty(),
         "dirty"
@@ -292,4 +299,13 @@ fn times_are_utc_text() {
     assert_eq!(utc(0), "1970-01-01 00:00Z");
     assert_eq!(utc(1_798_675_199), "2026-12-30 23:59Z");
     assert_eq!(utc(951_782_400), "2000-02-29 00:00Z");
+}
+
+#[test]
+fn a_path_with_a_quote_in_it_is_one_word_of_the_script() {
+    let script = generations_script_at("/it's $(x)\n", "/run");
+    assert!(
+        script.contains("\ndir='/it'\\''s $(x)\n'\nrun='/run'\n"),
+        "{script}"
+    );
 }

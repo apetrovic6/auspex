@@ -63,6 +63,7 @@ pub mod reboot;
 pub mod report;
 pub mod restarts;
 pub mod roll;
+pub mod rollback;
 pub mod runners;
 pub mod status;
 pub mod text;

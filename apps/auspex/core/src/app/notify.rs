@@ -57,6 +57,7 @@ pub(super) fn ended(
         ActionKind::Update => Told::Update,
         ActionKind::Build => Told::Build,
         ActionKind::Reboot => Told::Reboot,
+        ActionKind::Rollback => Told::Rollback,
     };
     let message = Message::Ended {
         action,
@@ -87,7 +88,7 @@ pub(super) fn after(model: &mut Model) -> Option<Command<Effect, Event>> {
             // Exhaustive: whether the action can take the machine off the network.
             a.active()
                 && match a.kind {
-                    ActionKind::Update | ActionKind::Reboot => true,
+                    ActionKind::Update | ActionKind::Reboot | ActionKind::Rollback => true,
                     ActionKind::Build | ActionKind::Preview => false,
                 }
         })
