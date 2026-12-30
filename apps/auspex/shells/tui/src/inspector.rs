@@ -20,6 +20,19 @@ use crate::ui::{cut, spinner, wrap};
 /// The rows the value under the cursor gets, below the tree.
 const DETAIL_ROWS: usize = 4;
 
+/// Inside a pane of this many rows or fewer the value under the tree goes.
+const SHORT_ROWS: usize = 6;
+
+/// Cuts `lines` to `height`, keeping the last: how to leave.
+fn keep_last(lines: &mut Vec<Line>, height: usize) {
+    if lines.len() > height
+        && let Some(keys) = lines.pop()
+    {
+        lines.truncate(height.saturating_sub(1));
+        lines.push(keys);
+    }
+}
+
 /// After this long a running evaluation can be given up with `x`.
 const SLOW: Duration = Duration::from_secs(2);
 
@@ -54,8 +67,10 @@ fn send(event: InspectEvent) -> Vec<Event> {
 impl Inspector {
     /// One key while the view is open.
     pub fn key(&mut self, key: Key, keymap: &Keymap) -> Vec<Event> {
+        // Half a two-key binding lasts one key, whatever takes that key.
+        let pending = std::mem::take(&mut self.pending);
         if self.panel {
-            return self.panel_key(key, keymap);
+            return self.panel_key(pending, key, keymap);
         }
         let page = isize::try_from(self.page.max(1)).unwrap_or(1);
         // Keys that move the cursor work while typing too.
@@ -106,7 +121,7 @@ impl Inspector {
             }
             _ => {}
         }
-        let mut keys = std::mem::take(&mut self.pending);
+        let mut keys = pending;
         keys.push(key);
         let action = match keymap.lookup(&keys) {
             Lookup::Prefix => {
@@ -144,7 +159,7 @@ impl Inspector {
 
     /// A key while the panel is open. The tree does not move, so nothing is queued: the keys
     /// that moved it scroll the panel.
-    fn panel_key(&mut self, key: Key, keymap: &Keymap) -> Vec<Event> {
+    fn panel_key(&mut self, pending: Vec<Key>, key: Key, keymap: &Keymap) -> Vec<Event> {
         if key == Key::ctrl('c') {
             return vec![Event::Quit];
         }
@@ -163,7 +178,7 @@ impl Inspector {
                 return send(InspectEvent::GiveUp);
             }
             _ => {
-                let mut keys = std::mem::take(&mut self.pending);
+                let mut keys = pending;
                 keys.push(key);
                 match keymap.lookup(&keys) {
                     Lookup::Prefix => self.pending = keys,
@@ -186,6 +201,11 @@ impl Inspector {
             }
         }
         Vec::new()
+    }
+
+    /// Forgets half a two-key binding: a question has taken the keyboard.
+    pub fn forget_pending(&mut self) {
+        self.pending.clear();
     }
 
     /// Whether the node being evaluated has taken long enough to be given up.
@@ -279,6 +299,7 @@ impl Inspector {
             cut(keys, width),
             theme.style(Role::Dim),
         )));
+        keep_last(&mut shown, usize::from(inner.height));
         frame.render_widget(Paragraph::new(shown), inner);
     }
 
@@ -302,8 +323,15 @@ impl Inspector {
         let height = usize::from(inner.height);
 
         // The path, the tree, a rule, the value, the progress and the keys.
-        let detail_rows = DETAIL_ROWS.min(height / 4);
-        self.page = height.saturating_sub(detail_rows + 4).max(1);
+        // A short pane has no room for the value: the tree and how to leave come first.
+        let short = height <= SHORT_ROWS;
+        let detail_rows = if short {
+            0
+        } else {
+            DETAIL_ROWS.min(height / 4)
+        };
+        let rule = usize::from(!short);
+        self.page = height.saturating_sub(detail_rows + rule + 3).max(1);
         let cursor = view.tree.cursor;
         self.top = self
             .top
@@ -332,10 +360,12 @@ impl Inspector {
             lines.push(row_line(row, i == cursor, width, theme));
         }
         lines.resize(self.page + 1, Line::default());
-        lines.push(Line::from(Span::styled(
-            "─".repeat(width),
-            theme.style(Role::Dim),
-        )));
+        if !short {
+            lines.push(Line::from(Span::styled(
+                "─".repeat(width),
+                theme.style(Role::Dim),
+            )));
+        }
         let mut detail: Vec<Line> = view
             .tree
             .rows
@@ -369,6 +399,7 @@ impl Inspector {
             cut(&keys, width),
             theme.style(Role::Dim),
         )));
+        keep_last(&mut lines, height);
         frame.render_widget(Paragraph::new(lines), inner);
     }
 
@@ -525,6 +556,15 @@ mod tests {
     #[test]
     fn r_asks_again() {
         assert_eq!(asked(&mut Inspector::default(), 'r'), "[Inspect(Again)]");
+    }
+
+    #[test]
+    fn half_a_binding_does_not_outlive_the_next_key() {
+        let mut inspector = Inspector::default();
+        assert_eq!(asked(&mut inspector, 'g'), "[]");
+        inspector.key(Key::plain(KeyCode::Down), &Keymap::defaults());
+        assert_eq!(asked(&mut inspector, 'g'), "[]", "a new first half");
+        assert_eq!(asked(&mut inspector, 'g'), "[Inspect(First)]");
     }
 
     #[test]

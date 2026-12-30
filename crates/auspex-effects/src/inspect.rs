@@ -156,7 +156,8 @@ fn describe_line() -> String {
     format!(
         "__auspex_d = reveal: v: let t = builtins.typeOf v; h = a: p: builtins.toJSON a + \"\\n\" + p; \
          in if t == \"set\" && v ? type && (builtins.tryEval (v.type == \"derivation\")).value \
-         then h {{ t = \"drv\"; }} (if v ? name then toString v.name else \"?\") \
+         then h ({{ t = \"drv\"; }} // (if reveal then {{ }} else {{ hidden = true; }})) \
+         (if !reveal then \"\" else if v ? name then toString v.name else \"?\") \
          else if t == \"set\" then let names = builtins.attrNames v; n = builtins.length names; in \
          h {{ t = \"set\"; inherit n; }} (builtins.toJSON (builtins.genList (builtins.elemAt names) \
          (if n < {NAMES_SHOWN} then n else {NAMES_SHOWN}))) \

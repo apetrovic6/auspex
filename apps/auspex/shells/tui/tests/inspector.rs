@@ -192,6 +192,10 @@ async fn lists_filter_close_and_leave() {
     let filtered = v.frame();
     assert!(filtered.contains("filter: syst_"), "{filtered}");
     assert!(!filtered.contains("users"), "{filtered}");
+    assert!(
+        filtered.contains("system"),
+        "what matches stays: {filtered}"
+    );
     v.keys("\n").await;
     v.key(KeyCode::Esc).await;
     assert_eq!(v.inspector().filter, "", "Esc clears the filter first");
@@ -277,6 +281,28 @@ async fn the_panel_keeps_a_secret_until_v() {
     assert_eq!(v.inspector().panel, None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_short_pane_still_says_how_to_leave() {
+    let mut v = View::open().await;
+    for rows in 4..=10 {
+        let frame = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 80, rows);
+        assert!(frame.contains("esc leave"), "{rows} rows:\n{frame}");
+    }
+    v.keys("p").await;
+    for rows in 4..=10 {
+        let frame = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 80, rows);
+        assert!(frame.contains("esc close"), "{rows} rows:\n{frame}");
+    }
+}
+
+/// `wait_for_pids` blocks, so not on the runtime.
+async fn pids(path: &std::path::Path, n: usize) -> Vec<i32> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || wait_for_pids(&path, n))
+        .await
+        .unwrap()
+}
+
 /// Real time: the children are real processes.
 #[tokio::test(flavor = "multi_thread")]
 async fn esc_and_quit_leave_no_nix_behind() {
@@ -303,12 +329,12 @@ async fn esc_and_quit_leave_no_nix_behind() {
 
     let (mut ui, keymap) = (Ui::default(), Keymap::defaults());
     type_keys(&shell, &mut ui, &keymap, "i");
-    let first = wait_for_pids(&pids, 2);
+    let first = self::pids(&pids, 2).await;
     type_keys(&shell, &mut ui, &keymap, "\u{1b}");
     assert_eq!(common::still_alive_after_wait(&first), [0i32; 0]);
 
     type_keys(&shell, &mut ui, &keymap, "i");
-    let second = wait_for_pids(&pids, 4);
+    let second = self::pids(&pids, 4).await;
     shell.send(Event::Quit);
     shell.shutdown().await;
     assert_eq!(common::still_alive_after_wait(&second), [0i32; 0]);

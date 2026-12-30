@@ -79,3 +79,13 @@ fn the_panel_waits_for_the_node_out_goes_first_and_is_cancelled_on_close() {
     let next = take(&mut shell);
     assert!(matches!(next.operation.op, InspectOp::Eval { .. }));
 }
+
+#[test]
+fn leaving_cancels_what_runs_and_not_the_close_itself() {
+    let (mut shell, child) = opened();
+    send(&mut shell, InspectEvent::Close);
+    assert_eq!(shell.cancels, [child.operation.id]);
+    let close = take(&mut shell);
+    assert_eq!(close.operation.op, InspectOp::Close);
+    assert!(!shell.cancels.contains(&close.operation.id));
+}

@@ -198,6 +198,7 @@ impl Input {
         if let Some(kind) = screen.confirm {
             self.count = None;
             self.pending.clear();
+            self.inspector.forget_pending();
             self.prompt = None;
             // A typed confirmation takes text, so its keys are not "y or anything": every
             // character goes to the core, which keeps only what a machine name can contain,

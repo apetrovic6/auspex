@@ -1092,7 +1092,8 @@ never reads a file the configuration points to (a path is shown as text).
 
 **Error texts.** nix itself may print a value in an error, or the source lines around it. auspex
 cuts that down on arrival, for every node: it keeps the message's first line and the `file:line`
-positions, and drops source excerpts, traces, definition values, the values nix's own messages print,
+positions that are in the Nix store or a flake (a configuration's own message can hold lines shaped
+like positions), and drops source excerpts, traces, definition values, the values nix's own messages print,
 and quoted text that is not a file path or a name, with all that follows it. When quotes do not pair
 up, all from the first one goes. What can still show:
 

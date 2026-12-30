@@ -34,6 +34,7 @@ const FLAKE: &str = r#"{
       boom = throw "boom";
       loop = let x = x; in x;
       password = "hunter2";
+      token = derivation { name = "HUNTER-drv"; system = "x86_64-linux"; builder = "/bin/sh"; };
       long = builtins.concatStringsSep "" (builtins.genList (_: "é") 5000);
       "a.b" = 1;
       "\${abort \"pwned\"}" = 2;
@@ -162,6 +163,11 @@ async fn the_fixture_with_a_real_nix_repl() {
     let looped = ask(&["loop"], true).await.node.unwrap_err();
     assert!(looped.contains("infinite recursion"), "{looped}");
     assert_eq!(ask(&["password"], false).await.node, Ok(Value::Withheld));
+    assert_eq!(ask(&["token"], false).await.node, Ok(Value::Withheld));
+    assert_eq!(
+        ask(&["token"], true).await.node,
+        Ok(Value::Derivation("HUNTER-drv".to_owned()))
+    );
     // Nix prints values and source lines in errors: none of it gets through.
     for (name, said) in [
         ("neighbour", "attribute 'missing' missing"),

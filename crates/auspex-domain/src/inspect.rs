@@ -10,7 +10,7 @@
 
 pub mod origin;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use serde_json::Value as Json;
@@ -261,7 +261,12 @@ fn shown_name(name: &str) -> String {
     } else {
         format!(
             "\"{}\"",
-            sanitize_line(&name.replace('\n', "\\n").replace('"', "\\\""))
+            sanitize_line(
+                &name
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('"', "\\\""),
+            )
         )
     }
 }
@@ -303,6 +308,8 @@ struct Node {
     state: State,
     open: bool,
     revealed: bool,
+    /// Whether its name or one above it looks secret, worked out once.
+    secret: bool,
     /// When the operator last opened it: a later one's children are evaluated first.
     opened: u64,
     children: Vec<(Segment, Self)>,
@@ -610,7 +617,9 @@ impl Tree {
         let revealed = node.revealed;
         match result {
             // Hidden again while it was on its way: it is not kept.
-            Ok(Value::Str { .. } | Value::Scalar(_) | Value::Path(_)) if secret && !revealed => {
+            Ok(Value::Str { .. } | Value::Scalar(_) | Value::Path(_) | Value::Derivation(_))
+                if secret && !revealed =>
+            {
                 node.state = State::Done(Value::Withheld);
             }
             // Asked for while the answer without it was on its way: ask again.
@@ -628,15 +637,14 @@ impl Tree {
                     }
                     _ => Vec::new(),
                 };
-                let mut old = std::mem::take(&mut node.children);
+                let mut old: HashMap<Segment, Node> =
+                    std::mem::take(&mut node.children).into_iter().collect();
                 node.children = segments
                     .into_iter()
                     .map(|s| {
-                        let kept = old
-                            .iter_mut()
-                            .find(|(o, _)| *o == s)
-                            .map(|(_, n)| std::mem::take(n));
-                        (s, kept.unwrap_or_default())
+                        let mut child = old.remove(&s).unwrap_or_default();
+                        child.secret = secret || matches!(&s, Segment::Attr(a) if looks_secret(a));
+                        (s, child)
                     })
                     .collect();
                 node.state = State::Done(value);
@@ -939,6 +947,14 @@ impl Tree {
         ) {
             return;
         }
+        // What is running under it is about to be forgotten.
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.len() > path.len() && c.starts_with(&path))
+        {
+            self.give_up();
+        }
         self.drop_queued(&path);
         if let Some(node) = self.node_mut(&path) {
             node.children = Vec::new();
@@ -1069,7 +1085,7 @@ impl Tree {
         }
         let node = line.node;
         let label = line.path.last().map_or_else(|| self.name.clone(), label);
-        let secret = secret_path(&line.path);
+        let secret = node.secret;
         let revealed = node.revealed;
         let (kind, summary, detail) = match &node.state {
             State::Unevaluated => (RowKind::Waiting, String::new(), Vec::new()),
@@ -1210,6 +1226,43 @@ fn describe(value: &Value) -> (RowKind, String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tree whose root holds `name`, its first child being evaluated.
+    fn holding(name: &str) -> Tree {
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.answered(Ok(Value::Set {
+            total: 1,
+            names: vec![name.to_owned()],
+        }));
+        tree.next_request();
+        tree
+    }
+
+    #[test]
+    fn a_derivation_under_a_secret_name_is_not_kept() {
+        let mut tree = holding("password");
+        tree.answered(Ok(Value::Derivation("HUNTER".to_owned())));
+        let rows = tree.rows().rows;
+        assert_eq!(rows[1].kind, RowKind::Hidden);
+        assert!(!rows.iter().any(|r| r.summary.contains("HUNTER")));
+    }
+
+    #[test]
+    fn r_above_the_node_being_evaluated_gives_it_up() {
+        let mut tree = holding("a");
+        assert!(tree.busy());
+        tree.again();
+        assert!(!tree.busy(), "what ran below is given up");
+        assert_eq!(tree.next_request(), Some((Vec::new(), true)));
+    }
+
+    #[test]
+    fn a_backslash_in_a_name_cannot_pass_for_an_escape() {
+        let shown = |name: &str| show_path("c", &[Segment::Attr(name.to_owned())]);
+        assert_ne!(shown("a\nb"), shown("a\\nb"));
+        assert_eq!(shown("a\\nb"), r#"c."a\\nb""#);
+    }
 
     #[test]
     fn a_secrets_panel_drops_what_was_not_asked_for() {

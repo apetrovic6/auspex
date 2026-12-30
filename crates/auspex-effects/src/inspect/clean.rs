@@ -119,7 +119,9 @@ fn message(block: &[String]) -> String {
     }
 }
 
-/// `at /path/file.nix:3:7:`, and nothing else on the line.
+/// `at /nix/store/…/file.nix:3:7:`, and nothing else on the line. A configuration's own message
+/// runs on at the same indentation as nix's positions, so the two cannot be told apart by where
+/// they are: only a path nix would write is taken, one in the store or a flake's «reference».
 fn is_position(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("at ").and_then(|l| l.strip_suffix(':')) else {
         return false;
@@ -133,7 +135,19 @@ fn is_position(line: &str) -> bool {
             .next()
             // `«string»` is auspex's own expression.
             .is_some_and(|p| {
-                p.starts_with(['/', '«']) && !p.starts_with("«string»") && !p.contains(' ')
+                !p.contains(' ')
+                    && (p.starts_with("/nix/store/")
+                        || [
+                            "«git+",
+                            "«github:",
+                            "«gitlab:",
+                            "«sourcehut:",
+                            "«path:",
+                            "«tarball+",
+                            "«file+",
+                        ]
+                        .iter()
+                        .any(|scheme| p.starts_with(scheme)))
             })
 }
 
@@ -292,11 +306,21 @@ mod tests {
 "#;
 
     const NEIGHBOUR: &str = r#"error: attribute 'missing' missing
-       at /tmp/x/cases.nix:9:55:
+       at /nix/store/abc-x/cases.nix:9:55:
             8|   conflict = 1;
             9|   neighbour = let dbPassword = "NEIGHBOUR-SECRET"; in r.missing;
              |                                                       ^
 "#;
+
+    #[test]
+    fn a_line_shaped_like_a_position_is_not_one() {
+        let said = "error: boom\n       at /HUNTER:1:1:\n       at «HUNTER»:1:1:\n       \
+                    at /nix/store/abc-source/a.nix:2:3:\n       at «git+file:///f»/b.nix:4:5:";
+        assert_eq!(
+            error_text(said.as_bytes(), false),
+            "error: boom\nat /nix/store/abc-source/a.nix:2:3:\nat «git+file:///f»/b.nix:4:5:"
+        );
+    }
 
     #[test]
     fn a_definition_of_the_wrong_type_shows_no_value() {
@@ -311,7 +335,7 @@ mod tests {
     fn source_excerpts_are_dropped() {
         assert_eq!(
             error_text(NEIGHBOUR.as_bytes(), false),
-            "error: attribute 'missing' missing\nat /tmp/x/cases.nix:9:55:"
+            "error: attribute 'missing' missing\nat /nix/store/abc-x/cases.nix:9:55:"
         );
     }
 
@@ -426,10 +450,11 @@ mod tests {
 
     #[test]
     fn positions_in_auspex_s_own_expression_are_dropped() {
-        let said = "error: boom\n at «string»:1:95:\n at /a.nix:1:1:\n at «string»:1:121:";
+        let said =
+            "error: boom\n at «string»:1:95:\n at /nix/store/a.nix:1:1:\n at «string»:1:121:";
         assert_eq!(
             error_text(said.as_bytes(), false),
-            "error: boom\nat /a.nix:1:1:"
+            "error: boom\nat /nix/store/a.nix:1:1:"
         );
     }
 
