@@ -227,6 +227,8 @@ struct Opts {
     slow_uncordon: u32,
     /// `clan` runs for this many seconds (0: one).
     slow_clan: u32,
+    /// The machines are not Kubernetes nodes: nothing is drained or cordoned.
+    no_nodes: bool,
 }
 
 fn world(t: &Tools) -> World {
@@ -278,8 +280,8 @@ fn world_with(t: &Tools, opts: &Opts) -> World {
     config.rolling.rules = [(
         "k8s-server".to_owned(),
         RollRule {
-            kubernetes: true,
-            drain: true,
+            kubernetes: !opts.no_nodes,
+            drain: !opts.no_nodes,
             drain_timeout_seconds: 60,
             etcd: false,
         },
@@ -1188,6 +1190,7 @@ async fn a_loop_thread_panic_writes_the_cordoned_node_into_its_row() {
     let log = ActionLog::open(params()).await.unwrap();
     let rows = log.recent("luna", 10).await.unwrap();
     log.close().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
     let detail = rows[0].detail.clone().unwrap_or_default();
     assert!(
         detail.contains("auspex panicked before this was over")
@@ -1195,6 +1198,65 @@ async fn a_loop_thread_panic_writes_the_cordoned_node_into_its_row() {
             && detail.contains("uncordon luna"),
         "{rows:?}"
     );
+    // The fake `clan` would run for ten minutes. Ending it takes a while, and the other tests
+    // wait for the hook's lock with their drains running: released first.
+    drop(installed);
+    w.shell.terminate().await;
+}
+
+/// The same with nothing cordoned: the row is closed all the same, and not left "running".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_thread_panic_closes_a_row_with_nothing_cordoned() {
+    let Some(t) = tools(&["sleep", "cat", "date"]) else {
+        return;
+    };
+    let w = world_with(
+        &t,
+        &Opts {
+            no_nodes: true,
+            slow_clan: 600,
+            ..Opts::default()
+        },
+    );
+    let fleet = tempdir();
+    let db = w.path("state").join("log.sqlite");
+    let params = || {
+        OpenParams::new(
+            db.clone(),
+            Identity {
+                who: "tester".to_owned(),
+                host: "testhost".to_owned(),
+                auspex_version: "0.0.0-test".to_owned(),
+            },
+            fleet.path().to_path_buf(),
+        )
+    };
+    w.shell.set_action_log(params());
+    let installed = install(&w.shell).await;
+    let shell = Arc::clone(&w.shell);
+    installed
+        .hooks
+        .on_left(move |lines| shell.record_left(lines));
+    start_roll(&w).await;
+    until(&w.shell, "clan to start for luna", |_| {
+        w.clan_started_for("luna")
+    })
+    .await;
+
+    assert!(std::panic::catch_unwind(|| panic!("on the loop")).is_err());
+
+    // Written by the time the hook returned: read at once.
+    let log = ActionLog::open(params()).await.unwrap();
+    let rows = log.recent("luna", 10).await.unwrap();
+    log.close().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let detail = rows[0].detail.clone().unwrap_or_default();
+    assert!(
+        detail.contains("auspex panicked before this was over") && !detail.contains("cordon"),
+        "{rows:?}"
+    );
+    assert_eq!(w.shell.cordons().held(), Vec::<String>::new());
+    assert!(w.kubectl_calls().iter().all(|c| !c.contains("cordon")));
     // The fake `clan` would run for ten minutes. Ending it takes a while, and the other tests
     // wait for the hook's lock with their drains running: released first.
     drop(installed);

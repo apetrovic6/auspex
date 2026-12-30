@@ -230,6 +230,11 @@ pub fn leave_terminal(hooks: &Hooks) {
 ///
 /// The terminal cannot be put back. The caller says so and exits.
 pub fn enter_terminal(terminal: &mut Tui, hooks: &Hooks) -> std::io::Result<()> {
+    // The caller takes a failure for a terminal that is the shell's: not one in raw mode.
+    take(terminal, hooks).inspect_err(|_| tty::restore())
+}
+
+fn take(terminal: &mut Tui, hooks: &Hooks) -> std::io::Result<()> {
     // ssh is gone: Ctrl-C is auspex's again, before anything here can wait for the terminal.
     tty::take_back();
     enable_raw_mode()?;

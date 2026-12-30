@@ -16,12 +16,21 @@ const ROUND_IT: [&str; 7] = [
 #[test]
 fn nothing_writes_to_the_terminal_around_tty() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(&src).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().is_some_and(|n| n == "tty.rs") {
-            continue;
+    let tty = src.join("tty.rs");
+    let mut dirs = vec![src];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") && path != tty {
+                files.push(path);
+            }
         }
+    }
+    let mut found = Vec::new();
+    for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         for (number, line) in text.lines().enumerate() {
             let code = line.trim_start();

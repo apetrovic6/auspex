@@ -1457,8 +1457,10 @@ impl Shell {
     /// to be written, at most [`REAP_GRACE`]. Called from the panic hook, so it takes no lock it
     /// would wait for.
     pub fn record_left(&self, lines: &[String]) {
-        let Ok(mut rows) = self.rows.try_lock() else {
-            return;
+        let mut rows = match self.rows.try_lock() {
+            Ok(rows) => rows,
+            Err(std::sync::TryLockError::Poisoned(rows)) => rows.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
         };
         let held = std::mem::take(&mut *rows);
         drop(rows);

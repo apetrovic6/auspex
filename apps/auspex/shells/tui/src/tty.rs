@@ -18,7 +18,9 @@
 //! the output queue (`tcflush`) and putting `/dev/null` over the descriptor were both tried on a
 //! real pty and left it blocked.
 //!
-//! What is not a terminal (a pipe, a file) is written as ever.
+//! What is not a terminal (a pipe, a file) is written as ever. **So is a terminal that cannot be
+//! opened again** (no name to open and not the controlling terminal: another user's pty on
+//! stdout, say): writes to it block, and a signal does not end auspex while nobody reads it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -136,11 +138,12 @@ fn open(fd: BorrowedFd<'_>) -> Option<File> {
     if !rustix::termios::isatty(fd) {
         return None;
     }
-    let flags = (OFlags::NONBLOCK | OFlags::NOCTTY).bits();
+    // No handle rather than one that blocks and is taken for one that does not.
+    let flags = i32::try_from((OFlags::NONBLOCK | OFlags::NOCTTY).bits()).ok()?;
     let open = |path: PathBuf| {
         OpenOptions::new()
             .write(true)
-            .custom_flags(i32::try_from(flags).unwrap_or_default())
+            .custom_flags(flags)
             .open(path)
             .ok()
     };
@@ -208,8 +211,9 @@ fn stdout_tty() -> Option<&'static File> {
 ///
 /// The write failed (a closed pipe, a terminal that is gone). Giving up on a terminal is not one.
 pub fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+    // std's own buffer is not flushed before writing to our handle: that flush is a blocking write
+    // with no limit. Nothing here writes to it (`tests/tty_only.rs`).
     let mut out = io::stdout().lock();
-    out.flush()?;
     stdout_tty().map_or_else(
         || out.write_all(bytes).and_then(|()| out.flush()),
         |tty| write_waiting(&STATE, GIVE_UP, tty, bytes),
@@ -245,7 +249,7 @@ pub fn restore_given_up() {
     }
     if let Some(tty) = stdout_tty() {
         // A background process is stopped by `tcflush` on its controlling terminal.
-        if rustix::termios::tcgetpgrp(tty).map_or(true, |g| g == rustix::process::getpgrp()) {
+        if rustix::termios::tcgetpgrp(tty).is_ok_and(|g| g == rustix::process::getpgrp()) {
             let _ = rustix::termios::tcflush(tty, rustix::termios::QueueSelector::OFlush);
         }
     }
@@ -290,8 +294,12 @@ pub type Tui = ratatui::Terminal<ratatui::backend::CrosstermBackend<Screen>>;
 pub fn init() -> io::Result<Tui> {
     crossterm::terminal::enable_raw_mode()?;
     let mut screen = Screen::default();
-    crossterm::execute!(screen, crossterm::terminal::EnterAlternateScreen)?;
-    ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(Screen::default()))
+    crossterm::execute!(screen, crossterm::terminal::EnterAlternateScreen)
+        .and_then(|()| {
+            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(Screen::default()))
+        })
+        // The caller only says so and exits: not with the shell left in raw mode.
+        .inspect_err(|_| restore())
 }
 
 /// What `ratatui::restore` does, on [`Screen`]: raw mode off, the alternate screen left.

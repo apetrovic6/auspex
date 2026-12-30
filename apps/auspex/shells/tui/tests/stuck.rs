@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -161,28 +162,30 @@ fn wchan_readable(t: &Tools) -> bool {
     readable
 }
 
-/// Until a thread of `pty`'s process is waiting for room on the terminal, which is the only
-/// `nanosleep` auspex ever does. Any thread: a log line is written by the one that has it.
+/// Until one thread of `pty`'s process is waiting for room on the terminal: in `nanosleep` in ten
+/// samples running, some 200 ms. auspex has other short sleeps (lock retries, polls of a child),
+/// none that lasts so long in these runs. Any thread: a log line is written by the one that has it.
 fn wait_until_blocked(pty: &Pty) {
     let start = Instant::now();
     let comm = format!("/proc/{}/comm", pty.pid);
     let tasks = format!("/proc/{}/task", pty.pid);
-    let waits = || {
-        std::fs::read_to_string(&comm).is_ok_and(|c| c.starts_with("auspex"))
-            && std::fs::read_dir(&tasks).is_ok_and(|threads| {
-                threads.flatten().any(|t| {
-                    std::fs::read_to_string(t.path().join("wchan"))
-                        .is_ok_and(|w| w.contains("nanosleep"))
-                })
-            })
-    };
-    while !waits() {
+    let mut samples: HashMap<PathBuf, u32> = HashMap::new();
+    while !samples.values().any(|&n| n >= 10) {
         assert!(
             start.elapsed() < common::PATIENT,
             "auspex never waited for the terminal: {}",
             common::pty::threads(pty.pid)
         );
         std::thread::sleep(Duration::from_millis(20));
+        if !std::fs::read_to_string(&comm).is_ok_and(|c| c.starts_with("auspex")) {
+            continue;
+        }
+        for thread in std::fs::read_dir(&tasks).into_iter().flatten().flatten() {
+            let waits = std::fs::read_to_string(thread.path().join("wchan"))
+                .is_ok_and(|w| w.contains("nanosleep"));
+            let n = samples.entry(thread.path()).or_default();
+            *n = if waits { *n + 1 } else { 0 };
+        }
     }
 }
 
@@ -472,6 +475,11 @@ fn a_signal_during_an_update_stops_it_closes_the_row_and_frees_the_lock() {
     pty.send(b"u");
     pty.wait_for_text("update alfrost");
     pty.wait_for_text("y/N");
+    // The option diff answers after the dialog is up and asks the question anew, which drops a
+    // `y` typed for the old one (AUS-22).
+    pty.wait_until("the option diff", |raw| {
+        !common::pty::screen(raw).contains("checking the access options")
+    });
     std::thread::sleep(BLOCKED);
     pty.send(b"y");
     let pids = wait_for_pids(&dir.join("pids"), 2);

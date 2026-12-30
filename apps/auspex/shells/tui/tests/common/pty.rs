@@ -57,14 +57,23 @@ pub fn fill(path: &Path) {
     );
     // Until there is no room for a single byte several times running: the kernel moves what is
     // written on a little later, and a paused reader may still take one chunk.
+    let start = Instant::now();
     let mut full = 0;
     while full < 10 {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "the terminal never filled: is something still reading it?"
+        );
         let mut size = 4096;
         let mut took = false;
         while size > 0 {
+            assert!(start.elapsed() < Duration::from_secs(120), "never filled");
             match (&slave).write(&[0; 4096][..size]) {
-                Ok(written) => took |= written > 0,
-                Err(_) => size /= 2,
+                Ok(0) => panic!("the terminal took nothing, and no error"),
+                Ok(_) => took = true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => size /= 2,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => panic!("cannot fill the terminal: {e}"),
             }
         }
         full = if took { 0 } else { full + 1 };

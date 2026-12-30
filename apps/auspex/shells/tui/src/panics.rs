@@ -167,7 +167,7 @@ pub struct Hooks {
 }
 
 /// Keeps the last resort's lines somewhere that outlives the terminal.
-type Record = Box<dyn Fn(&[String]) + Send + Sync>;
+type Record = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 /// A panic hook, as `std::panic::set_hook` takes it, shared.
 pub type Previous = Arc<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
@@ -215,10 +215,10 @@ impl Hooks {
     }
 
     /// `record` is given, on a loop-thread panic, the lines naming the nodes auspex still has
-    /// cordoned, before they are said: the terminal may take nothing.
+    /// cordoned (none, often), before they are said: the terminal may take nothing.
     pub fn on_left(&self, record: impl Fn(&[String]) + Send + Sync + 'static) {
         if let Ok(mut current) = self.on_left.lock() {
-            *current = Some(Box::new(record));
+            *current = Some(Arc::new(record));
         }
     }
 
@@ -277,10 +277,14 @@ impl Hooks {
                 .lock()
                 .map_or(HOOK_BOUND, |bound| *bound);
             let left = self.cordons.last_resort(bound);
-            if !left.is_empty()
-                && let Ok(record) = self.on_left.lock()
-                && let Some(record) = record.as_ref()
-            {
+            // Also with nothing left cordoned: this is what closes the open rows. Cloned, so
+            // that it does not run under the lock.
+            let record = self
+                .on_left
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(record) = record {
                 record(&left);
             }
             for line in left {
