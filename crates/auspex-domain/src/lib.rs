@@ -15,6 +15,7 @@
 //!
 //! Modules, one per concern:
 //!
+//! - [`access`]: the option diff between deployed and pending, and its lockout rules.
 //! - [`act`]: how an action ended: its short summary and the plain words for an ssh failure.
 //! - [`alerts`]: firing Alertmanager alerts and which machine each is about.
 //! - [`behind`]: how many commits a deployed revision is behind the fleet repository's `HEAD`.
@@ -41,6 +42,7 @@
 //! - [`text`]: making remote-controlled text safe for a terminal, for adapters too.
 //! - [`vars`]: what `clan vars check` printed and the generators nix lists, without a value.
 
+pub mod access;
 pub mod act;
 pub mod alerts;
 pub mod behind;

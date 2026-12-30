@@ -81,6 +81,16 @@ struct Recheck {
     why: Why,
 }
 
+impl Freezes {
+    /// The machine whose update waits for the file to be read again.
+    pub(super) fn rechecking_update(&self) -> Option<&str> {
+        match &self.recheck.as_ref()?.why {
+            Why::Update(asked) => Some(asked.machine()),
+            _ => None,
+        }
+    }
+}
+
 /// Which machines are frozen, and from where.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Freezes {

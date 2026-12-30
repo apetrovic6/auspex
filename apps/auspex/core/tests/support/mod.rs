@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use auspex_core::effects::{
-    ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
+    AccessRequest, ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
     DeployedClosureRequest, DeployedNote, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest,
     ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InspectRequest, InventoryRequest,
     JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest,
@@ -125,6 +125,7 @@ pub fn full_config() -> Config {
         diff: None,
         allow_act: false,
         local_system: String::new(),
+        access_check: false,
         public_machines: std::collections::BTreeSet::new(),
         preflight_timeout_seconds: 90,
         freeze: FreezeConfig::default(),
@@ -184,6 +185,8 @@ pub struct Shell {
     pub actions: Vec<Request<ActionRequest>>,
     /// The checks before an update, which the test answers as the shell would.
     pub preflights: Vec<Request<PreflightRequest>>,
+    /// The option diffs asked for.
+    pub accesses: Vec<Request<AccessRequest>>,
     /// `s` requests: the terminal lent to ssh, until the test answers.
     pub shells: Vec<Request<ShellRequest>>,
     /// Freeze and unfreeze saves, which the test answers as the shell would.
@@ -253,6 +256,7 @@ impl Shell {
             pending_closures: Vec::new(),
             actions: Vec::new(),
             preflights: Vec::new(),
+            accesses: Vec::new(),
             shells: Vec::new(),
             freezes: Vec::new(),
             freeze_file: Ok(std::collections::BTreeSet::new()),
@@ -372,6 +376,10 @@ impl Shell {
                     self.issued.push(r.operation.id);
                     self.preflights.push(r);
                 }
+                Effect::Access(r) => {
+                    self.issued.push(r.operation.id);
+                    self.accesses.push(r);
+                }
                 Effect::RunAction(r) => {
                     self.issued.push(r.operation.id);
                     self.actions.push(r);
@@ -465,6 +473,7 @@ impl Shell {
         self.deployed.retain(|r| live(&r.operation.id));
         self.pending_closures.retain(|r| live(&r.operation.id));
         self.preflights.retain(|r| live(&r.operation.id));
+        self.accesses.retain(|r| live(&r.operation.id));
     }
 
     /// The number of requests of every kind not yet taken by the test.

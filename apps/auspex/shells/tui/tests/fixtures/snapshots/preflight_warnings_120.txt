@@ -5,10 +5,10 @@
 │ ↑    cypramundi           update pending           ││diff      +3 −2 ~12 packages (d)                                │
 │ ?    deimos               not installed            ││host      root@192.168.1.11 (inventory deploy.targetHost)       │
 │ ✓    europa               in sync                  ││build     localhost                                             │
-│ ✓⟳   ganymede             in sync                  ││class     nixos  tags: k8s, k8s-server                          │
-│ ✓    genetor       ┌ confirm ───────────────────────────────────────────────────────────────────┐                    │
-│ ✓    io            │fleet repository: HEAD 1a2b3c4d5e6f, dirty (9f8e7d6c)                       │0261019.b81e2d4     │
-│›↑◆   luna          │                                                                            │0261101.6a2f1c0     │
+│ ✓⟳   ganymede      ┌ confirm ───────────────────────────────────────────────────────────────────┐                    │
+│ ✓    genetor       │fleet repository: HEAD 1a2b3c4d5e6f, dirty (9f8e7d6c)                       │                    │
+│ ✓    io            │                                                                            │0261019.b81e2d4     │
+│›↑◆   luna          │warning: 1 access option changed (d shows them)                             │0261101.6a2f1c0     │
 │ ✗⚠   mars          │warning: the fleet repository has uncommitted changes to 2 tracked files:   │                    │
 │ ✓    mechanicus-for│  the update deploys them, and no commit says what was deployed             │                    │
 │ ✓    phobos        │warning: the fleet repository's HEAD is 1 commit ahead of origin/main:      │                    │

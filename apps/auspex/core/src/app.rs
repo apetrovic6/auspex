@@ -57,6 +57,7 @@
 //! settles even if an adapter task never answers. Headless worst case: `settle + diff`, then the shell's own
 //! wait for the cached counts of files, ended by [`Event::FilesDeadlinePassed`].
 
+mod access;
 mod act;
 mod files;
 mod freeze;
@@ -70,6 +71,7 @@ mod vars;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use auspex_domain::access::AccessConfig;
 use auspex_domain::alerts::{Assigned, assign};
 use auspex_domain::behind::{BehindUnknown, DeployedCommit};
 use auspex_domain::ci::{FleetCi, Plan, plan};
@@ -170,6 +172,17 @@ pub enum Event {
         /// The refresh the deadline was started for.
         generation: Generation,
     },
+    /// [`crate::effects::AccessRequest`] answered: the option diff of one machine.
+    AccessAnswered {
+        /// The request.
+        id: RequestId,
+        /// Both sides, or why they cannot be compared.
+        answer: Result<(AccessConfig, AccessConfig, Option<String>), String>,
+    },
+    /// The diff view (`d`) was opened on the selected machine: the option diff is asked for.
+    AccessViewOpened,
+    /// The diff view was closed.
+    AccessViewClosed,
     /// The shell's preview query `id` now holds a preview slot, so its `timeouts.diff` clock
     /// has started. A query that never gets here before [`Event::PreviewDeadlinePassed`] is
     /// failed as having had no slot, not as having timed out. Ignored when stale.
@@ -750,6 +763,8 @@ pub struct Model {
     /// Which machines answered, for the "unreachable" notification (`app/notify.rs`). Kept
     /// across refreshes.
     watch: notify::State,
+    /// The option diff: what was asked and what is kept of it (`app/access.rs`).
+    access: access::Store,
 }
 
 impl Model {
@@ -946,19 +961,20 @@ impl App for Auspex {
         #[cfg(feature = "fault-injection")]
         crate::fault::check(model.config.as_ref().map(|c| c.flake.as_str()));
         let command = route(event, model);
-        // After every event, as these depend on all of the state and not on one answer. The
-        // vars tab gives way to whoever holds `clan`; its cancel goes out ahead of what the
-        // event asked for.
-        let mut commands = vars::yield_clan(model);
+        // After every event, as these depend on all of the state and not on one answer. A
+        // comparison nobody is looking at any more is cancelled, and the vars tab gives way to
+        // whoever holds `clan`; those cancels go out ahead of what the event asked for.
+        let mut commands = access::reap(model);
+        commands.extend(vars::yield_clan(model));
         // Whether to ask for, or give up, a count of the commits touching a machine's files.
-        let mut after = files::schedule(model);
+        let mut later = files::schedule(model);
         // And any event may be the one that settles the refresh.
-        after.extend(notify::after(model));
-        if commands.is_empty() && after.is_empty() {
+        later.extend(notify::after(model));
+        if commands.is_empty() && later.is_empty() {
             return command;
         }
         commands.push(command);
-        commands.extend(after);
+        commands.extend(later);
         Command::all(commands)
     }
 
@@ -1077,6 +1093,7 @@ impl App for Auspex {
             history: history::view(model),
             vars: vars::view(model),
             inspector: inspect::view(model),
+            access: access::view(model),
             quit: model.view.quit,
             mode,
             action,
@@ -1233,6 +1250,9 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
         | Event::ShellEnded { .. }
         | Event::ActionEnded { .. }) => act::event(model, event),
         Event::Journal => journal::press(model),
+        Event::AccessAnswered { id, answer } => access::answered(model, id, answer),
+        Event::AccessViewOpened => access::open_view(model),
+        Event::AccessViewClosed => access::close_view(model),
         Event::JournalClose => {
             let mut commands = journal::close_commands(model);
             commands.push(render());
@@ -1306,6 +1326,7 @@ fn view_freeze(model: &Model) -> FreezeView {
 /// Starts a new generation: cancel, reset, ask for the list and nothing else.
 fn refresh(model: &mut Model) -> Command<Effect, Event> {
     let mut commands = model.cancel_all();
+    commands.extend(access::refresh(model));
     model.generation = Generation(model.generation.0 + 1);
     model.inventory = Inventory::Pending;
     // The rows go: a row from the last generation would show a status nobody is checking.
@@ -2287,6 +2308,9 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::Vars
         | Event::VarsClose
         | Event::Inspect(_)
+        | Event::AccessAnswered { .. }
+        | Event::AccessViewOpened
+        | Event::AccessViewClosed
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll

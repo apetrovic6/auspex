@@ -122,6 +122,7 @@
 // alone is not enough: the child keeps the terminal.
 #![feature(process_setsid)]
 
+pub mod access;
 pub mod act;
 pub mod alertmanager;
 pub mod behind;

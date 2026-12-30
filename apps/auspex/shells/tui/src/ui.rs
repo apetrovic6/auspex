@@ -1439,63 +1439,86 @@ fn confirm_plan(confirm: &ConfirmView, cells: usize, theme: &Theme) -> Vec<Line<
         .collect()
 }
 
-/// What the checks found, refusals first, in at most `room` lines.
+/// What the checks before an update found, in `room` rows of `cells` columns.
 ///
 /// Each sentence starts with its kind in words, so the colour is not the only thing that says
 /// which is which (a monochrome terminal, a colour-blind operator), and continuation lines are
 /// indented under it. What does not fit is replaced by a line saying how many are not shown;
-/// refusals come first, so they are the last to go.
+/// refusals come first, so they are the last to go. A lockout risk that does not fit whole is
+/// cut rather than dropped.
 fn confirm_found(
     confirm: &ConfirmView,
     cells: usize,
     room: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let sentence = |label: &str, role: Role, item: &String| -> Vec<Line<'static>> {
-        wrap(&format!("{label}: {item}"), cells)
+    let sentence = |label: &str, role: Role, lockout: bool, item: &String| {
+        let text: Vec<String> = wrap(&format!("{label}: {item}"), cells)
             .into_iter()
             .enumerate()
-            .map(|(i, l)| {
-                let l = if i == 0 { l } else { format!("  {l}") };
-                Line::from(Span::styled(l, theme.style(role)))
-            })
-            .collect()
+            .map(|(i, l)| if i == 0 { l } else { format!("  {l}") })
+            .collect();
+        (role, lockout, text)
     };
-    let found: Vec<Vec<Line>> = confirm
+    let found: Vec<(Role, bool, Vec<String>)> = confirm
         .refusals
         .iter()
-        .map(|r| sentence("refused", Role::Error, r))
+        .map(|r| sentence("refused", Role::Error, false, r))
+        // What could lock the operator out comes before the other warnings: it is cut last.
+        .chain(confirm.access.iter().map(|a| {
+            let role = if a.alarm { Role::Error } else { Role::Warning };
+            sentence("warning", role, a.lockout, &a.text)
+        }))
         .chain(
             confirm
                 .warnings
                 .iter()
-                .map(|w| sentence("warning", Role::Warning, w)),
+                .map(|w| sentence("warning", Role::Warning, false, w)),
         )
         .collect();
+    // One row is kept for the "…and N more" line when everything does not fit.
+    let all: usize = found.iter().map(|(.., text)| text.len()).sum();
+    let budget = if all > room {
+        room.saturating_sub(1)
+    } else {
+        room
+    };
+    let mut lines: Vec<Line> = Vec::new();
     let mut shown = 0;
-    let mut used = 0;
-    for item in &found {
-        if used + item.len() > room {
+    for (role, lockout, text) in &found {
+        let left = budget - lines.len();
+        let cut = text.len() > left;
+        if cut && (!lockout || left == 0) {
             break;
         }
-        used += item.len();
+        let mut text: Vec<String> = text.iter().take(left).cloned().collect();
+        if cut && let Some(last) = text.last_mut() {
+            while last.width() >= cells {
+                last.pop();
+            }
+            last.push('…');
+        }
+        lines.extend(
+            text.into_iter()
+                .map(|l| Line::from(Span::styled(l, theme.style(*role)))),
+        );
         shown += 1;
-    }
-    // A "…and N more" line has to fit too: give up the last shown item for it if need be.
-    let mut more = found.len() - shown;
-    if more > 0 {
-        while shown > 0 && used + 1 > room {
-            shown -= 1;
-            used -= found[shown].len();
-            more += 1;
+        if cut {
+            break;
         }
     }
-    let mut lines: Vec<Line> = found[..shown].iter().flatten().cloned().collect();
-    if more > 0 && used < room {
+    let more = found.len() - shown;
+    if more > 0 && lines.len() < room {
         let hidden_refusals = confirm.refusals.len().saturating_sub(shown);
+        let hidden_lockouts = found[shown..].iter().filter(|(_, l, _)| *l).count();
         let (what, role) = if hidden_refusals > 0 {
             (
                 format!("…and {more} more, {hidden_refusals} refused: enlarge"),
+                Role::Error,
+            )
+        } else if hidden_lockouts > 0 {
+            (
+                format!("…and {more} more, {hidden_lockouts} lockout risk: enlarge"),
                 Role::Error,
             )
         } else {
@@ -1532,7 +1555,8 @@ fn draw_confirm(frame: &mut Frame, area: Rect, view: &ViewModel, ctx: &Context<'
     let width = area.width.min(78);
     let text_cells = usize::from(width.saturating_sub(4)).max(1);
     let tail = confirm_tail(confirm, text_cells, theme);
-    let has_findings = !confirm.refusals.is_empty() || !confirm.warnings.is_empty();
+    let has_findings =
+        !confirm.refusals.is_empty() || !confirm.warnings.is_empty() || !confirm.access.is_empty();
     let plan = confirm_plan(confirm, text_cells, theme);
     // The plan is shown whole or the question is not asked: one blank line follows it.
     let plan_rows = if plan.is_empty() { 0 } else { plan.len() + 1 };
@@ -1599,10 +1623,24 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ctx: 
         height: area.height.saturating_sub(2),
     };
     frame.render_widget(Clear, rect);
-    let lines = machine.map_or_else(
+    let mut lines = machine.map_or_else(
         || vec![(Kind::Note, "no machine selected".to_owned())],
         |m| packages::full_lines(m, view.binary_cache),
     );
+    // The option diff, when the core has one for the machine shown.
+    if let Some(access) = view
+        .access
+        .as_ref()
+        .filter(|a| machine.is_some_and(|m| m.name == a.machine))
+    {
+        lines.push((Kind::Heading, "access".to_owned()));
+        // Wrapped, not cut: the new value is at the end of the line.
+        let cells = usize::from(rect.width.saturating_sub(4)).max(1);
+        lines.extend(access.lines.iter().flat_map(|l| {
+            let kind = if l.alarm { Kind::Alarm } else { Kind::Item };
+            wrap(&l.text, cells).into_iter().map(move |t| (kind, t))
+        }));
+    }
     let inner_height = usize::from(rect.height.saturating_sub(2));
     let last_start = lines.len().saturating_sub(inner_height.max(1));
     ui.input.diff_scroll = ui.input.diff_scroll.min(last_start);
@@ -1656,6 +1694,10 @@ fn draw_diff(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, ctx: 
                 theme.style(Role::Text),
             )),
             Kind::Note => Line::from(Span::styled(cut(text, width), theme.style(Role::Dim))),
+            Kind::Alarm => Line::from(Span::styled(
+                format!("  {}", cut(text, width.saturating_sub(2))),
+                theme.style(Role::Error),
+            )),
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), inner);

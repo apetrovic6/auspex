@@ -128,9 +128,7 @@ async fn start_update(shell: &Arc<Shell>) {
     // The checks before the update run first (the demo answers them after a moment), then
     // the question opens.
     until(shell, "the checks before the update", |v| {
-        v.confirm
-            .as_ref()
-            .is_some_and(|c| c.kind != ConfirmKind::Checking)
+        v.confirm.is_some() && !common::still_checking(v)
     })
     .await;
     assert_eq!(

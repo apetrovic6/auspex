@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 
+use auspex_domain::access::AccessConfig;
 use auspex_domain::alerts::FiredAlert;
 pub use auspex_domain::behind::BehindAnswer;
 use auspex_domain::behind::DeployedCommit;
@@ -613,6 +614,26 @@ impl Operation for PreflightRequest {
     type Output = PreflightAnswer;
 }
 
+/// The access options of one machine at the deployed commit and as the fleet is now
+/// (`auspex_effects::access`). Asked for the update dialog and the diff view, never by a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The machine.
+    pub machine: String,
+    /// The fleet flake, as configured.
+    pub flake: String,
+    /// The commit the machine says it runs. Never dirty.
+    pub commit: DeployedCommit,
+    /// `timeouts.diff`.
+    pub timeout_seconds: u64,
+}
+
+impl Operation for AccessRequest {
+    type Output = Result<(AccessConfig, AccessConfig, Option<String>), String>;
+}
+
 /// What an action does to a machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionKind {
@@ -1165,6 +1186,8 @@ pub enum Effect {
     Deployed(DeployedNote),
     /// [`VarsRequest`]: a machine's vars generators and their status.
     Vars(VarsRequest),
+    /// [`AccessRequest`]: the option diff of one machine.
+    Access(AccessRequest),
     /// [`PreflightRequest`]: the checks before an update.
     Preflight(PreflightRequest),
     /// [`CancelRequest`].

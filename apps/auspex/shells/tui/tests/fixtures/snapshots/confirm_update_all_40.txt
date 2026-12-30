@@ -1,7 +1,5 @@
 ┌ machines (18) ───────────────────────┐
 │›✓    alfrost         in sync         │
-│ ✓    callisto        in sync         │
-│ ✓⚠   cerberus        in sync         │
 ┌ confirm ─────────────────────────────┐
 │update 2 machines:                    │
 │fleet repository: HEAD 5e1f0c9a47b3   │
@@ -12,6 +10,11 @@
 │skipped cypramundi: marked public:    │
 │  its name has to be typed, so update │
 │  it with u                           │
+│warning: the access options of 2 of   │
+│  these machines were not compared (U │
+│  only uses what u or d already asked │
+│  for), so a lockout risk there is not│
+│  known                               │
 │each machine is checked at its turn:  │
 │  a refusal skips it, a failure stops │
 │  its rolling group, and a fleet      │
@@ -25,9 +28,6 @@
 │                                      │
 │y confirms; any other key cancels     │
 └──────────────────────────────────────┘
-│                                      │
-│                                      │
-│                                      │
 │                                      │
 └──────────────────────────────────────┘
 log: eval results stored in the cache: …

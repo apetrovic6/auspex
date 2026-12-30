@@ -153,6 +153,8 @@ async fn the_list_scrolls_and_never_past_its_end() {
     let shell = settled_demo().await;
     let (mut ui, km) = (Ui::default(), Keymap::defaults());
     type_keys(&shell, &mut ui, &km, "/luna\nd");
+    // The access section at the end of the list has to be in before anything is measured.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     // A short window: the list does not fit.
     let top = render(&shell.view(), &mut ui, &km, &[], 60, 12);
     assert!(top.contains("package diff: luna"), "{top}");
@@ -167,7 +169,7 @@ async fn the_list_scrolls_and_never_past_its_end() {
 
     type_keys(&shell, &mut ui, &km, "G");
     let bottom = render(&shell.view(), &mut ui, &km, &[], 60, 12);
-    assert!(bottom.contains("htop"), "{bottom}");
+    assert!(bottom.contains("networking.nameservers"), "{bottom}");
     expect_file("snapshots", "diff_list_bottom_60.txt", &bottom);
     let clamped = ui.input.diff_scroll;
     assert!(
@@ -215,7 +217,7 @@ async fn the_help_lists_the_key_and_the_key_can_be_rebound() {
     let (mut ui, km) = (Ui::default(), Keymap::defaults());
     type_keys(&shell, &mut ui, &km, "?");
     let frame = render(&shell.view(), &mut ui, &km, &[], 120, 36);
-    assert!(frame.contains("package diff (q closes)"), "{frame}");
+    assert!(frame.contains("update diff (q closes)"), "{frame}");
     type_keys(&shell, &mut ui, &km, "?");
     assert!(!shell.view().help_open);
 
@@ -372,4 +374,30 @@ async fn the_overlay_follows_the_keymaps_quit_chord() {
     // The rebound chord quits.
     common::press(&shell, &mut ui, &km, ctrl('x'));
     assert!(shell.view().quit);
+}
+
+/// The option diff in the `d` view and the update dialog: the demo has one machine with a
+/// lockout change, one without and one that cannot be compared.
+#[tokio::test(start_paused = true)]
+async fn the_access_section_has_one_of_each_in_the_demo() {
+    let shell = settled_demo().await;
+    let (mut ui, km) = (Ui::default(), Keymap::defaults());
+    for (name, says) in [
+        ("sol", "lockout risk: ssh ports 22 → 2222"),
+        ("luna", "networking.nameservers: [9.9.9.9] → [1.1.1.1]"),
+        ("cypramundi", "cannot compare the access options"),
+    ] {
+        type_keys(&shell, &mut ui, &km, &format!("/{name}\nd"));
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let frame = render(&shell.view(), &mut ui, &km, &[], 120, 60);
+        assert!(frame.contains("access"), "{name}\n{frame}");
+        assert!(frame.contains(says), "{name}: {says}\n{frame}");
+        assert_eq!(
+            frame.contains("lockout risk"),
+            name == "sol",
+            "{name}\n{frame}"
+        );
+        type_keys(&shell, &mut ui, &km, "q");
+        assert!(shell.view().access.is_none(), "{name}");
+    }
 }

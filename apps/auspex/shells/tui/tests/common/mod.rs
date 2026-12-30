@@ -462,15 +462,19 @@ pub fn still_alive_after_wait(pids: &[i32]) -> Vec<i32> {
     }
 }
 
+/// Whether a dialog is still waiting: for the checks before an update, or in the update
+/// question for the access comparison (a `y` then only asks again).
+pub fn still_checking(view: &ViewModel) -> bool {
+    view.confirm.as_ref().is_some_and(|c| {
+        c.kind == auspex_core::ConfirmKind::Checking
+            || c.access.iter().any(|l| l.text.starts_with("checking "))
+    })
+}
+
 /// Waits (time is paused, so this is instant) until the checks before an update are over and
 /// their dialog is open (or closed by a refusal's notice).
 pub async fn until_checked(shell: &Arc<Shell>) {
-    while shell
-        .view()
-        .confirm
-        .as_ref()
-        .is_some_and(|c| c.kind == auspex_core::ConfirmKind::Checking)
-    {
+    while still_checking(&shell.view()) {
         shell.changed().await;
     }
 }

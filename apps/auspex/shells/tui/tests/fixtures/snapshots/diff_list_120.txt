@@ -23,8 +23,8 @@
 ││rebuilt (1)                                                                                                         ││
 ││  nix  same version, new build                                                                                      ││
 ││1 unreadable path (1 deployed, 0 pending)                                                                           ││
-││                                                                                                                    ││
-│└q/esc close ────────────────────────────────────────────────────────────────────────────────────────────────────────┘│
+││access                                                                                                              ││
+│└ 1–24/25 q/esc close ───────────────────────────────────────────────────────────────────────────────────────────────┘│
 └────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
 log: eval results stored in the cache: cypramundi, deimos, luna
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

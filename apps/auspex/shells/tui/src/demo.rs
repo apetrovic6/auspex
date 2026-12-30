@@ -20,14 +20,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use auspex_core::effects::{
-    AlertsAnswer, BehindRequest, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest,
-    FilesRequest, GenerationsAnswer, GenerationsRequest, InventoryAnswer, JournalAnswer,
-    JournalRequest, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
-    PrometheusRequest, ResolveRequest, TimelineAnswer, VarsAnswer, VarsRequest,
+    AccessRequest, AlertsAnswer, BehindRequest, CacheRequest, ClosureAnswer,
+    DeployedClosureRequest, EvalRequest, FilesRequest, GenerationsAnswer, GenerationsRequest,
+    InventoryAnswer, JournalAnswer, JournalRequest, PendingClosureRequest, PreflightAnswer,
+    ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest, TimelineAnswer, VarsAnswer,
+    VarsRequest,
 };
 use auspex_core::{
     AlertmanagerConfig, Config, DiffConfig, FilesConfig, FreezeConfig, PrometheusConfig,
 };
+use auspex_domain::access::{AccessConfig, OPTIONS, parse_config};
 use auspex_domain::alerts::{Alert, FiredAlert};
 use auspex_domain::behind::{BehindAnswer, BehindUnknown, CommitsBehind};
 use auspex_domain::closure::ClosurePaths;
@@ -42,6 +44,7 @@ use auspex_domain::observe::{
 use auspex_domain::preflight::{Edits, TreeState, Upstream};
 use auspex_domain::status::NarCache;
 use auspex_domain::vars::{CheckParser, VarsReport, join, parse_listing};
+use auspex_effects::access::AccessAnswer;
 use auspex_effects::clan::{ClanRun, RunEnd};
 use auspex_effects::nix::EvalItem;
 use auspex_effects::reboot::{Asked, RebootEnd};
@@ -86,6 +89,7 @@ pub fn config() -> Config {
         allow_act: true,
         local_system: LOCAL_SYSTEM.to_owned(),
         // The demo has one machine whose update asks for its name typed.
+        access_check: true,
         public_machines: std::collections::BTreeSet::from([PUBLIC_MACHINE.to_owned()]),
         preflight_timeout_seconds: 5,
         files: Some(FilesConfig { evaluate: true }),
@@ -206,6 +210,27 @@ const FLEET: &[Script] = &[
         ..m("vulcan", Probe::InSync, 460, 1800)
     },
 ];
+
+/// One side of the demo's option diff, as `nix eval` would print it.
+fn access_config(port: u16, name_server: &str) -> Result<AccessConfig, String> {
+    let mut all: serde_json::Map<String, serde_json::Value> = OPTIONS
+        .iter()
+        .map(|(n, _)| ((*n).to_owned(), serde_json::json!({ "absent": true })))
+        .collect();
+    for (name, value) in [
+        ("services.openssh.enable", serde_json::json!(true)),
+        ("services.openssh.ports", serde_json::json!([port])),
+        ("networking.firewall.enable", serde_json::json!(true)),
+        (
+            "networking.firewall.allowedTCPPorts",
+            serde_json::json!([port]),
+        ),
+        ("networking.nameservers", serde_json::json!([name_server])),
+    ] {
+        all.insert(name.to_owned(), serde_json::json!({ "v": value }));
+    }
+    parse_config(&serde_json::Value::Object(all).to_string())
+}
 
 const INVENTORY: &str = r#"{
   "alfrost":    {"deploy": {"targetHost": "root@203.0.113.7"}, "tags": ["base", "server"]},
@@ -780,6 +805,31 @@ impl Demo {
             after(300, cancel).await?;
         }
         Ok(Ok(scripted_vars(&op.machine)))
+    }
+
+    /// The option diff: sol's update moves ssh's port, luna's changes a name server and the
+    /// others change nothing (cypramundi's deployed commit is dirty, which the core says itself).
+    pub(crate) async fn access(
+        &self,
+        op: &AccessRequest,
+        cancel: &CancellationToken,
+    ) -> Result<AccessAnswer, Cancelled> {
+        after(600, cancel).await?;
+        let (port, server) = match op.machine.as_str() {
+            "sol" => (2222, "9.9.9.9"),
+            "luna" => (22, "1.1.1.1"),
+            _ => (22, "9.9.9.9"),
+        };
+        // The tree the comparison was made from is the one the checks see.
+        let tree = self.preflight_answer.as_ref().map_or_else(
+            || Some(DEMO_HEAD.to_owned()),
+            |a| {
+                let clean = a.tree.as_ref().ok().filter(|t| t.changed_files == 0);
+                clean.and_then(|t| t.head.clone())
+            },
+        );
+        Ok(access_config(22, "9.9.9.9")
+            .and_then(|old| Ok((old, access_config(port, server)?, tree))))
     }
 
     /// Scripted entries for the machine with a failed unit (cerberus).

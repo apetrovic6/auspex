@@ -1,0 +1,17 @@
+Banner none
+
+AddressFamily any
+Port 22
+
+
+
+
+
+Subsystem sftp /nix/store/257i64awpysxhsfafgrd25mzv4csdzpg-openssh-9.9p2/libexec/sftp-server 
+
+AuthorizedKeysFile %h/.ssh/authorized_keys /etc/ssh/authorized_keys.d/%u
+
+
+HostKey /etc/ssh/ssh_host_rsa_key
+HostKey /etc/ssh/ssh_host_ed25519_key
+
