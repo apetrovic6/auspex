@@ -24,6 +24,7 @@ use std::time::Duration;
 use auspex_core::{ConfirmKind, Event, RollState, RollStatus, ViewModel};
 use auspex_domain::roll::RollRule;
 use auspex_domain::status::Badge;
+use auspex_effects::deploylog::{ActionLog, Identity, OpenParams};
 use auspex_tui::app::{Leaving, wind_down};
 use auspex_tui::backend::{Backend, Real};
 use auspex_tui::demo::{self, Demo, Fault};
@@ -223,6 +224,8 @@ struct Opts {
     short_drain: u32,
     /// The uncordon takes this many seconds.
     slow_uncordon: u32,
+    /// `clan` runs for this many seconds (0: one).
+    slow_clan: u32,
 }
 
 fn world(t: &Tools) -> World {
@@ -234,7 +237,10 @@ fn world_with(t: &Tools, opts: &Opts) -> World {
     let clan = t.script(
         dir.path(),
         "clan",
-        "for a in \"$@\"; do m=$a; done\nprintf 'start %s\\n' \"$m\" >> '@dir@/clan.log'\n@sleep@ 1",
+        &format!(
+            "for a in \"$@\"; do m=$a; done\nprintf 'start %s\\n' \"$m\" >> '@dir@/clan.log'\n@sleep@ {}",
+            opts.slow_clan.max(1)
+        ),
     );
     let nix = t.script(dir.path(), "nix", "exit 0");
     let drain = if opts.short_drain > 0 {
@@ -1133,4 +1139,63 @@ async fn a_panic_in_the_freeze_gate_refuses_the_update() {
         );
     }
     assert_eq!(w.shell.cordons().held(), Vec::<String>::new());
+}
+
+/// AUS-55. A panic on the loop thread has no way out that closes rows, and what it says may go to a
+/// terminal that takes nothing: the open row names the node that stays cordoned, with the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_thread_panic_writes_the_cordoned_node_into_its_row() {
+    let Some(t) = tools(&["sleep", "cat", "date"]) else {
+        return;
+    };
+    let w = world_with(
+        &t,
+        &Opts {
+            quick_drain: true,
+            slow_clan: 600,
+            ..Opts::default()
+        },
+    );
+    let fleet = tempdir();
+    let db = w.path("state").join("log.sqlite");
+    let params = || {
+        OpenParams::new(
+            db.clone(),
+            Identity {
+                who: "tester".to_owned(),
+                host: "testhost".to_owned(),
+                auspex_version: "0.0.0-test".to_owned(),
+            },
+            fleet.path().to_path_buf(),
+        )
+    };
+    w.shell.set_action_log(params());
+    let installed = install(&w.shell).await;
+    let shell = Arc::clone(&w.shell);
+    installed
+        .hooks
+        .on_left(move |lines| shell.record_left(lines));
+    start_roll(&w).await;
+    until(&w.shell, "clan to start for luna", |_| {
+        w.clan_started_for("luna")
+    })
+    .await;
+
+    assert!(std::panic::catch_unwind(|| panic!("on the loop")).is_err());
+
+    // Written by the time the hook returned: read at once.
+    let log = ActionLog::open(params()).await.unwrap();
+    let rows = log.recent("luna", 10).await.unwrap();
+    log.close().await;
+    let detail = rows[0].detail.clone().unwrap_or_default();
+    assert!(
+        detail.contains("auspex panicked before this was over")
+            && detail.contains("node luna was left cordoned")
+            && detail.contains("uncordon luna"),
+        "{rows:?}"
+    );
+    // The fake `clan` would run for ten minutes. Ending it takes a while, and the other tests
+    // wait for the hook's lock with their drains running: released first.
+    drop(installed);
+    w.shell.terminate().await;
 }

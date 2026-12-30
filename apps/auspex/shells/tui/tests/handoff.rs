@@ -1261,6 +1261,10 @@ fn a_ctrl_c_typed_at_ssh_does_not_make_auspex_give_up_on_a_frozen_terminal() {
         let screen = common::pty::screen(&raw);
         screen.contains("half a page down") && screen.contains("search names")
     });
+    // And it is auspex's again: it ends a run whose terminal takes nothing.
+    run.pty.stop_reading();
+    run.pty.signal(Signal::INT);
+    assert_eq!(run.pty.wait_exit().code(), Some(130));
 }
 
 #[test]

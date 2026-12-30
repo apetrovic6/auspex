@@ -227,12 +227,16 @@ impl Termination {
 
     /// Waits for the next of the four (or returns at once if one arrived since the last
     /// call) and returns its name. Cancel-safe: use it in a `select!` loop.
+    ///
+    /// Of several that are waiting the order is fixed (`SIGTERM`, `SIGHUP`, `SIGQUIT`,
+    /// `SIGINT`), so that the exit code of a process that was sent two does not depend on chance.
     pub async fn recv(&mut self) -> &'static str {
         tokio::select! {
-            _ = self.hup.recv() => "SIGHUP",
+            biased;
             _ = self.term.recv() => "SIGTERM",
-            _ = self.int.recv() => "SIGINT",
+            _ = self.hup.recv() => "SIGHUP",
             _ = self.quit.recv() => "SIGQUIT",
+            _ = self.int.recv() => "SIGINT",
         }
     }
 }

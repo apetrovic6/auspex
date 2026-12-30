@@ -7,8 +7,8 @@
 //! where a pasted line ends in a newline that is delivered as keys.
 //!
 //! - **On the loop thread** the panic ends auspex. The hook gives the terminal back (bracketed
-//!   paste off, raw mode off, the main screen), lets the default hook print the message, and runs
-//!   the cordon last resort ([`crate::cordon::Cordons::last_resort`]): every node cordoned for an
+//!   paste off, raw mode off, the main screen), lets the hook under it ([`print`], which `main`
+//!   sets) print the message, and runs the cordon last resort ([`crate::cordon::Cordons::last_resort`]): every node cordoned for an
 //!   update that has not started is uncordoned, within a bound, and the ones that are not are
 //!   named with the command that gives them back.
 //! - **On any other thread** (a task, a helper) the hook touches neither the terminal nor the
@@ -16,7 +16,7 @@
 //!   ([`Hooks::task_panicked`]). The loop ends the run **in order**, as it does for a signal
 //!   ([`crate::shell::Shell::terminate_with`]): the roll is stopped, a node is given back or
 //!   named, the terminal is restored by the loop, and the exit says a panic in a task ended the
-//!   run, with its message, and exits non-zero. The default hook's own print is skipped, because
+//!   run, with its message, and exits non-zero. The print of the hook under it is skipped, because
 //!   stderr is the TUI's screen: the message is in the exit report instead.
 //! - **A task inside a call into the core** (it delivers an adapter's answer to it) takes the core
 //!   down: the hook marks it failed ([`while_in_core`]) before the unwind poisons its lock, so
@@ -66,6 +66,8 @@ pub struct Real;
 impl Terminal for Real {
     fn restore(&self) {
         crate::tty::restore();
+        // The hook's path, and the loop's on its way out: nothing draws after either.
+        crate::tty::restore_given_up();
     }
 
     fn paste_and_focus_off(&self) {
@@ -78,8 +80,13 @@ impl Terminal for Real {
     }
 }
 
-/// What the default hook prints, written so that it cannot block the exit ([`crate::tty`]): the
+/// The default hook's message, written so that it cannot block the exit ([`crate::tty`]): the
 /// default one writes with a plain `write`. `main` sets it, and [`Hooks::install`] goes on top.
+///
+/// It differs from the default: no thread id; the backtrace is the standard library's `Display`,
+/// cut to start at the panic (the hooks' own frames are dropped, the numbers kept), or whole and in
+/// the long format with `RUST_BACKTRACE=full`; and the note about `RUST_BACKTRACE` is said every
+/// time, not only for the first panic.
 pub fn print(info: &PanicHookInfo<'_>) {
     use std::backtrace::{Backtrace, BacktraceStatus};
 
@@ -93,6 +100,12 @@ pub fn print(info: &PanicHookInfo<'_>) {
         .map_or_else(String::new, |l| format!(" at {l}"));
     let trace = Backtrace::capture();
     let trace = if trace.status() == BacktraceStatus::Captured {
+        let full = std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v == "full");
+        let trace = if full {
+            format!("{trace:#}")
+        } else {
+            from_the_panic(&trace.to_string())
+        };
         format!("stack backtrace:\n{trace}")
     } else {
         "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace".to_owned()
@@ -101,6 +114,21 @@ pub fn print(info: &PanicHookInfo<'_>) {
         "\nthread '{name}' panicked{at}:\n{}\n{trace}",
         payload_text(info.payload())
     ));
+}
+
+/// `trace` from the frame the panic came in through, or all of it where no frame says so.
+fn from_the_panic(trace: &str) -> String {
+    const ENTRY: [&str; 3] = [
+        "rust_begin_unwind",
+        "std::panicking::panic_handler",
+        "std::panicking::begin_panic",
+    ];
+    let lines: Vec<&str> = trace.lines().collect();
+    let first = lines
+        .iter()
+        .position(|l| ENTRY.iter().any(|e| l.contains(e)))
+        .unwrap_or(0);
+    lines[first..].join("\n")
 }
 
 /// Set when a task panics after the loop has finished with the terminal and read the record
@@ -134,7 +162,12 @@ pub struct Hooks {
     last_resort_bound: Mutex<Duration>,
     /// The hook this one was put on top of, for [`Hooks::uninstall`].
     previous: Previous,
+    /// Told the last resort's lines on a loop-thread panic ([`Hooks::on_left`]).
+    on_left: Mutex<Option<Record>>,
 }
+
+/// Keeps the last resort's lines somewhere that outlives the terminal.
+type Record = Box<dyn Fn(&[String]) + Send + Sync>;
 
 /// A panic hook, as `std::panic::set_hook` takes it, shared.
 pub type Previous = Arc<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
@@ -174,10 +207,19 @@ impl Hooks {
             wake: Notify::new(),
             last_resort_bound: Mutex::new(HOOK_BOUND),
             previous,
+            on_left: Mutex::new(None),
         });
         let this = Arc::clone(&hooks);
         std::panic::set_hook(Box::new(move |info| this.on_panic(info)));
         hooks
+    }
+
+    /// `record` is given, on a loop-thread panic, the lines naming the nodes auspex still has
+    /// cordoned, before they are said: the terminal may take nothing.
+    pub fn on_left(&self, record: impl Fn(&[String]) + Send + Sync + 'static) {
+        if let Ok(mut current) = self.on_left.lock() {
+            *current = Some(Box::new(record));
+        }
     }
 
     /// Changes how long the loop-thread last resort lets one `kubectl uncordon` take. For tests:
@@ -234,7 +276,14 @@ impl Hooks {
                 .last_resort_bound
                 .lock()
                 .map_or(HOOK_BOUND, |bound| *bound);
-            for line in self.cordons.last_resort(bound) {
+            let left = self.cordons.last_resort(bound);
+            if !left.is_empty()
+                && let Ok(record) = self.on_left.lock()
+                && let Some(record) = record.as_ref()
+            {
+                record(&left);
+            }
+            for line in left {
                 self.terminal.say(&line);
             }
             return;
@@ -547,5 +596,20 @@ mod tests {
         let forge = auspex_domain::runners::ForgeAnswer::internal("x");
         assert_eq!(forge.runners, Err("internal error: x".to_owned()));
         assert_eq!(forge.queued, Err("internal error: x".to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod backtrace_tests {
+    use super::from_the_panic;
+
+    #[test]
+    fn a_backtrace_starts_at_the_panic() {
+        let trace = "   0: auspex_tui::panics::print\n             at p.rs:1\n   1: std::panicking::panic_handler\n   2: core::panicking::panic_fmt\n   3: boom\n";
+        assert_eq!(
+            from_the_panic(trace),
+            "   1: std::panicking::panic_handler\n   2: core::panicking::panic_fmt\n   3: boom"
+        );
+        assert_eq!(from_the_panic("   0: a\n   1: b"), "   0: a\n   1: b");
     }
 }

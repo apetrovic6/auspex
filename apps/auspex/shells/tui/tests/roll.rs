@@ -1142,6 +1142,10 @@ async fn a_second_signal_cuts_the_grace_short_and_a_hung_uncordon_is_killed_and_
         detail.contains("nodes still cordoned by auspex: luna"),
         "{detail:?}"
     );
+    assert!(
+        detail.contains("uncordon luna"),
+        "with the command: {detail:?}"
+    );
 }
 
 /// N7. The same signal, but the shell's own uncordon at exit works (the core's hangs, the fake

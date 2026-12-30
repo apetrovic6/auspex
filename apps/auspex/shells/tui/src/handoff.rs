@@ -209,11 +209,12 @@ impl Drop for TerminalEvents {
 /// ([`Hooks::lend`]), so from here until [`enter_terminal`] succeeds a panic writes nothing into it.
 pub fn leave_terminal(hooks: &Hooks) {
     hooks.lend();
-    tty::lend();
     let mut screen = Screen::default();
     let _ = execute!(screen, DisableBracketedPaste, DisableFocusChange);
     tty::restore();
     let _ = execute!(screen, Show);
+    // After the writes: until here a Ctrl-C is auspex's, and must end one stuck in them.
+    tty::lend();
 }
 
 /// Takes the terminal for the TUI again: raw mode, the alternate screen, bracketed paste, and a

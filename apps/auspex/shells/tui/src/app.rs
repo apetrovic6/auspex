@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use auspex_core::{
     AlertmanagerConfig, Config, DiffConfig, Event, FilesConfig, ForgeConfig, FreezeConfig,
-    PrometheusConfig, RunnerForge, RunnersSetup, SavedFreezes, SourceStatus,
+    PrometheusConfig, RunnerForge, RunnersSetup, SavedFreezes, ShellEnd, SourceStatus,
 };
 use auspex_domain::runners::RunnersConfig;
 use auspex_effects::Termination;
@@ -521,6 +521,11 @@ pub async fn tui(
     let loop_thread = std::thread::current().id();
     shell.set_loop_thread(loop_thread);
     let hooks = Hooks::install(loop_thread, shell.cordons(), Arc::new(panics::Real));
+    // A panic here leaves no way out that closes the action log's rows: the hook does it.
+    hooks.on_left({
+        let shell = Arc::clone(shell);
+        move |lines| shell.record_left(lines)
+    });
     enter_bracketed_paste();
     // Where `s` asks for the terminal; before the first key, so a request always has an answer.
     let (handoff_tx, mut handoff_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -616,6 +621,21 @@ pub async fn tui(
                 // The reader is stopped before ssh starts, or it would take ssh's keys.
                 events.stop();
                 handoff::leave_terminal(&hooks);
+                // A terminal given up on while leaving it: auspex is ending, and ssh would be
+                // started on it, with auspex alive and no longer waiting for it afterwards.
+                if tty::gave_up() {
+                    let _ = request.reply.send(ShellEnd::NotStarted {
+                        reason: "auspex is ending".to_owned(),
+                    });
+                    tokio::select! {
+                        signal = term.recv() => code = signal_exit(signal),
+                        _ = hooks.task_panicked() => {
+                            ended_by_panic = true;
+                            code = USAGE;
+                        }
+                    }
+                    break;
+                }
                 // Nothing reports the focus until the terminal is taken back.
                 shell.set_focus(None);
                 let session = handoff::run(&request.program, &request.args, term).await;

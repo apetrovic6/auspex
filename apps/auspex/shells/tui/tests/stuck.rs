@@ -26,7 +26,8 @@ use auspex_tui::shell::Shell;
 use auspex_tui::theme::Theme;
 use auspex_tui::{app, tty};
 use common::pty::{
-    CURSOR_HIDE, CURSOR_SHOW, ENTER_ALT, LEAVE_ALT, PASTE_OFF, PASTE_ON, Pty, screen, spawn, state,
+    CURSOR_HIDE, CURSOR_SHOW, ENTER_ALT, LEAVE_ALT, PASTE_OFF, PASTE_ON, Pty, fill, screen, spawn,
+    state,
 };
 use common::{Tools, auspex, cleanup, still_alive_after_wait, tempdir, tools, wait_for_pids};
 use rustix::process::Signal;
@@ -43,6 +44,9 @@ const PAUSE: Duration = Duration::from_secs(4);
 
 /// Where the child finds its fleet, fake programs and state.
 const CHILD: &str = "AUSPEX_STUCK_CHILD";
+
+/// What the child does besides being auspex, once `go` exists.
+const CHILD_DOES: &str = "AUSPEX_STUCK_CHILD_DOES";
 
 /// Long enough for a frame to be due and blocked: one is drawn every 33 ms. A test that signals
 /// too early still passes, on the ordinary way out.
@@ -133,10 +137,192 @@ fn a_terminal_read_again_after_a_pause_shows_everything() {
     assert_restored(&pty);
 }
 
+/// Whether `/proc/<pid>/wchan` says what a sleeping process of ours waits in, which the headless
+/// tests need to know that auspex is waiting for the terminal. Skips, loudly, where it does not.
+fn wchan_readable(t: &Tools) -> bool {
+    let mut child = Command::new(t.get("sleep")).arg("600").spawn().unwrap();
+    let wchan = format!("/proc/{}/wchan", child.id());
+    let start = Instant::now();
+    let mut seen = String::new();
+    while start.elapsed() < Duration::from_secs(30) && !seen.contains("nanosleep") {
+        seen = std::fs::read_to_string(&wchan).unwrap_or_default();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let readable = seen.contains("nanosleep");
+    if !readable {
+        assert!(
+            !common::in_nix_build(),
+            "/proc/<pid>/wchan is not readable inside the Nix build (read {seen:?})"
+        );
+        eprintln!("SKIPPED: /proc/<pid>/wchan is not readable here (read {seen:?})");
+    }
+    readable
+}
+
+/// Until a thread of `pty`'s process is waiting for room on the terminal, which is the only
+/// `nanosleep` auspex ever does. Any thread: a log line is written by the one that has it.
+fn wait_until_blocked(pty: &Pty) {
+    let start = Instant::now();
+    let comm = format!("/proc/{}/comm", pty.pid);
+    let tasks = format!("/proc/{}/task", pty.pid);
+    let waits = || {
+        std::fs::read_to_string(&comm).is_ok_and(|c| c.starts_with("auspex"))
+            && std::fs::read_dir(&tasks).is_ok_and(|threads| {
+                threads.flatten().any(|t| {
+                    std::fs::read_to_string(t.path().join("wchan"))
+                        .is_ok_and(|w| w.contains("nanosleep"))
+                })
+            })
+    };
+    while !waits() {
+        assert!(
+            start.elapsed() < common::PATIENT,
+            "auspex never waited for the terminal: {}",
+            common::pty::threads(pty.pid)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_signal_ends_a_headless_run_whose_log_lines_cannot_be_written() {
+    let Some(t) = tools(&["setsid", "sleep"]) else {
+        return;
+    };
+    if !wchan_readable(&t) {
+        return;
+    }
+    let dir = tempdir();
+    let built = auspex(dir.path());
+    // Held back until the terminal is full, so that the first log line finds it so.
+    let mut cmd = Command::new(t.get("sh"));
+    cmd.arg("-c")
+        .arg(format!(
+            "while [ ! -e '{go}' ]; do '{sleep}' 0.02; done; exec \"$0\" --demo --plain >/dev/null",
+            go = dir.path().join("go").display(),
+            sleep = t.get("sleep").display(),
+        ))
+        .arg(built.get_program());
+    for (k, v) in built.get_envs() {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    let mut pty = spawn(&cmd, t.get("setsid"));
+    pty.stop_reading();
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    wait_until_blocked(&pty);
+    pty.signal(Signal::TERM);
+    assert_eq!(pty.wait_exit().code(), Some(143));
+}
+
+/// What was not read is thrown away once the terminal is given up on, so that the screen is left
+/// as it was found by a terminal that is read later.
+#[test]
+fn a_terminal_read_after_auspex_has_gone_is_not_left_on_its_screen() {
+    let Some(t) = tools(&["setsid"]) else { return };
+    let dir = tempdir();
+    let mut pty = demo_on_a_pty(&t, dir.path());
+    freeze_terminal(&mut pty);
+    pty.signal(Signal::TERM);
+    assert_eq!(pty.wait_exit().code(), Some(143));
+    pty.read_again();
+    pty.wait_until("the restore", |raw| {
+        let raw = shown(raw);
+        state(&raw, ENTER_ALT, LEAVE_ALT) == Some(false)
+            && state(&raw, CURSOR_HIDE, CURSOR_SHOW) == Some(false)
+    });
+    assert_restored(&pty);
+}
+
+/// The test binary as auspex on a pty, over the scripted fleet: [`auspex_as_a_child`].
+fn child_on_a_pty(t: &Tools, dir: &Path, does: &str) -> Pty {
+    std::fs::create_dir_all(dir.join("fleet")).unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "auspex_as_a_child", "--nocapture"])
+        .env(CHILD, dir)
+        .env(CHILD_DOES, does)
+        .env("TERM", "xterm-256color");
+    let pty = spawn(&cmd, t.get("setsid"));
+    pty.wait_for_text("alfrost");
+    pty
+}
+
+fn said(raw: &[u8], what: &str) -> bool {
+    String::from_utf8_lossy(&shown(raw)).contains(what)
+}
+
+#[test]
+fn a_panic_on_the_loop_thread_ends_auspex_while_the_terminal_is_not_read() {
+    let Some(t) = tools(&["setsid"]) else { return };
+    let dir = tempdir();
+    let mut pty = child_on_a_pty(&t, dir.path(), "panic-on-the-loop");
+    // Only paused: a loop blocked in a frame cannot panic. It fills the terminal itself.
+    pty.pause_reading();
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    assert_eq!(pty.wait_exit().code(), Some(101));
+    assert!(pty.cooked());
+    pty.read_again();
+    pty.wait_until("the message and the restore", |raw| {
+        said(raw, "boom on the loop thread")
+            && state(&shown(raw), ENTER_ALT, LEAVE_ALT) == Some(false)
+    });
+}
+
+#[test]
+fn a_panic_in_a_task_ends_auspex_while_the_terminal_is_not_read() {
+    let Some(t) = tools(&["setsid"]) else { return };
+    let dir = tempdir();
+    let mut pty = child_on_a_pty(&t, dir.path(), "panic-in-a-task");
+    freeze_terminal(&mut pty);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    assert_eq!(pty.wait_exit().code(), Some(2));
+    assert!(pty.cooked());
+    pty.read_again();
+    pty.wait_until("what ended the run", |raw| {
+        said(raw, "a panic in a task ended the run: boom in a task")
+    });
+}
+
+/// `q`, and the terminal freezes while auspex is on its way out: it is held there by the
+/// uncordon of a node, so that the freeze comes before the restore and not by chance.
+#[test]
+fn a_terminal_that_freezes_after_q_does_not_hold_the_exit() {
+    let Some(t) = tools(&["setsid", "sleep"]) else {
+        return;
+    };
+    let dir = tempdir();
+    t.script(
+        dir.path(),
+        "kubectl",
+        ": > '@dir@/holding'\nwhile [ ! -e '@dir@/release' ]; do @sleep@ 0.02; done\nexit 1",
+    );
+    let mut pty = child_on_a_pty(&t, dir.path(), "");
+    pty.send(b"q");
+    pty.wait_until("the uncordon", |_| dir.path().join("holding").exists());
+    pty.stop_reading();
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    assert_eq!(pty.wait_exit().code(), Some(0));
+    assert!(pty.cooked());
+    pty.read_again();
+    pty.wait_until("the node named and the screen restored", |raw| {
+        said(raw, "node luna is STILL CORDONED")
+            && state(&shown(raw), ENTER_ALT, LEAVE_ALT) == Some(false)
+    });
+}
+
 /// Headless writes its report to the terminal in one go.
 #[test]
 fn a_signal_ends_a_headless_run_whose_report_cannot_be_written() {
-    let Some(t) = tools(&["setsid"]) else { return };
+    let Some(t) = tools(&["setsid", "sleep"]) else {
+        return;
+    };
+    if !wchan_readable(&t) {
+        return;
+    }
     let dir = tempdir();
     let built = auspex(dir.path());
     // stderr away: the log lines come first, and a run blocked on one of those has not got as
@@ -154,16 +340,8 @@ fn a_signal_ends_a_headless_run_whose_report_cannot_be_written() {
     pty.stop_reading();
     // Until the main thread is waiting for room to write the report, which is due only after
     // the demo's scan and its wait for the counts of files (some 30 s): a signal before that
-    // ends the run on the ordinary way out. That wait is the only sleep the main thread does.
-    let start = Instant::now();
-    let wchan = format!("/proc/{}/wchan", pty.pid);
-    while !std::fs::read_to_string(&wchan).is_ok_and(|w| w.contains("nanosleep")) {
-        assert!(
-            start.elapsed() < common::PATIENT,
-            "the report never blocked"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // ends the run on the ordinary way out.
+    wait_until_blocked(&pty);
     std::thread::sleep(PAUSE);
     assert!(pty.running(), "it waits for the terminal");
     pty.signal(Signal::TERM);
@@ -180,49 +358,87 @@ fn auspex_as_a_child() {
     let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
         return;
     };
+    // As `main` does.
+    std::panic::set_hook(Box::new(auspex_tui::panics::print));
+    let does = std::env::var(CHILD_DOES).unwrap_or_default();
     let fleet = dir.join("fleet");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
-    let code = runtime.block_on(async {
-        let mut term = Termination::new().unwrap();
-        tty::watch_signals().unwrap();
-        let real = Real::for_actions(dir.join("nix").into_os_string(), Some(dir.join("clan")));
-        let shell = Shell::new(
-            Backend::Demo(Demo {
-                real_actions: Some(Box::new(real)),
-                ..Demo::default()
-            }),
-            Log::memory(),
-            Duration::from_secs(600),
-        );
-        shell.set_action_log(OpenParams::new(
-            dir.join("state").join("log.sqlite"),
-            Identity {
-                who: "tester".to_owned(),
-                host: "testhost".to_owned(),
-                auspex_version: "0.0.0-test".to_owned(),
-            },
-            fleet.clone(),
-        ));
-        let flake = fleet.to_str().unwrap().to_owned();
-        shell.set_freeze_store(FreezeStore::new(
-            dir.join("state").join("freezes.json"),
-            fleet_key(&flake),
-        ));
-        let config = app::for_mode(
-            auspex_core::Config {
-                flake: flake.clone(),
-                ..demo::config()
-            },
-            Mode::Tui,
-        );
-        let keymap =
-            Keymap::with_overrides(&std::collections::BTreeMap::default(), &mut Vec::new())
-                .unwrap();
-        app::tui(&shell, config, &keymap, &Theme::Ansi, &flake, &mut term).await
-    });
+    let run = || {
+        runtime.block_on(async {
+            let mut term = Termination::new().unwrap();
+            tty::watch_signals().unwrap();
+            let real = Real::for_actions(dir.join("nix").into_os_string(), Some(dir.join("clan")));
+            let shell = Shell::new(
+                Backend::Demo(Demo {
+                    real_actions: Some(Box::new(real)),
+                    ..Demo::default()
+                }),
+                Log::memory(),
+                Duration::from_secs(600),
+            );
+            shell.set_action_log(OpenParams::new(
+                dir.join("state").join("log.sqlite"),
+                Identity {
+                    who: "tester".to_owned(),
+                    host: "testhost".to_owned(),
+                    auspex_version: "0.0.0-test".to_owned(),
+                },
+                fleet.clone(),
+            ));
+            let flake = fleet.to_str().unwrap().to_owned();
+            shell.set_freeze_store(FreezeStore::new(
+                dir.join("state").join("freezes.json"),
+                fleet_key(&flake),
+            ));
+            // A node to give back on the way out, where there is a fake `kubectl` to do it.
+            if dir.join("kubectl").exists() {
+                shell.set_last_resort_bound(common::PATIENT);
+                shell.cordons().register(
+                    "luna",
+                    dir.join("kubectl").into_os_string(),
+                    dir.join("kubeconfig"),
+                    None,
+                );
+            }
+            let go = dir.join("go");
+            if does == "panic-in-a-task" {
+                let go = go.clone();
+                tokio::spawn(async move {
+                    while !go.exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    panic!("boom in a task");
+                });
+            }
+            // On the loop's own thread: polled beside the loop, between two of its frames.
+            let on_the_loop = async {
+                while !(does == "panic-on-the-loop" && go.exists()) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                fill(Path::new("/dev/tty"));
+                panic!("boom on the loop thread");
+            };
+            let config = app::for_mode(
+                auspex_core::Config {
+                    flake: flake.clone(),
+                    ..demo::config()
+                },
+                Mode::Tui,
+            );
+            let keymap =
+                Keymap::with_overrides(&std::collections::BTreeMap::default(), &mut Vec::new())
+                    .unwrap();
+            tokio::select! {
+                code = app::tui(&shell, config, &keymap, &Theme::Ansi, &flake, &mut term) => code,
+                () = on_the_loop => unreachable!("it panics"),
+            }
+        })
+    };
+    // Caught, and left without the harness's report: it would block on the full terminal.
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or(101);
     std::process::exit(i32::from(code));
 }
 

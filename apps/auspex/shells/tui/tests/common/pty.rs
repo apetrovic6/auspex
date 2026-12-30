@@ -18,6 +18,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,33 @@ pub const CURSOR_HIDE: &[u8] = b"\x1b[?25l";
 /// moment its condition holds, so a long one costs nothing until something is wrong. (It was
 /// 30 s, which a core shared with twelve busy loops did not give the shell, AUS-47.)
 pub const WAIT: Duration = super::PATIENT;
+
+/// Writes NULs to the terminal `path` until it takes nothing more.
+pub fn fill(path: &Path) {
+    let slave = File::from(
+        open(
+            path,
+            OFlags::WRONLY | OFlags::NOCTTY | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .unwrap(),
+    );
+    // Until there is no room for a single byte several times running: the kernel moves what is
+    // written on a little later, and a paused reader may still take one chunk.
+    let mut full = 0;
+    while full < 10 {
+        let mut size = 4096;
+        let mut took = false;
+        while size > 0 {
+            match (&slave).write(&[0; 4096][..size]) {
+                Ok(written) => took |= written > 0,
+                Err(_) => size /= 2,
+            }
+        }
+        full = if took { 0 } else { full + 1 };
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 pub struct Pty {
     child: Child,
@@ -137,34 +165,17 @@ pub fn spawn(cmd: &Command, setsid: &Path) -> Pty {
 }
 
 impl Pty {
+    /// Nothing reads the terminal from here on; its buffer is as full as it happens to be.
+    pub fn pause_reading(&self) {
+        self.unread.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Nothing reads the terminal from here on, and its buffer is filled, so that the next write
     /// to it blocks: a frozen terminal. Filled with NULs, which a terminal ignores.
     pub fn stop_reading(&self) {
-        self.unread.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.pause_reading();
         let name = ptsname(&self.master, Vec::new()).unwrap();
-        let slave = File::from(
-            open(
-                name.as_c_str(),
-                OFlags::WRONLY | OFlags::NOCTTY | OFlags::NONBLOCK,
-                Mode::empty(),
-            )
-            .unwrap(),
-        );
-        // Until there is no room for a single byte several times running: the kernel moves what
-        // is written on a little later, and the reader may still take one chunk.
-        let mut full = 0;
-        while full < 10 {
-            let mut size = 4096;
-            let mut took = false;
-            while size > 0 {
-                match (&slave).write(&[0; 4096][..size]) {
-                    Ok(written) => took |= written > 0,
-                    Err(_) => size /= 2,
-                }
-            }
-            full = if took { 0 } else { full + 1 };
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        fill(Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())));
     }
 
     /// Reads the terminal again.
