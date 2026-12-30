@@ -19,6 +19,6 @@
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│enter open  ← close  / filter  r again  p origin  f files  v reveal  esc leave│
+│enter open  ← close  p origin  f files  c compare  v reveal  esc leave        │
 └──────────────────────────────────────────────────────────────────────────────┘
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

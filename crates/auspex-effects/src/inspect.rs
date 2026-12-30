@@ -24,12 +24,16 @@
 //!
 //! Nothing an answer holds is logged here: not values, not error texts.
 //!
+//! A repl that answers for a comparison of machines ([`What::Compare`]) neither fetches nor
+//! builds (`offline.rs`).
+//!
 //! # Error texts
 //!
 //! Nix prints values in errors. Each error is cut down here ([`clean`]) before it leaves this
 //! module, and a node with a secret-looking name that was not asked to be shown gets none of it.
 
 pub mod clean;
+mod compare;
 mod files;
 mod origin;
 
@@ -50,9 +54,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::Cancelled;
 use crate::nix::FlakeRef;
 use crate::process::{OnExit, PIPE_GRACE, Spawned, command, spawn};
+use crate::{Cancelled, offline};
 
 /// The most one request may print on stdout.
 pub const ANSWER_CAP: usize = 1024 * 1024;
@@ -250,6 +254,8 @@ enum Broken {
 
 struct Repl {
     child: Spawned,
+    /// For a comparison's: after `child`, so that nix is gone before it.
+    _no_hg: Option<offline::NoHg>,
     stdin: ChildStdin,
     stdout: ChildStdout,
     stderr: ChildStderr,
@@ -298,6 +304,12 @@ impl Repl {
             "GC_MAXIMUM_HEAP_SIZE",
             (u64::from(params.max_memory_mib.max(1)) << 20).to_string(),
         );
+        let no_hg = if job.what == What::Compare {
+            cmd.args(offline::ARGS);
+            Some(offline::env(&mut cmd).map_err(|e| format!("nix was not started: {e}"))?)
+        } else {
+            None
+        };
         let mut child = spawn(cmd, true, OnExit::KillGroup, None)
             .map_err(|e| format!("cannot start nix repl: {e}"))?;
         let (Some(stdin), Some(stdout), Some(stderr)) = (
@@ -309,6 +321,7 @@ impl Repl {
         };
         Ok(Self {
             child,
+            _no_hg: no_hg,
             stdin,
             stdout,
             stderr,
@@ -415,12 +428,14 @@ impl Repl {
         );
         let lines = format!(
             "__auspex_f = builtins.getFlake {}\n__auspex_m = {system}\n\
-             __auspex_c = __auspex_m.config\n{}\n{}\n{}",
+             __auspex_c = __auspex_m.config\n{}\n{}\n{}\n{}",
             nix_string(flake.as_str()),
             describe_line(),
             origin::DEFINITIONS,
-            files::DEFINITIONS
+            files::DEFINITIONS,
+            compare::DEFINITIONS
         );
+        // Definitions are lazy in the repl: why a flake does not load is said by what needs it.
         self.ask(&lines, deadline, cancel).await?;
         let said = self.ask(SOURCE_EXPR, deadline, cancel).await?;
         let Some(json) = said.out.as_deref().and_then(unquote) else {
@@ -486,6 +501,7 @@ async fn run(
         What::Files | What::FileRows(_) | What::FileRow(_) => {
             (files::look(repl, job, deadline, cancel).await?, false)
         }
+        What::Compare => (compare::look(repl, job, deadline, cancel).await?, false),
     };
     let answer = Answer {
         source: repl.source.clone(),
@@ -535,6 +551,15 @@ pub async fn session(
                 }
             }
         };
+        // Said of a comparison, what nix wanted and was not given is what the operator needs.
+        let answer = answer.map(|mut a| {
+            if job.what == What::Compare
+                && let Err(why) = &mut a.node
+            {
+                compare::explain(why);
+            }
+            a
+        });
         // A node with a secret-looking name that is not to be shown: none of what was said.
         let answer = answer.map(|mut a| {
             if a.node.is_err() && !job.reveal && secret_path(&job.path) {

@@ -420,12 +420,12 @@ Press `i` on a machine. Four parts:
 3. A by-file view: every option a chosen file sets.
 4. Compare: one option across machines, or deployed versus pending.
 
-Parts 1 to 3 are done (AUS-24; see the README's *The config inspector*). What part 4 builds
-on: the tree and its rules in `auspex-domain::inspect`, the panel in `inspect::origin`, the evaluator
-port `Effect::Inspect` and `auspex-effects::inspect` (one `nix repl` per view: `__auspex_m` is the
-system, `__auspex_c` its `config`). `inspect/origin.rs` there finds an option (`__auspex_find`) and
-every definition of it with its file (`__auspex_raw`); `inspect/files.rs` turns that around into
-what one file sets. Part 4 can ask the same questions of a second machine.
+Parts 1 to 3 are done, and of part 4 one option across machines (AUS-24; see the README's *The
+config inspector*). What is left is the deployed commit against the pending one, for the selected
+machine (`D` in the compare view). It builds on `auspex-domain::inspect::compare` (the run and its
+verdicts), `auspex-effects::inspect::compare` (the canonical value), `auspex-effects::offline` (no
+network and no builds, shared with the option diff of AUS-22) and on AUS-22's `DeployedCommit` and
+`git+file:…?rev=` reference.
 
 ### Step 7: Polish
 

@@ -1,0 +1,40 @@
+┌ compare config.networking.firewall.enable ───────────────────────────────────────────────────────────────────────────┐
+│18 of 18 · rev 9f3c2a1 + uncommitted changes                                                                          │
+│> alfrost                                 reference       true                                                        │
+│  callisto                                equal           true                                                        │
+│  cerberus                                equal           true                                                        │
+│  cypramundi                              equal           true                                                        │
+│  deimos                                  equal           true                                                        │
+│  europa                                  equal           true                                                        │
+│  ganymede                                equal           true                                                        │
+│  genetor                                 equal           true                                                        │
+│  io                                      no such option                                                              │
+│  luna                                    differs         false                                                       │
+│  mars                                    not known       error: the demo's machine cannot be evaluated               │
+│  mechanicus-forge-world-archive-node-01  equal           true                                                        │
+│  phobos                                  equal           true                                                        │
+│  sol                                     equal           true                                                        │
+│  terra                                   equal           true                                                        │
+│  titan                                   equal           true                                                        │
+│  triton                                  equal           true                                                        │
+│  vulcan                                  equal           true                                                        │
+│                                                                                                                      │
+│──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+│true                                                                                                                  │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│↑↓ move  v reveal  r again  x skip  esc back                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

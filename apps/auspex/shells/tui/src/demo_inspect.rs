@@ -3,9 +3,12 @@
 
 use std::time::Duration;
 
+use auspex_domain::inspect::compare::Compared;
 use auspex_domain::inspect::files::{FileList, FileRows, Found, Marked, Module, RowFound, What};
 use auspex_domain::inspect::origin::{Declaration, Definition, Meta, Origin};
-use auspex_domain::inspect::{Answer, HIDDEN_ERROR, NAMES_SHOWN, Segment, Value, secret_path};
+use auspex_domain::inspect::{
+    Answer, HIDDEN_ERROR, Loaded, NAMES_SHOWN, Segment, Value, secret_path,
+};
 use auspex_effects::inspect::Job;
 use auspex_effects::{CancellationToken, Cancelled};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -289,6 +292,43 @@ fn mark(file: &str, path: &[Segment]) -> Marked {
     }
 }
 
+/// What a demo machine has at a path, for `c`: most have what the first has, `luna` another
+/// value, `io` has no such option and `mars` cannot be evaluated.
+fn compared(machine: &str, path: &[Segment], reveal: bool) -> Result<Compared, String> {
+    match machine {
+        "io" => return Ok(Compared::NoOption),
+        "mars" => return Err("error: the demo's machine cannot be evaluated".to_owned()),
+        _ => {}
+    }
+    let secret = secret_path(path);
+    if secret && !reveal {
+        return Ok(Compared::Hidden);
+    }
+    // The first machine's tree, so that only the host name differs by itself.
+    let owner = if matches!(path.last(), Some(Segment::Attr(a)) if a == "hostName") {
+        machine
+    } else {
+        "alfrost"
+    };
+    let text = match node(owner, path, reveal)? {
+        Value::Set { .. } if path.len() < 3 => return Ok(Compared::Group),
+        Value::Set { .. } => r#"{"s":[]}"#.to_owned(),
+        Value::List { total } => {
+            let items: Vec<String> = (0..total.min(8)).map(|i| i.to_string()).collect();
+            format!(r#"{{"l":[{}]}}"#, items.join(","))
+        }
+        Value::Str { text, .. } => serde_json::Value::String(text).to_string(),
+        Value::Scalar(s) if machine == "luna" && s == "true" => "false".to_owned(),
+        Value::Scalar(s) => s,
+        Value::Path(p) => format!(r#"{{"p":{}}}"#, serde_json::Value::String(p)),
+        Value::Derivation(name) => {
+            format!(r#"{{"d":"/nix/store/00000000000000000000000000000000-{name}"}}"#)
+        }
+        _ => return Err("error: it is a function".to_owned()),
+    };
+    Ok(Compared::Value { text, secret })
+}
+
 async fn after(wait: Duration, cancel: &CancellationToken) -> Result<(), Cancelled> {
     tokio::select! {
         () = tokio::time::sleep(wait) => Ok(()),
@@ -319,8 +359,13 @@ pub async fn session(mut jobs: UnboundedReceiver<Job>, cancel: CancellationToken
                 What::Files => Ok(Value::Files(Box::new(files(&job.machine)))),
                 What::FileRows(file) => Ok(Value::FileRows(Box::new(file_rows(file)))),
                 What::FileRow(file) => Ok(Value::Marked(Box::new(mark(file, &job.path)))),
+                What::Compare => compared(&job.machine, &job.path, job.reveal)
+                    .map(|c| Value::Compared(Box::new(c))),
             },
-            loaded: None,
+            loaded: (job.what == What::Compare).then(|| Loaded {
+                repl: 1,
+                fingerprint: Some("demo".to_owned()),
+            }),
         });
         loaded |= answer.is_ok();
         let _ = job.reply.send(answer);

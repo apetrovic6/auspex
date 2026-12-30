@@ -218,6 +218,8 @@ pub struct InspectorView {
     pub panel: Option<auspex_domain::inspect::PanelView>,
     /// The files view, when open: the panel is over it when both are.
     pub files: Option<auspex_domain::inspect::files::FilesView>,
+    /// The comparison of one option across machines, over the rest while it is open.
+    pub compare: Option<auspex_domain::inspect::compare::CompareView>,
     /// The cursor's node, as a path.
     pub selected: String,
     /// The text names are filtered by.

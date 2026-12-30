@@ -6,12 +6,7 @@
 //! repository. Each side is one `nix eval --json` of [`auspex_domain::access::nix_apply`],
 //! which selects fields by name; both run under one time budget.
 //!
-//! # No network
-//!
-//! `--offline` only turns substituters off: a flake input that is not in the store would still
-//! be fetched. So `git` may use the `file` protocol alone and every download of `nix`'s own goes
-//! to a proxy that is not there. `--max-jobs 0` and no builders keep the daemon from building,
-//! and so from fetching, anything for an import-from-derivation.
+//! Neither side fetches or builds: see `offline.rs`.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -23,7 +18,6 @@ use auspex_domain::text::sanitize_line;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::Cancelled;
 use crate::cache::{GitFailure, GitParams, git_offline};
 use crate::inspect::clean;
 use crate::nix::{FlakeRef, STDERR_CAP};
@@ -32,6 +26,7 @@ use crate::process::{
     End, Limits, OnExit, address_space_limit, command, describe_status, run, spawn_error,
 };
 use crate::text::lossy;
+use crate::{Cancelled, offline};
 
 /// The most one side may print.
 pub const STDOUT_CAP: usize = 512 * 1024;
@@ -41,9 +36,6 @@ pub const LAST_LOOK: Duration = Duration::from_secs(5);
 
 /// The most of a reason that is kept.
 const WHY_CHARS: usize = 300;
-
-/// Where no proxy listens (the discard port), for every download `nix` would make.
-const DEAD_PROXY: &str = "http://127.0.0.1:1";
 
 /// The deployed side, the pending one and the tree the pending one is: `HEAD`'s commit when the
 /// tree was clean before and after both evaluations, else `None`. Or why they cannot be
@@ -83,40 +75,22 @@ fn reason(stderr: &[u8], died: bool) -> String {
     first.strip_prefix("error: ").unwrap_or(first).to_owned()
 }
 
-/// Whether `nix` failed for wanting something from the network.
-fn wanted_the_network(stderr: &str) -> bool {
-    [
-        "unable to download",
-        "Failed to fetch git repository",
-        "transport 'http' not allowed",
-        "transport 'https' not allowed",
-        "transport 'ssh' not allowed",
-        "transport 'git' not allowed",
-    ]
-    .iter()
-    .any(|m| stderr.contains(m))
-}
-
 /// The exact argv (after the program) of one side's evaluation.
 #[must_use]
 pub fn eval_argv(installable: &str) -> Vec<String> {
-    vec![
-        "eval".to_owned(),
-        "--json".to_owned(),
-        "--offline".to_owned(),
-        // The dead proxy answers at once; do not try it again and again.
-        "--download-attempts".to_owned(),
-        "1".to_owned(),
-        "--max-jobs".to_owned(),
-        "0".to_owned(),
-        "--builders".to_owned(),
-        String::new(),
-        "--no-write-lock-file".to_owned(),
-        "--apply".to_owned(),
-        nix_apply(),
-        "--".to_owned(),
-        installable.to_owned(),
-    ]
+    let mut argv = vec!["eval".to_owned(), "--json".to_owned()];
+    argv.extend(offline::ARGS.map(str::to_owned));
+    argv.extend(
+        [
+            "--no-write-lock-file",
+            "--apply",
+            &nix_apply(),
+            "--",
+            installable,
+        ]
+        .map(str::to_owned),
+    );
+    argv
 }
 
 /// What is left of the one budget.
@@ -231,12 +205,10 @@ async fn side(
         Err(e) => return Ok(Err(clip(&spawn_error(&what, params.nix, &e)))),
     };
     cmd.args(eval_argv(installable));
-    cmd.env("GIT_ALLOW_PROTOCOL", "file");
-    for name in ["http_proxy", "https_proxy", "ftp_proxy", "all_proxy"] {
-        cmd.env(name, DEAD_PROXY)
-            .env(name.to_ascii_uppercase(), DEAD_PROXY);
-    }
-    cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+    let _no_hg = match offline::env(&mut cmd) {
+        Ok(guard) => guard,
+        Err(e) => return Ok(Err(clip(&format!("{what} was not started: {e}")))),
+    };
     let limits = Limits {
         stdout: STDOUT_CAP,
         stderr: STDERR_CAP,
@@ -248,7 +220,7 @@ async fn side(
     };
     let failed = |how: String| {
         let stderr = lossy(&ran.stderr);
-        if wanted_the_network(&stderr) {
+        if offline::wanted_the_network(&stderr) {
             return Err(format!(
                 "an input of the {which} configuration is no longer in the store, \
                  and auspex does not fetch"

@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use auspex_domain::fleet::MachineClass;
+use auspex_domain::inspect::compare::Compared;
 use auspex_domain::inspect::files::{Found, What};
 use auspex_domain::inspect::{Answer, Segment, Value};
 use auspex_effects::inspect::{Job, Params, session};
@@ -22,6 +23,7 @@ use tokio::task::JoinHandle;
 const REPL: &str = r#"echo $$ >> '@dir@/pids'
 printf '%s\n' "$*" >> '@dir@/argv'
 printf '%s\n' "$GC_MAXIMUM_HEAP_SIZE" >> '@dir@/heap'
+printf '%s %s\n' "${http_proxy:-none}" "${GIT_ALLOW_PROTOCOL:-none}" >> '@dir@/env'
 echo 'Nix fake' >&2
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '@dir@/lines'
@@ -30,6 +32,22 @@ while IFS= read -r line; do
       m=${line#'builtins.trace "'}; m=${m%%'"'*}
       printf 'trace: %s\n' "$m" >&2
       printf '\033[35;1m"%s"\033[0m\n' "$m" ;;
+    '__auspex_kind [ "one" ]') printf '%s\n' '"{\"k\":\"value\",\"t\":\"int\"}"' ;;
+    '__auspex_value [ "one" ]') printf '%s\n' '"1"' ;;
+    '__auspex_kind [ "unset" ]') echo "error: The option \`unset' was accessed but has no value defined." >&2 ;;
+    '__auspex_kind [ "keys" ]'|'__auspex_kind [ "deep" ]'|'__auspex_kind [ "fun" ]') printf '%s\n' '"{\"k\":\"value\",\"t\":\"set\"}"' ;;
+    '__auspex_names [ "keys" ]') printf '%s\n' '"{\"cut\":false,\"fn\":false,\"names\":[\"password\"]}"' ;;
+    '__auspex_value [ "keys" ]') printf '%s\n' '"{\"s\":[[\"password\",\"HUNTER\"]]}"' ;;
+    '__auspex_names [ "fun" ]') printf '%s\n' '"{\"cut\":false,\"fn\":true,\"names\":[]}"' ;;
+    '__auspex_names [ "deep" ]') echo 'error: HUNTER is no good' >&2 ;;
+    '__auspex_kind [ "builds" ]') echo "error: Unable to start any build; either increase '--max-jobs' or enable remote builds." >&2 ;;
+    '__auspex_kind [ "fetches" ]') printf '%s\n' 'error:' "       … while fetching" '' "       error: unable to download 'https://example.invalid/x': Couldn't connect" >&2 ;;
+    '__auspex_kind [ "slow" ]') '@sleep@' 150 & echo $! >> '@dir@/pids'; wait ;;
+    '__auspex_own [ "unset" ]') printf '%s\n' '"{\"n\":1,\"d\":false}"' ;;
+    '__auspex_own [ "inner" ]') printf '%s\n' '"{\"n\":1,\"d\":true}"' ;;
+    '__auspex_kind [ "inner" ]') echo "error: The option \`inner' was accessed but has no value defined." >&2 ;;
+    '__auspex_kind [ "big" ]') printf '%s\n' '"{\"k\":\"value\",\"t\":\"string\"}"' ;;
+    '__auspex_value [ "big" ]') printf '"%070000d"\n' 0 ;;
     '__auspex_files null')
       printf '%s\n' '"{\"nixpkgs\":\"/np\",\"mods\":[{\"f\":\"/f/a.nix\",\"a\":false,\"o\":false}]}"' ;;
     '__auspex_rows "/f/ok.nix"') printf '%s\n' '"{\"n\":1,\"a\":0,\"o\":false,\"rows\":[{\"p\":[\"a\"]},{\"p\":[\"b\"],\"e\":true}]}"' ;;
@@ -599,6 +617,130 @@ async fn a_walk_that_hangs_is_huge_or_cancelled_leaves_no_child() {
     assert!(why.contains("larger than"), "{why}");
     let (cancel, answer) = f.files(What::FileRows("/f/hang.nix".to_owned()), &[], true);
     let pids = f.pids(3);
+    cancel.cancel();
+    assert_eq!(answer.await.unwrap(), Err(Cancelled));
+    assert_eq!(still_alive_within(&pids, PATIENT), [0i32; 0]);
+    f.end().await;
+}
+
+impl Fake {
+    fn compare(
+        &self,
+        name: &str,
+        reveal: bool,
+    ) -> (
+        CancellationToken,
+        oneshot::Receiver<Result<Answer, Cancelled>>,
+    ) {
+        let cancel = CancellationToken::new();
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job {
+                flake: "github:o/r".to_owned(),
+                machine: "luna".to_owned(),
+                class: MachineClass::Nixos,
+                path: vec![Segment::Attr(name.to_owned())],
+                reveal,
+                what: What::Compare,
+                cancel: cancel.clone(),
+                reply,
+            })
+            .unwrap();
+        (cancel, answer)
+    }
+
+    async fn compared(&self, name: &str, reveal: bool) -> Result<Value, String> {
+        let (_cancel, answer) = self.compare(name, reveal);
+        tokio::time::timeout(PATIENT, answer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .node
+    }
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "compared with a node")]
+fn compared(found: Compared) -> Result<Value, String> {
+    Ok(Value::Compared(Box::new(found)))
+}
+
+#[tokio::test]
+async fn a_comparison_runs_nix_with_no_network_and_no_builds() {
+    let Some(f) = fake(PATIENT) else { return };
+    let text = |text: &str, secret| {
+        compared(Compared::Value {
+            text: text.to_owned(),
+            secret,
+        })
+    };
+    assert_eq!(f.compared("one", false).await, text("1", false));
+    assert_eq!(f.compared("unset", false).await, compared(Compared::NotSet));
+    // nix's words alone are not enough: the option says it is defined.
+    let why = f.compared("inner", false).await.unwrap_err();
+    assert!(why.contains("no value defined"), "{why}");
+    assert_eq!(
+        f.compared("big", false).await,
+        Err("it is too large to compare".to_owned())
+    );
+    assert_eq!(f.compared("keys", false).await, compared(Compared::Hidden));
+    let lines = f.read("lines");
+    assert!(!lines.contains("__auspex_value [ \"keys\" ]"), "{lines}");
+    assert_eq!(
+        f.compared("keys", true).await,
+        text(r#"{"s":[["password","HUNTER"]]}"#, true)
+    );
+    assert_eq!(
+        f.compared("fun", false).await,
+        Err("it holds a function".to_owned())
+    );
+    assert_eq!(
+        f.compared("deep", false).await,
+        Err(auspex_domain::inspect::HIDDEN_ERROR.to_owned())
+    );
+    assert_eq!(
+        f.compared("builds", false).await,
+        Err("it needs a build, and auspex does not build".to_owned())
+    );
+    assert_eq!(
+        f.compared("fetches", false).await,
+        Err("it needs a download, and auspex does not fetch".to_owned())
+    );
+    let argv = f.read("argv");
+    for flag in [
+        "--offline",
+        "--max-jobs 0",
+        "--builders",
+        "--download-attempts 1",
+    ] {
+        assert!(argv.contains(flag), "{argv}");
+    }
+    assert_eq!(f.read("env"), "http://127.0.0.1:1 file\n");
+    f.end().await;
+}
+
+#[tokio::test]
+async fn the_trees_repl_is_not_cut_off_from_the_network() {
+    let Some(f) = fake(PATIENT) else { return };
+    f.ask("normal").await;
+    let argv = f.read("argv");
+    assert!(!argv.contains("--offline"), "{argv}");
+    f.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_that_hangs_or_is_cancelled_leaves_no_child() {
+    let Some(f) = fake(Duration::from_secs(2)) else {
+        return;
+    };
+    let why = f.compared("slow", false).await.unwrap_err();
+    assert!(why.contains("timed out"), "{why}");
+    assert_eq!(still_alive_within(&f.pids(2), PATIENT), [0i32; 0]);
+    f.end().await;
+
+    let Some(f) = fake(PATIENT) else { return };
+    let (cancel, answer) = f.compare("slow", false);
+    let pids = f.pids(2);
     cancel.cancel();
     assert_eq!(answer.await.unwrap(), Err(Cancelled));
     assert_eq!(still_alive_within(&pids, PATIENT), [0i32; 0]);

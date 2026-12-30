@@ -44,6 +44,8 @@ pub enum What {
     FileRows(String),
     /// Whether the file's definition of the option at the request's path counts.
     FileRow(String),
+    /// The whole value at the path, to set beside other machines'.
+    Compare,
 }
 
 /// One collected module.
@@ -61,6 +63,7 @@ pub struct FileList {
     pub modules: Vec<Module>,
     /// Where nixpkgs' own modules are; empty when not said. On nix-darwin, nix-darwin's.
     pub nixpkgs: String,
+    /// Whether it is a nix-darwin machine, whose own modules [`Self::nixpkgs`] then are.
     pub darwin: bool,
     /// As [`Origin::roots`].
     pub roots: Vec<(String, String)>,
@@ -749,7 +752,7 @@ impl ByFile {
                     Err(why) => Load::Failed(why),
                 });
             }
-            What::Node | What::Origin => {}
+            What::Node | What::Origin | What::Compare => {}
         }
     }
 
@@ -775,7 +778,7 @@ impl ByFile {
                     }
                 }
             }
-            What::Node | What::Origin => {}
+            What::Node | What::Origin | What::Compare => {}
         }
     }
 
@@ -1023,7 +1026,7 @@ impl ByFile {
                 "whether {} counts",
                 super::show_path("", path).trim_start_matches('.')
             )),
-            What::Node | What::Origin => None,
+            What::Node | What::Origin | What::Compare => None,
         }
     }
 }

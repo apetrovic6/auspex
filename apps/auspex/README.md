@@ -179,7 +179,9 @@ then says the fleet keeps changing. The look at the tree after the two evaluatio
 name), the dialog says the tree may have changed, and the answer is not reused.
 
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
-not there, and nix may build nothing. An input that is not in the store is "cannot compare".
+not there, and nix may build nothing. Mercurial is not run: the `hg` nix finds is one of auspex's
+that only fails, and where that one cannot be run (a temporary directory mounted `noexec`) nix is
+not started. An input that is not in the store is "cannot compare".
 
 Limits: the login user and port are the target's, else `root` and 22 (`~/.ssh/config` is not
 read). Firewall reachability is judged from the options, not from custom rules. Submodules are
@@ -1117,6 +1119,7 @@ another machine, the end of an update of its machine or quitting closes it. `J` 
 | `v` | show a hidden value, or hide it again |
 | `p` | where the value was set (see below) |
 | `f` | what each file sets (see below) |
+| `c` | the option across machines (see below) |
 | Esc, `q` | leave (`Ctrl-C` quits auspex) |
 
 Opening a node evaluates its children one at a time; nothing below them is touched until you open it.
@@ -1190,10 +1193,44 @@ Enter on a row goes to the option in the tree, `p` opens the panel over the list
 tree). The list of rows is found first and the marks after it, those near the cursor first. The
 file list is the list you left when you go back to it. A changed flake drops the chosen file.
 
+**One option across machines: `c`.** On an option (in the tree, in its panel or on a file's row) `c`
+shows one row per machine of the list, the inspected one first as the reference, with the value and
+what it is beside the reference:
+
+| | |
+|---|---|
+| `equal`, `differs` | said only of two whole values; a set's names are compared in order, a derivation by its output path, a path as text |
+| `not set` | the option itself says it has no definition, and nix that it has no value |
+| `no such option`, `not there` | this machine has no option of the name, or has the option without that entry |
+| `hidden` | behind a secret-looking name: not asked for, and nothing is said of whether it matches, until `v` |
+| `not known` | with the reason: it failed, holds a function, is too large (64 KiB, 4000 values or 64 levels), or needs a download or a build |
+| `waiting`, `evaluating`, `not asked` | not there yet; a run asks 32 machines and `r` asks the next |
+
+`equal` compares how the values are written, so it is stricter than nix's `==`: `1` beside `1.0`
+`differs`. Two values that differ only in an invisible character, or only past the end of a cut
+line, look the same beside `differs`; the value under the rows does not scroll, and there is no
+entry-by-entry diff, so open a smaller part of a large value and compare that. `not set` is only
+said where it can be checked: an old name of an unset option, an unset option inside a submodule or
+one whose name needs quotes is `not known` with nix's words. A float that is infinite or no number is `not known`. `not set`,
+`no such option` and `not there` are said of a secret-looking path before `v`: they tell whether
+there is a value, not what it is.
+
+Each machine is evaluated by a `nix repl` of its own, one after the other, with the inspector's time
+and memory limits, so a run takes about as long as loading the flake once per machine. These repls
+**neither fetch nor build** (the rules of the option diff, `D`): a machine that would need either is
+`not known`. Neither runs Mercurial: `nix` finds an `hg` of auspex's that only fails, so a flake that
+needs `hg` run (an `hg` flake input or `fetchMercurial` that is not in the store yet, or a fleet that
+is itself an `hg` repository) cannot be compared. The tree's own repl is not under those rules. If the flake changes during a run every
+verdict becomes `not known`. `x` leaves the machine being evaluated, `r` runs again, Esc goes back
+and ends the evaluator. `c` on a group of options says to open one. Nothing is compared unless you
+press `c`: not from `--json` and not from a refresh. It only reads, so it takes no lock and ignores
+freezes and act mode.
+
 **Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
 token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,
 or a word ending in `pass` (`passFile`, `smtpPass`, `dbpass`; not `bypass`, `compass`, `trespass`) shows `hidden` and is not even read from the evaluator until you press
-`v` on it. In the panel its definitions, the overridden ones too, and its default are not read until
+`v` on it. In a comparison `v` covers the whole run on screen; a set that holds a secret-looking name
+anywhere is hidden whole. In the panel its definitions, the overridden ones too, and its default are not read until
 `v`, and its errors say only that they are hidden; the description is the module's own text and is
 shown. An error of such a node says only that it is hidden. That is by name only: a secret under an innocent name is shown like any value, on your own
 terminal. Values never reach the action log, any other log, `--json` or a notification, and auspex
