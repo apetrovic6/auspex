@@ -4,6 +4,7 @@ mod support;
 
 use auspex_core::effects::{InspectOp, InspectRequest};
 use auspex_core::{Event, InspectEvent};
+use auspex_domain::inspect::files::What;
 use auspex_domain::inspect::{Answer, Value};
 use crux_core::Request;
 use support::*;
@@ -105,4 +106,26 @@ fn r_in_the_panel_asks_the_panel_again() {
     send(&mut shell, InspectEvent::Again);
     let again = take(&mut shell);
     assert!(matches!(again.operation.op, InspectOp::Origin { .. }));
+}
+
+#[test]
+fn the_files_view_asks_one_thing_at_a_time_and_leaving_it_cancels_a_walk() {
+    let (mut shell, mut child) = opened();
+    send(&mut shell, InspectEvent::Files);
+    assert_eq!(shell.inspects.len(), 0, "one request at a time");
+    let answer = Answer {
+        source: None,
+        node: Ok(Value::Scalar("1".to_owned())),
+        loaded: None,
+    };
+    shell.resolve(&mut child, answer);
+    let asked = take(&mut shell);
+    let InspectOp::Files { what, .. } = &asked.operation.op else {
+        panic!("not a question about files");
+    };
+    assert_eq!(*what, What::Files);
+    send(&mut shell, InspectEvent::Back);
+    assert_eq!(shell.cancels, [asked.operation.id]);
+    let next = take(&mut shell);
+    assert!(matches!(next.operation.op, InspectOp::Eval { .. }));
 }

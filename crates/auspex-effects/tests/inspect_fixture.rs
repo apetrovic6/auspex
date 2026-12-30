@@ -14,6 +14,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use auspex_domain::fleet::MachineClass;
+use auspex_domain::inspect::files::What;
 use auspex_domain::inspect::{Answer, Segment, Value};
 use auspex_effects::CancellationToken;
 use auspex_effects::inspect::{Job, Params, session};
@@ -101,7 +102,7 @@ async fn the_fixture_with_a_real_nix_repl() {
                 .map(|a| Segment::Attr((*a).to_owned()))
                 .collect(),
             reveal,
-            origin: false,
+            what: What::Node,
             cancel: CancellationToken::new(),
             reply,
         })

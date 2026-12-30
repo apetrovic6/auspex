@@ -9,12 +9,14 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use auspex_domain::fleet::MachineClass;
+use auspex_domain::inspect::files::{FileRows, Found, Mark, What};
 use auspex_domain::inspect::origin::Origin;
 use auspex_domain::inspect::{Segment, Value};
 use auspex_effects::CancellationToken;
@@ -45,6 +47,9 @@ in
     host = mkOption { type = str; default = "d"; description = "The name."; };
     ports = mkOption { type = types.listOf types.int; };
     unset = mkOption { type = str; };
+    cond = mkOption { type = str; default = "c"; };
+    twice = mkOption { type = str; };
+    bag = mkOption { type = types.attrsOf str; default = { }; };
     computed = mkOption { type = str; defaultText = lib.literalExpression "config.host + 1"; };
     secretToken = mkOption { type = str; };
     bad = mkOption { type = str; description = "Throws."; };
@@ -102,7 +107,10 @@ let
 in
 {
   imports = [
+    ./d.nix
+    ./d.nix
     (lib.mkRenamedOptionModule [ "old" ] [ "new" ])
+    (lib.mkRenamedOptionModule [ "older" ] [ "newer" ])
     { _file = "/first.nix"; env.EDITOR = mkDefault "nano"; }
     { _file = "/second.nix"; env.EDITOR = "vim"; }
     { _file = "/first.nix"; variables.EDITOR = mkDefault "nano"; }
@@ -145,6 +153,7 @@ in
       apply = lib.reverseList;
     };
     new = mkOption { type = str; };
+    newer = mkOption { type = str; };
     grp.inner = mkOption { type = str; };
     secretEnum = mkOption { type = types.enum [ "HUNTER-ENUM" ]; };
     forced = mkOption {
@@ -171,6 +180,31 @@ in
     };
     "nl\noverridden: none" = mkOption { type = str; default = "d"; };
   };
+}
+"#;
+
+/// A file for the files view: every way a definition can be written.
+const D: &str = r#"{ config, lib, ... }:
+{
+  imports = [
+    { host = lib.mkIf config.flag (lib.mkDefault "inline"); }
+  ];
+  config = lib.mkMerge [
+    {
+      flag = lib.mkIf false false;
+      cond = lib.mkIf (throw "boom-condition") "x";
+      argued = lib.mkIf false "from-d";
+      old = lib.mkIf false "x";
+      older = "y";
+      twice = lib.mkForce "once";
+      secretToken = lib.mkDefault "HUNTER-d";
+      users.carol.password = "HUNTER-carol";
+      "${"$"}{abort \"pwned\"}" = lib.mkDefault 7;
+      bag = lib.mkForce { x = "1"; y = "2"; };
+      _module.args.other = 1;
+    }
+    { twice = lib.mkForce "once"; }
+  ];
 }
 "#;
 
@@ -260,6 +294,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
         ("a.nix", A.to_owned()),
         ("b.nix", B.to_owned()),
         ("c.nix", C.to_owned()),
+        ("d.nix", D.to_owned()),
     ];
     for (name, text) in &files {
         fs::write(repo.path().join(name), text).unwrap();
@@ -319,7 +354,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
             class: MachineClass::Nixos,
             path,
             reveal,
-            origin: true,
+            what: What::Origin,
             cancel: CancellationToken::new(),
             reply,
         })
@@ -518,6 +553,123 @@ async fn where_values_were_set_with_a_real_nix_repl() {
         forged.starts_with("\"nl\\noverridden: none\"\n"),
         "{forged}"
     );
+
+    // The files view: what takes part, what one file sets, and whether it counts.
+    let file_ask = async |what: What, path: &[String]| -> Result<Value, String> {
+        let (reply, answer) = oneshot::channel();
+        jobs.send(Job {
+            flake: flake.clone(),
+            machine: "box".to_owned(),
+            class: MachineClass::Nixos,
+            path: path.iter().cloned().map(Segment::Attr).collect(),
+            reveal: false,
+            what,
+            cancel: CancellationToken::new(),
+            reply,
+        })
+        .unwrap();
+        answer.await.unwrap().unwrap().node
+    };
+    let Ok(Value::Files(list)) = file_ask(What::Files, &[]).await else {
+        panic!("no files");
+    };
+    let named = |end: &str| {
+        let found: Vec<_> = list
+            .modules
+            .iter()
+            .filter(|m| m.file.ends_with(end))
+            .collect();
+        assert!(!found.is_empty(), "{end}");
+        found
+    };
+    // Imported twice and taken once; its inline module carries its name.
+    let d = named("/d.nix");
+    assert_eq!((d.len(), d.iter().filter(|m| m.inline).count()), (2, 1));
+    assert!(named("/options.nix")[0].declares);
+    let d = d[0].file.clone();
+    let rows_of = async |file: &str| -> Box<FileRows> {
+        match file_ask(What::FileRows(file.to_owned()), &[]).await {
+            Ok(Value::FileRows(rows)) => rows,
+            other => panic!("no rows: {other:?}"),
+        }
+    };
+    let options = rows_of(&named("/options.nix")[0].file).await;
+    assert!(options.rows.is_empty() && options.declares);
+    let rows = rows_of(&d).await;
+    assert_eq!((rows.modules, rows.inline, rows.declares), (2, 1, false));
+    let paths: BTreeSet<String> = rows.rows.iter().map(|r| r.path.join(".")).collect();
+    assert_eq!(
+        paths.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "${abort \"pwned\"}",
+            "_module.args",
+            "argued",
+            "bag",
+            "cond",
+            "flag",
+            "host",
+            "old",
+            "older",
+            "secretToken",
+            "twice",
+            "users"
+        ]
+    );
+    assert!(rows.rows.iter().all(|r| r.found == Found::Option));
+    let mark = async |file: &str, path: &str| -> Result<(Mark, String), String> {
+        let path: Vec<String> = path.split('/').map(str::to_owned).collect();
+        match file_ask(What::FileRow(file.to_owned()), &path).await {
+            Ok(Value::Marked(m)) => {
+                assert!(!format!("{:?}{:?}", m.defs, m.names).contains("HUNTER"));
+                Ok(m.say(file, &[]))
+            }
+            Ok(other) => panic!("no mark: {other:?}"),
+            Err(why) => Err(why),
+        }
+    };
+    for (path, want, words) in [
+        ("argued", Mark::Off, "condition is false"),
+        ("flag", Mark::Off, "condition is false"),
+        ("bag", Mark::Counts, "mkForce (50) · names 2: x, y"),
+        (
+            "host",
+            Mark::Overridden,
+            "mkDefault (1000), mkForce (50) wins",
+        ),
+        ("old", Mark::Off, "condition is false"),
+        ("older", Mark::Alias, "an alias of newer"),
+        ("secretToken", Mark::Overridden, "plain (100) wins"),
+        ("twice", Mark::Counts, "mkForce (50)"),
+        ("users", Mark::Counts, "names 1: carol"),
+        ("_module/args", Mark::Counts, "names 1: other"),
+        ("${abort \"pwned\"}", Mark::Overridden, "plain (100) wins"),
+    ] {
+        let (mark, said) = mark(&d, path).await.unwrap();
+        assert!(
+            mark == want && said.contains(words),
+            "{path}: {mark:?} {said}"
+        );
+    }
+    // A condition that throws is said on its row.
+    let why = mark(&d, "cond").await.unwrap_err();
+    assert!(why.contains("boom-condition"), "{why}");
+    // Both ways: every file the panel names for an option sets it, and counts or lost there as
+    // the panel says.
+    for path in ["host", "ports", "secretToken", "new"] {
+        let (found, _) = ask(&[path], false).await;
+        for file in found.files() {
+            let rows = rows_of(&file).await;
+            assert!(
+                rows.rows.iter().any(|r| r.path == [path]),
+                "{file} does not list {path}"
+            );
+            let (mark, said) = mark(&file, path).await.unwrap();
+            assert!(
+                matches!(mark, Mark::Counts | Mark::Overridden),
+                "{file} {path}: {said}"
+            );
+        }
+    }
 
     drop(jobs);
     task.await.unwrap();

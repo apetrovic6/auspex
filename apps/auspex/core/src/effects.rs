@@ -551,6 +551,15 @@ pub enum InspectOp {
         /// Whether a leaf's value may be sent. False for a name that looks secret.
         reveal: bool,
     },
+    /// What the files set: the files, one file's rows, or one row's mark.
+    Files {
+        flake: String,
+        machine: String,
+        class: auspex_domain::fleet::MachineClass,
+        what: auspex_domain::inspect::files::What,
+        path: auspex_domain::inspect::Path,
+        reveal: bool,
+    },
     /// Where the value at a node was set. Answered with [`auspex_domain::inspect::Value::Origin`].
     Origin {
         flake: String,

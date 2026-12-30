@@ -112,6 +112,9 @@ impl Ui {
             .map(|s| s.query.clone())
             .unwrap_or_default();
         let screen = Screen::from_view(view, self.page.max(1), since_refresh);
+        if let Some(inspector) = &view.inspector {
+            self.input.inspector.follow(inspector);
+        }
         self.input.key(key, screen, keymap, &query)
     }
 

@@ -8,6 +8,7 @@
 //! Values are never printed by [`std::fmt::Debug`]: they can hold secrets, and a `Debug` of the
 //! core's model or of an event is the one way a value could reach a log by accident.
 
+pub mod files;
 pub mod origin;
 
 use std::collections::{HashMap, VecDeque};
@@ -15,6 +16,7 @@ use std::fmt;
 
 use serde_json::Value as Json;
 
+use self::files::{ByFile, FileList, FileRows, FilesView, Marked, What};
 use self::origin::{Origin, PanelLine};
 use crate::text::sanitize_line;
 
@@ -61,6 +63,12 @@ pub enum Value {
     Withheld,
     /// Not the node's value but where it was set, which was what was asked.
     Origin(Box<Origin>),
+    /// The files that take part, which was what was asked.
+    Files(Box<FileList>),
+    /// What one file sets.
+    FileRows(Box<FileRows>),
+    /// Whether one file's definition of an option counts.
+    Marked(Box<Marked>),
 }
 
 impl fmt::Debug for Value {
@@ -75,6 +83,9 @@ impl fmt::Debug for Value {
             Self::Derivation(_) => "Derivation(..)",
             Self::Withheld => "Withheld",
             Self::Origin(_) => "Origin(..)",
+            Self::Files(_) => "Files(..)",
+            Self::FileRows(_) => "FileRows(..)",
+            Self::Marked(_) => "Marked(..)",
         })
     }
 }
@@ -431,8 +442,14 @@ pub struct Tree {
     queue: Vec<Batch>,
     current: Option<Path>,
     panel: Option<Panel>,
-    /// Whether what is out is the panel's question, not a node.
-    asking_panel: bool,
+    /// What the request out asks.
+    what: What,
+    /// The view of what files set, under the panel when both are open.
+    by_file: Option<Box<ByFile>>,
+    /// The panels `f` was pressed in, each with the files view it was over.
+    behind: Vec<(Panel, Option<Box<ByFile>>)>,
+    /// A row's path the cursor is on its way to, opening what leads there.
+    goto: Option<Path>,
     /// How many times a node has been opened.
     opens: u64,
     /// The evaluator that answered last.
@@ -477,7 +494,10 @@ impl Tree {
             queue: Vec::new(),
             current: None,
             panel: None,
-            asking_panel: false,
+            what: What::Node,
+            by_file: None,
+            behind: Vec::new(),
+            goto: None,
             opens: 0,
             loaded: None,
             notice: None,
@@ -503,7 +523,7 @@ impl Tree {
         if self.current.is_some() {
             return None;
         }
-        // The panel goes ahead of what is queued: the operator is looking at it.
+        // The panel and the files go ahead of what is queued: the operator is looking at them.
         if let Some(panel) = &mut self.panel
             && matches!(panel.state, PanelState::Wanted)
         {
@@ -511,7 +531,14 @@ impl Tree {
             let reveal = !secret_path(&panel.path) || panel.revealed;
             let path = panel.path.clone();
             self.current = Some(path.clone());
-            self.asking_panel = true;
+            self.what = What::Origin;
+            return Some((path, reveal));
+        }
+        if self.panel.is_none()
+            && let Some((what, path, reveal)) = self.by_file.as_mut().and_then(|b| b.next())
+        {
+            self.current = Some(path.clone());
+            self.what = what;
             return Some((path, reveal));
         }
         while let Some(path) = self.pop() {
@@ -525,6 +552,7 @@ impl Tree {
             node.state = State::Evaluating;
             let reveal = !secret || node.revealed;
             self.current = Some(path.clone());
+            self.what = What::Node;
             return Some((path, reveal));
         }
         None
@@ -561,7 +589,12 @@ impl Tree {
 
     fn reload(&mut self) {
         self.current = None;
-        self.asking_panel = false;
+        self.goto = None;
+        // The store paths of the files are the old flake's.
+        self.behind.clear();
+        if !self.by_file.as_mut().is_none_or(|b| b.reload()) {
+            self.by_file = None;
+        }
         // Another flake may have another secret there: `v` is asked for again.
         if let Some(panel) = &mut self.panel {
             panel.revealed = false;
@@ -585,11 +618,20 @@ impl Tree {
         let Some(path) = self.current.take() else {
             return;
         };
-        if std::mem::take(&mut self.asking_panel) {
-            if let Some(panel) = &mut self.panel {
-                panel.state = PanelState::GivenUp;
+        match std::mem::take(&mut self.what) {
+            What::Node => {}
+            What::Origin => {
+                if let Some(panel) = &mut self.panel {
+                    panel.state = PanelState::GivenUp;
+                }
+                return;
             }
-            return;
+            what => {
+                if let Some(by) = &mut self.by_file {
+                    by.give_up(&what);
+                }
+                return;
+            }
         }
         if let Some(node) = self.node_mut(&path) {
             node.children = Vec::new();
@@ -608,9 +650,22 @@ impl Tree {
         let Some(path) = self.current.take() else {
             return;
         };
-        if std::mem::take(&mut self.asking_panel) {
-            self.panel_answered(result);
-            return;
+        match std::mem::take(&mut self.what) {
+            What::Node => {}
+            What::Origin => {
+                self.panel_answered(result);
+                return;
+            }
+            what => {
+                if let Some(by) = &mut self.by_file {
+                    let result = match result {
+                        Err(_) if secret_path(&path) => Err(HIDDEN_ERROR.to_owned()),
+                        other => other,
+                    };
+                    by.answered(&what, &path, result);
+                }
+                return;
+            }
         }
         let Some(node) = self.node_mut(&path) else {
             return;
@@ -673,6 +728,7 @@ impl Tree {
         if self.node(&path).is_some_and(|n| n.open) {
             self.want_children(&path);
         }
+        self.advance();
     }
 
     fn panel_answered(&mut self, result: Result<Value, String>) {
@@ -702,7 +758,11 @@ impl Tree {
         if self.panel.is_some() {
             return;
         }
-        if let Some(path) = self.on() {
+        let path = match &self.by_file {
+            Some(by) => by.row_path(),
+            None => self.on(),
+        };
+        if let Some(path) = path {
             self.panel = Some(Panel {
                 path,
                 revealed: false,
@@ -714,7 +774,8 @@ impl Tree {
     /// Closes the panel. What it was waiting for is no longer wanted.
     pub fn close_panel(&mut self) {
         self.panel = None;
-        if std::mem::take(&mut self.asking_panel) {
+        if self.what == What::Origin {
+            self.what = What::Node;
             self.current = None;
         }
     }
@@ -726,8 +787,156 @@ impl Tree {
 
     /// Whether what [`Self::next_request`] named last is the panel's question.
     #[must_use]
-    pub const fn asking_panel(&self) -> bool {
-        self.asking_panel
+    pub fn asking_panel(&self) -> bool {
+        self.what == What::Origin
+    }
+
+    /// What [`Self::next_request`] named last asks.
+    #[must_use]
+    pub const fn what(&self) -> &What {
+        &self.what
+    }
+
+    /// Whether the keys are the files view's.
+    #[must_use]
+    pub const fn in_files(&self) -> bool {
+        self.by_file.is_some() && self.panel.is_none()
+    }
+
+    /// The view of what files set.
+    #[must_use]
+    pub fn files(&self) -> Option<FilesView> {
+        self.by_file.as_ref().map(|b| b.view())
+    }
+
+    /// `f`: the files that take part; from the panel, those of its definitions.
+    pub fn open_files(&mut self) {
+        if self.in_files() {
+            return;
+        }
+        self.notice = None;
+        let by = match &self.panel {
+            None => Ok(ByFile::all()),
+            Some(Panel {
+                state: PanelState::Done(found),
+                ..
+            }) => ByFile::of(found).ok_or("no file is known to define it"),
+            Some(_) => Err("the panel has no answer yet"),
+        };
+        let by = match by {
+            Ok(by) => by,
+            Err(why) => {
+                self.notice = Some(why.to_owned());
+                return;
+            }
+        };
+        self.goto = None;
+        let under = self.by_file.replace(Box::new(by));
+        if let Some(panel) = self.panel.take() {
+            self.behind.push((panel, under));
+        }
+    }
+
+    /// Esc in the files view: one step back.
+    pub fn back(&mut self) {
+        let Some(by) = &mut self.by_file else {
+            return;
+        };
+        let closed = !by.back();
+        if closed {
+            self.by_file = None;
+            if let Some((panel, under)) = self.behind.pop() {
+                self.panel = Some(panel);
+                self.by_file = under;
+            }
+        }
+        // A list or a file's rows still being found are no longer wanted. A mark is quick, and
+        // ending its evaluator would cost a new load of the flake.
+        if matches!(self.what, What::Files | What::FileRows(_)) {
+            self.what = What::Node;
+            self.current = None;
+        }
+    }
+
+    /// Enter in the files view: chooses a file, or goes to a row's option in the tree.
+    pub fn choose(&mut self) {
+        let Some(by) = &mut self.by_file else {
+            return;
+        };
+        let Some(path) = by.row_path() else {
+            by.choose();
+            return;
+        };
+        self.by_file = None;
+        self.behind.clear();
+        self.filter.clear();
+        self.cursor.clone_from(&path);
+        self.goto = Some(path);
+        self.advance();
+    }
+
+    /// `a` in the list of files: nixpkgs' modules too, or not.
+    pub fn toggle_nixpkgs(&mut self) {
+        if let Some(by) = &mut self.by_file {
+            by.toggle_nixpkgs();
+        }
+    }
+
+    /// Opens what leads to the node the cursor is to go to, as far as it is known.
+    fn advance(&mut self) {
+        let Some(path) = self.goto.clone() else {
+            return;
+        };
+        for depth in 0..=path.len() {
+            let here = &path[..depth];
+            let Some(node) = self.node(here) else {
+                break;
+            };
+            let next = path.get(depth).map(|s| node.child(s).is_some());
+            match (&node.state, next) {
+                (State::Unevaluated | State::Queued, next) => {
+                    if next.is_some()
+                        && let Some(node) = self.node_mut(here)
+                    {
+                        node.open = true;
+                    }
+                    self.want_first(here);
+                    if next.is_none() {
+                        self.goto = None;
+                    }
+                    return;
+                }
+                (State::Evaluating, Some(_)) => {
+                    if let Some(node) = self.node_mut(here) {
+                        node.open = true;
+                    }
+                    return;
+                }
+                (State::Done(_), Some(true)) => {
+                    self.opens += 1;
+                    let opens = self.opens;
+                    if let Some(node) = self.node_mut(here) {
+                        node.open = true;
+                        node.opened = opens;
+                    }
+                    self.want_children(here);
+                }
+                (State::Done(_), Some(false)) => {
+                    self.notice = Some(format!("{} is not there", show_path(&self.name, &path)));
+                    self.cursor = here.to_vec();
+                    break;
+                }
+                _ => break,
+            }
+        }
+        self.goto = None;
+    }
+
+    /// `r` in the files view: asks again.
+    pub fn files_again(&mut self) {
+        if let Some(by) = &mut self.by_file {
+            by.again();
+        }
     }
 
     /// `r` in the panel: asks again.
@@ -770,7 +979,7 @@ impl Tree {
         };
         let waiting = matches!(panel.state, PanelState::Wanted | PanelState::Asking);
         let lines = match &panel.state {
-            PanelState::Wanted if self.current.is_some() && !self.asking_panel => {
+            PanelState::Wanted if self.current.is_some() && self.what != What::Origin => {
                 vec![line(
                     origin::Tone::Dim,
                     "waiting for the tree's evaluation…",
@@ -874,6 +1083,7 @@ impl Tree {
         let path = self.visible()?;
         self.cursor.clone_from(&path);
         self.notice = None;
+        self.goto = None;
         Some(path)
     }
 
@@ -910,10 +1120,11 @@ impl Tree {
         if node.open && node.has_children() {
             node.open = false;
             self.drop_queued(&path);
-            if self
-                .current
-                .as_ref()
-                .is_some_and(|c| c.len() > path.len() && c.starts_with(&path))
+            if self.what == What::Node
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.len() > path.len() && c.starts_with(&path))
             {
                 self.give_up();
             }
@@ -956,10 +1167,11 @@ impl Tree {
             return;
         }
         // What is running under it is about to be forgotten.
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|c| c.len() > path.len() && c.starts_with(&path))
+        if self.what == What::Node
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.len() > path.len() && c.starts_with(&path))
         {
             self.give_up();
         }
@@ -998,6 +1210,11 @@ impl Tree {
 
     /// `/`: shows the loaded nodes whose name contains `filter`, and the way to them.
     pub fn set_filter(&mut self, filter: &str) {
+        if let Some(by) = &mut self.by_file {
+            by.set_filter(filter);
+            return;
+        }
+        self.goto = None;
         filter.clone_into(&mut self.filter);
         self.notice = None;
         // Onto the first match, so Enter and the arrows start where the eye is.
@@ -1023,7 +1240,9 @@ impl Tree {
     /// The node being evaluated, as a path under the root's name.
     #[must_use]
     pub fn evaluating(&self) -> Option<String> {
-        self.current.as_deref().map(|p| show_path(&self.name, p))
+        self.current
+            .as_deref()
+            .map(|p| ByFile::asking(&self.what, p).unwrap_or_else(|| show_path(&self.name, p)))
     }
 
     /// The highlighted node, as a path under the root's name.
@@ -1037,6 +1256,11 @@ impl Tree {
 
     /// Moves the cursor `by` rows, stopping at either end.
     pub fn move_by(&mut self, by: isize) {
+        if let Some(files) = &mut self.by_file {
+            files.move_by(by);
+            return;
+        }
+        self.goto = None;
         let paths = self.paths();
         if paths.is_empty() {
             return;
@@ -1221,7 +1445,9 @@ fn describe(value: &Value) -> (RowKind, String, Vec<String>) {
         Value::Scalar(text) | Value::Path(text) => leaf(text.clone()),
         Value::Function => leaf("«function»".to_owned()),
         // A node's state never holds one: it is the panel's.
-        Value::Origin(_) => leaf(String::new()),
+        Value::Origin(_) | Value::Files(_) | Value::FileRows(_) | Value::Marked(_) => {
+            leaf(String::new())
+        }
         Value::Derivation(name) => leaf(format!("«derivation {name}»")),
         Value::Withheld => (
             RowKind::Hidden,
@@ -1239,7 +1465,7 @@ mod tests {
         Value::Origin(Box::new(origin::Origin {
             meta: Some(Ok(Some(origin::Meta {
                 loc: vec![value.to_owned()],
-                used: 1,
+                used: 0,
                 ..origin::Meta::default()
             }))),
             ..origin::Origin::default()
@@ -1392,6 +1618,141 @@ mod tests {
             .map(|l| l.text)
             .collect();
         assert_eq!(lines, ["error: boom", "  at /nix/store/x:1:1:"]);
+    }
+
+    fn rows_of(paths: &[&[&str]]) -> Value {
+        Value::FileRows(Box::new(FileRows {
+            modules: 1,
+            rows: paths
+                .iter()
+                .map(|p| files::RowFound {
+                    path: p.iter().map(|n| (*n).to_owned()).collect(),
+                    found: files::Found::Option,
+                })
+                .collect(),
+            ..FileRows::default()
+        }))
+    }
+
+    /// A tree with the files of a panel that knows one definition, opened on its rows.
+    fn on_rows(paths: &[&[&str]]) -> Tree {
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.answered(Ok(set_of(&["a"])));
+        tree.next_request();
+        tree.answered(Ok(set_of(&["b", "e"])));
+        tree.move_by(1);
+        tree.open_panel();
+        tree.next_request();
+        tree.answered(Ok(Value::Origin(Box::new(origin::Origin {
+            winners: Some(Ok(vec!["/f.nix".to_owned()])),
+            ..origin::Origin::default()
+        }))));
+        tree.open_files();
+        assert!(tree.in_files());
+        assert!(tree.next_request().is_some());
+        assert_eq!(tree.what(), &What::FileRows("/f.nix".to_owned()));
+        tree.answered(Ok(rows_of(paths)));
+        tree
+    }
+
+    #[test]
+    fn esc_goes_back_a_step_at_a_time() {
+        let mut tree = on_rows(&[&["a", "b"]]);
+        tree.open_panel();
+        assert!(tree.has_panel() && tree.files().is_some());
+        tree.close_panel();
+        assert!(tree.in_files());
+        tree.back();
+        // Opened from the panel on its one file: back to that panel.
+        assert!(tree.files().is_none() && tree.has_panel());
+        tree.close_panel();
+        assert!(!tree.has_panel());
+    }
+
+    #[test]
+    fn f_over_a_rows_panel_comes_back_to_those_rows() {
+        let mut tree = on_rows(&[&["a", "b"]]);
+        tree.open_panel();
+        while tree.next_request().is_some() {
+            if tree.asking_panel() {
+                tree.answered(Ok(Value::Origin(Box::new(origin::Origin {
+                    winners: Some(Ok(vec!["/g.nix".to_owned()])),
+                    ..origin::Origin::default()
+                }))));
+                break;
+            }
+            tree.answered(Err("no".to_owned()));
+        }
+        tree.open_files();
+        assert_eq!(
+            tree.files().map(|f| f.title),
+            Some("set by /g.nix".to_owned())
+        );
+        tree.back();
+        tree.close_panel();
+        assert_eq!(
+            tree.files().map(|f| f.title),
+            Some("set by /f.nix".to_owned())
+        );
+    }
+
+    #[test]
+    fn enter_on_a_row_opens_what_leads_to_it() {
+        let mut tree = on_rows(&[&["a", "c", "d"]]);
+        tree.choose();
+        assert!(tree.files().is_none() && !tree.has_panel());
+        // `a` is known to hold `b` only.
+        assert_eq!(tree.notice(), Some("config.a.c.d is not there"));
+        assert_eq!(tree.selected(), "config.a");
+
+        let mut tree = on_rows(&[&["a", "b", "d"]]);
+        while tree.next_request().is_some() {
+            assert!(matches!(tree.what(), What::FileRow(_)));
+            tree.answered(Err("no".to_owned()));
+        }
+        tree.choose();
+        assert_eq!(
+            tree.next_request(),
+            Some((vec![attr("a"), attr("b")], true))
+        );
+        tree.answered(Ok(set_of(&["d"])));
+        assert_eq!(tree.selected(), "config.a.b.d");
+        // What was opened on the way shows all it holds, as if opened by hand.
+        let mut then = Vec::new();
+        while let Some((path, _)) = tree.next_request() {
+            then.push(path);
+            tree.answered(Ok(Value::Scalar("1".to_owned())));
+        }
+        assert!(then.contains(&vec![attr("a"), attr("e")]), "{then:?}");
+    }
+
+    #[test]
+    fn a_reload_leaves_a_file_that_may_be_gone() {
+        let mut tree = on_rows(&[&["a", "b"]]);
+        tree.reload();
+        assert!(tree.files().is_none(), "opened directly: there is no list");
+
+        let mut tree = Tree::new("config");
+        tree.open_files();
+        tree.reload();
+        assert!(tree.in_files());
+    }
+
+    #[test]
+    fn leaving_a_list_still_being_found_gives_it_up_and_a_mark_runs_on() {
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.answered(Ok(set_of(&[])));
+        tree.open_files();
+        tree.next_request();
+        tree.back();
+        assert!(!tree.busy() && tree.files().is_none());
+
+        let mut tree = on_rows(&[&["a", "b"]]);
+        tree.next_request();
+        tree.back();
+        assert!(tree.busy());
     }
 
     #[test]

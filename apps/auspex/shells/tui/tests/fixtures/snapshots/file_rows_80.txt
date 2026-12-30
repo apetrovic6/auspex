@@ -1,0 +1,24 @@
+┌ alfrost · set by ./modules/base.nix ─────────────────────────────────────────┐
+│nixosConfigurations.alfrost.config: 3 of 3                                    │
+│> networking.firewall.allowedTCPPorts  counts: plain (100)                    │
+│  networking.firewall.enable  counts: plain (100)                             │
+│  networking.hostName  overridden: mkDefault (1000), plain (100) wins         │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│──────────────────────────────────────────────────────────────────────────────│
+│networking.firewall.allowedTCPPorts                                           │
+│counts: plain (100)                                                           │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│enter tree  p origin  / filter  r again  esc back                             │
+└──────────────────────────────────────────────────────────────────────────────┘
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

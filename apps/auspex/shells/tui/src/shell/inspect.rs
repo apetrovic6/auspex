@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use auspex_core::effects::{InspectAnswer, InspectOp, InspectRequest};
+use auspex_domain::inspect::files::What;
 use auspex_effects::Cancelled;
 use auspex_effects::inspect::Job;
 use crux_core::Request;
@@ -18,21 +19,29 @@ use super::{Shell, lock};
 impl Shell {
     pub(super) fn inspect(self: &Arc<Self>, request: Request<InspectRequest>) {
         let op = request.operation.clone();
-        let (flake, machine, class, path, reveal, origin) = match op.op {
+        let (flake, machine, class, path, reveal, what) = match op.op {
             InspectOp::Eval {
                 flake,
                 machine,
                 class,
                 path,
                 reveal,
-            } => (flake, machine, class, path, reveal, false),
+            } => (flake, machine, class, path, reveal, What::Node),
             InspectOp::Origin {
                 flake,
                 machine,
                 class,
                 path,
                 reveal,
-            } => (flake, machine, class, path, reveal, true),
+            } => (flake, machine, class, path, reveal, What::Origin),
+            InspectOp::Files {
+                flake,
+                machine,
+                class,
+                what,
+                path,
+                reveal,
+            } => (flake, machine, class, path, reveal, what),
             InspectOp::Close => {
                 // Dropping the sender ends the task, which kills the repl.
                 lock(&self.inspector).take_if(|(s, _)| *s == op.session);
@@ -64,7 +73,7 @@ impl Shell {
             class,
             path,
             reveal,
-            origin,
+            what,
             cancel: cancel.clone(),
             reply,
         });

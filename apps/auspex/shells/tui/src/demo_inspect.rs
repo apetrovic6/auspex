@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use auspex_domain::inspect::files::{FileList, FileRows, Found, Marked, Module, RowFound, What};
 use auspex_domain::inspect::origin::{Declaration, Definition, Meta, Origin};
 use auspex_domain::inspect::{Answer, HIDDEN_ERROR, NAMES_SHOWN, Segment, Value, secret_path};
 use auspex_effects::inspect::Job;
@@ -188,6 +189,104 @@ fn origin(machine: &str, path: &[Segment], reveal: bool) -> Origin {
     found
 }
 
+/// Where the demo's flake is.
+const ROOT: &str = "/nix/store/00000000000000000000000000000000-source";
+const NIXPKGS: &str = "/nix/store/11111111111111111111111111111111-source";
+
+fn roots() -> Vec<(String, String)> {
+    vec![
+        (String::new(), ROOT.to_owned()),
+        ("nixpkgs".to_owned(), NIXPKGS.to_owned()),
+    ]
+}
+
+/// The demo's modules: the machine's own file, one that is partly overridden by it, one that only
+/// declares, and two of nixpkgs'.
+fn files(machine: &str) -> FileList {
+    let module = |file: String, declares| Module {
+        file,
+        inline: false,
+        declares,
+    };
+    FileList {
+        modules: vec![
+            module(
+                format!("{ROOT}/machines/{machine}/configuration.nix"),
+                false,
+            ),
+            module(format!("{ROOT}/modules/base.nix"), false),
+            module(format!("{ROOT}/modules/options.nix"), true),
+            module(
+                format!("{NIXPKGS}/nixos/modules/system/boot/kernel.nix"),
+                true,
+            ),
+            module(
+                format!("{NIXPKGS}/nixos/modules/services/networking/ssh/sshd.nix"),
+                true,
+            ),
+        ],
+        nixpkgs: format!("{NIXPKGS}/nixos/modules"),
+        roots: roots(),
+    }
+}
+
+/// What each of the demo's files sets.
+fn file_rows(file: &str) -> FileRows {
+    let paths: &[&str] = if file.ends_with("/configuration.nix") {
+        &[
+            "networking.hostName",
+            "services.openssh.enable",
+            "system.stateVersion",
+            "users.users",
+        ]
+    } else if file.ends_with("/base.nix") {
+        &[
+            "networking.firewall.allowedTCPPorts",
+            "networking.firewall.enable",
+            "networking.hostName",
+        ]
+    } else {
+        &[]
+    };
+    FileRows {
+        modules: 1,
+        inline: 0,
+        declares: paths.is_empty(),
+        rows: paths
+            .iter()
+            .map(|p| RowFound {
+                path: p.split('.').map(str::to_owned).collect(),
+                found: Found::Option,
+            })
+            .collect(),
+        roots: roots(),
+    }
+}
+
+/// Whether a demo file's definition counts: `base.nix` loses the host name to the machine's own.
+fn mark(file: &str, path: &[Segment]) -> Marked {
+    let is = |name: &str| matches!(path.last(), Some(Segment::Attr(a)) if a == name);
+    let lost = file.ends_with("/base.nix") && is("hostName");
+    let priority = if lost { 1000 } else { 100 };
+    let names = if is("users") {
+        vec!["root".to_owned()]
+    } else {
+        Vec::new()
+    };
+    Marked {
+        alias: None,
+        high: Some(100),
+        defs: vec![(file.to_owned(), priority)],
+        won: if lost {
+            Vec::new()
+        } else {
+            vec![file.to_owned()]
+        },
+        named: names.len(),
+        names,
+    }
+}
+
 async fn after(wait: Duration, cancel: &CancellationToken) -> Result<(), Cancelled> {
     tokio::select! {
         () = tokio::time::sleep(wait) => Ok(()),
@@ -208,14 +307,16 @@ pub async fn session(mut jobs: UnboundedReceiver<Job>, cancel: CancellationToken
         let wait = if loaded { LOOK } else { LOAD };
         let answer = after(wait, &job.cancel).await.map(|()| Answer {
             source: Some("rev 9f3c2a1 + uncommitted changes".to_owned()),
-            node: if job.origin {
-                Ok(Value::Origin(Box::new(origin(
+            node: match &job.what {
+                What::Node => node(&job.machine, &job.path, job.reveal),
+                What::Origin => Ok(Value::Origin(Box::new(origin(
                     &job.machine,
                     &job.path,
                     job.reveal,
-                ))))
-            } else {
-                node(&job.machine, &job.path, job.reveal)
+                )))),
+                What::Files => Ok(Value::Files(Box::new(files(&job.machine)))),
+                What::FileRows(file) => Ok(Value::FileRows(Box::new(file_rows(file)))),
+                What::FileRow(file) => Ok(Value::Marked(Box::new(mark(file, &job.path)))),
             },
             loaded: None,
         });

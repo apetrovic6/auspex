@@ -7,6 +7,7 @@
 //! `J`, `H` and `v`: at most one is open, and what drops one (a refresh, another machine, an
 //! update of its machine ending, quit) drops it.
 
+use auspex_domain::inspect::files::What;
 use auspex_domain::inspect::{Answer, Tree};
 use crux_core::Command;
 use crux_core::render::render;
@@ -37,6 +38,13 @@ pub enum InspectEvent {
     Origin,
     /// Closes that panel.
     CloseOrigin,
+    /// `f`: the files of the machine, or from the panel those of its definitions. While they
+    /// are shown the moves, Enter, `r`, `p` and the filter are theirs.
+    Files,
+    /// One step back in the files view.
+    Back,
+    /// `a` there: nixpkgs' modules too.
+    Nixpkgs,
     /// `v`: shows or hides a secret-looking value.
     Reveal,
     /// `/`: the text to filter names by.
@@ -112,13 +120,19 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
                     InspectEvent::Move(by) => tree.move_by(by),
                     InspectEvent::First => tree.first(),
                     InspectEvent::Last => tree.last(),
+                    InspectEvent::Expand if tree.in_files() => tree.choose(),
                     InspectEvent::Expand => tree.open(),
+                    InspectEvent::Files => tree.open_files(),
+                    InspectEvent::Back => tree.back(),
+                    InspectEvent::Nixpkgs => tree.toggle_nixpkgs(),
                     InspectEvent::Collapse => tree.close(),
                     InspectEvent::Origin => tree.open_panel(),
                     InspectEvent::CloseOrigin => tree.close_panel(),
                     InspectEvent::Again if tree.has_panel() => tree.panel_again(),
+                    InspectEvent::Again if tree.in_files() => tree.files_again(),
                     InspectEvent::Again => tree.again(),
                     InspectEvent::Reveal if tree.has_panel() => tree.panel_reveal(),
+                    InspectEvent::Reveal if tree.in_files() => {}
                     InspectEvent::Reveal => tree.reveal(),
                     InspectEvent::Filter(text) => tree.set_filter(&text),
                     InspectEvent::GiveUp => tree.give_up(),
@@ -170,22 +184,29 @@ fn ask(model: &mut Model) -> Option<Command<Effect, Event>> {
     model.next_id += 1;
     open.pending = Some(id);
     let (flake, machine, class) = (open.flake.clone(), open.machine.clone(), open.class);
-    let op = if open.tree.asking_panel() {
-        InspectOp::Origin {
+    let op = match open.tree.what() {
+        What::Node => InspectOp::Eval {
             flake,
             machine,
             class,
             path,
             reveal,
-        }
-    } else {
-        InspectOp::Eval {
+        },
+        What::Origin => InspectOp::Origin {
             flake,
             machine,
             class,
             path,
             reveal,
-        }
+        },
+        what => InspectOp::Files {
+            flake,
+            machine,
+            class,
+            what: what.clone(),
+            path,
+            reveal,
+        },
     };
     Some(
         Command::request_from_shell(InspectRequest {
@@ -235,6 +256,7 @@ pub(super) fn view(model: &Model) -> Option<InspectorView> {
         source: open.source.clone(),
         tree: open.tree.rows(),
         panel: open.tree.panel(),
+        files: open.tree.files(),
         selected: open.tree.selected(),
         filter: open.tree.filter().to_owned(),
         evaluating: open.tree.evaluating(),

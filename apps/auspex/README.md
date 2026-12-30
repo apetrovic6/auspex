@@ -1116,6 +1116,7 @@ another machine, the end of an update of its machine or quitting closes it. `J` 
 | `x` | give up an evaluation that has run for 2 s |
 | `v` | show a hidden value, or hide it again |
 | `p` | where the value was set (see below) |
+| `f` | what each file sets (see below) |
 | Esc, `q` | leave (`Ctrl-C` quits auspex) |
 
 Opening a node evaluates its children one at a time; nothing below them is touched until you open it.
@@ -1138,7 +1139,7 @@ freeform value, a list element, a submodule entry) shows the nearest option abov
 
 From 100 columns the panel is beside the tree, below that over it. While it is open the tree does not
 move: the movement keys scroll the panel, `r` asks again, `v` shows or hides a secret's values, `x`
-gives up a slow answer, and Esc, `q`, left or `p` closes it. It is one request in the same
+gives up a slow answer, `f` goes to the files of its definitions, and Esc, `q`, left or `p` closes it. It is one request in the same
 `nix repl`, with the same time, memory and output limits, asked field by field, so a field that
 throws shows its error and the others stay.
 
@@ -1159,6 +1160,27 @@ reports: when they differ, when a module or a definition throws, or when the con
 keep what this needs, the panel says the overridden ones are **not known**, which is not the same as
 `overridden: none`. Inside a submodule, an entry overridden as a whole (`users.users = mkForce …`)
 is not listed. The first panel of a view collects the modules; later ones reuse them.
+
+**What a file sets: `f`.** "What does this file do to this machine?" `f` lists the files of the
+modules that take part: the fleet's own first, then those of lock file inputs, then any other name.
+nixpkgs' own modules, about 1,900 of them, are behind `a`. In a panel, `f` offers only the files of
+its definitions, and goes straight to the file when there is one. Modules without a file show as nix
+names them (`<unknown-file>`); a module written inside another carries that file's name and is
+counted as inline. A submodule's own modules are not in the list.
+
+Choosing a file lists every option path its `config` sets, one row each, with whether it **counts**
+or is **overridden**, and the priority in words. The walk stops at an option: `systemd.services` is
+one row, which names the entries the file gives there, and says single ones may be off or overridden.
+A row may also say `not set: its condition is false` (an `mkIf`), `an alias of …: look there`,
+`no option of this name`, `cannot be walked` or `not known`; a condition that throws shows nix's
+error on its row. A file that sets nothing (it only declares options or imports others) says so, and
+one that also declares options says that too. `imports` and `freeformType` are not options and are
+not rows; `_module.args` is one, marked as the module system's own. Values are not read for the list.
+
+Enter on a row goes to the option in the tree, `p` opens the panel over the list, `/` filters,
+`r` asks again, and Esc, `q`, left or `h` goes back one step (panel, a file's rows, the list, the
+tree). The list of rows is found first and the marks after it, those near the cursor first. The
+file list is the list you left when you go back to it. A changed flake drops the chosen file.
 
 **Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
 token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,

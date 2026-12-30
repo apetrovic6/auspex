@@ -100,7 +100,7 @@ impl Asking<'_> {
 }
 
 /// The list of a path's segments.
-fn segments(path: &[Segment]) -> String {
+pub(super) fn segments(path: &[Segment]) -> String {
     let items: Vec<String> = path
         .iter()
         .map(|s| match s {
