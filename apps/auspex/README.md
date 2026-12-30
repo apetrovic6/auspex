@@ -1046,6 +1046,7 @@ another machine, the end of an update of its machine or quitting closes it. `J` 
 | `r` | evaluate the node again |
 | `x` | give up an evaluation that has run for 2 s |
 | `v` | show a hidden value, or hide it again |
+| `p` | where the value was set (see below) |
 | Esc, `q` | leave (`Ctrl-C` quits auspex) |
 
 Opening a node evaluates its children one at a time; nothing below them is touched until you open it.
@@ -1057,16 +1058,52 @@ on its own row and the rest of the tree goes on. A derivation shows its name and
 function says so, and long strings (2000 bytes), lists (200 elements) and sets (2000 names) are cut,
 with the cut shown. Trees are opened to 64 levels.
 
+**Where a value was set: `p`.** A panel about the option under the cursor: its type and description,
+its default (or `computed`, with the module's text, when the option only says so), whether it is
+defined at all, and the priority that won in words (`mkForce (50)`, `plain (100)`,
+`mkDefault (1000)`, the option's default at 1500, any other number as it is). Then every definition
+with its file, those that count first, then the overridden ones with their priority, and where the
+option is declared (with the line when nix knows it). A path in the fleet shows as `./…`, one in a
+lock file input as `nixpkgs: …`; any other path is as nix says it. A node that is not an option (in a
+freeform value, a list element, a submodule entry) shows the nearest option above it and says so.
+
+From 100 columns the panel is beside the tree, below that over it. While it is open the tree does not
+move: the movement keys scroll the panel, `r` asks again, `v` shows or hides a secret's values, `x`
+gives up a slow answer, and Esc, `q`, left or `p` closes it. It is one request in the same
+`nix repl`, with the same time, memory and output limits, asked field by field, so a field that
+throws shows its error and the others stay.
+
+In a set whose type settles priority entry by entry (`attrsOf`, `lazyAttrsOf`, a freeform type) the
+priority, the definitions and the overridden ones are those of the entry the node is. Where that
+cannot be worked out (a list element, a type auspex does not know, an older module system) the panel
+says they are of the whole option and that single entries may have been overridden. An option with
+`apply` changes its value after merging: the panel says so, shows the option itself rather than a name
+or index below it, and for an alias or a renamed option names the target. For a secret-looking path a
+type that names values (an `enum`) is withheld with the rest.
+
+nix keeps only the winning definitions. To find the others auspex collects the modules once more,
+with the already evaluated `config` as their argument, and follows each definition to the option;
+`config` is not evaluated a second time, though what a module computes for itself is computed again
+when a definition's value is read. To shorten an input's paths auspex works out its store path from
+the lock file, which writes a small `.drv` file to the Nix store; nothing is fetched. It checks the result against the winners nix
+reports: when they differ, when a module or a definition throws, or when the configuration does not
+keep what this needs, the panel says the overridden ones are **not known**, which is not the same as
+`overridden: none`. Inside a submodule, an entry overridden as a whole (`users.users = mkForce …`)
+is not listed. The first panel of a view collects the modules; later ones reuse them.
+
 **Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
 token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,
 or a word ending in `pass` (`passFile`, `smtpPass`, `dbpass`; not `bypass`, `compass`, `trespass`) shows `hidden` and is not even read from the evaluator until you press
-`v` on it. An error of such a node says only that it is hidden. That is by name only: a secret under an innocent name is shown like any value, on your own
+`v` on it. In the panel its definitions, the overridden ones too, and its default are not read until
+`v`, and its errors say only that they are hidden; the description is the module's own text and is
+shown. An error of such a node says only that it is hidden. That is by name only: a secret under an innocent name is shown like any value, on your own
 terminal. Values never reach the action log, any other log, `--json` or a notification, and auspex
 never reads a file the configuration points to (a path is shown as text).
 
 **Error texts.** nix itself may print a value in an error, or the source lines around it. auspex
 cuts that down on arrival, for every node: it keeps the message's first line and the `file:line`
-positions, and drops source excerpts, traces, definition values, the values nix's own messages print,
+positions that are in the Nix store or a flake (a configuration's own message can hold lines shaped
+like positions), and drops source excerpts, traces, definition values, the values nix's own messages print,
 and quoted text that is not a file path or a name, with all that follows it. When quotes do not pair
 up, all from the first one goes. What can still show:
 

@@ -1,0 +1,40 @@
+┌ alfrost · rev 9f3c2a1 + uncommitted changes ─┐┌ set where: config.networking.hostName ───────────────────────────────┐
+│nixosConfigurations.alfrost.config: config.ne…││networking.hostName                                                   │
+│ ▾ config  {5}                                ││type: string                                                          │
+│   ▸ environment  {1}                         ││priority: plain (100)                                                 │
+│   ▾ networking  {3}                          ││default: "nixos"                                                      │
+│       domain  null                           ││definitions that count:                                               │
+│     ▸ firewall  {2}                          ││  ./machines/alfrost/configuration.nix                                │
+│>      hostName  "alfrost"                    ││    "alfrost"                                                         │
+│   ▸ services  {2}                            ││overridden:                                                           │
+│   ▸ system  {2}                              ││  ./modules/base.nix  (mkDefault (1000))                              │
+│   ▸ users  {1}                               ││    "nixos-base"                                                      │
+│                                              ││declared in:                                                          │
+│                                              ││  ./modules/options.nix:12                                            │
+│                                              ││description:                                                          │
+│                                              ││  What the demo says this option is for.                              │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│──────────────────────────────────────────────││                                                                      │
+│alfrost                                       ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│                                              ││                                                                      │
+│enter open  p origin  v reveal  esc leave     ││↑↓ scroll  v reveal  r again  esc close                               │
+└──────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────┘
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

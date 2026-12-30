@@ -8,11 +8,14 @@
 //! Values are never printed by [`std::fmt::Debug`]: they can hold secrets, and a `Debug` of the
 //! core's model or of an event is the one way a value could reach a log by accident.
 
-use std::collections::VecDeque;
+pub mod origin;
+
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use serde_json::Value as Json;
 
+use self::origin::{Origin, PanelLine};
 use crate::text::sanitize_line;
 
 /// Nodes deeper than this are not opened: a value that refers to itself is lazy, so it can be
@@ -56,6 +59,8 @@ pub enum Value {
     Derivation(String),
     /// A leaf whose name looks secret: the evaluator was told not to send it.
     Withheld,
+    /// Not the node's value but where it was set, which was what was asked.
+    Origin(Box<Origin>),
 }
 
 impl fmt::Debug for Value {
@@ -69,6 +74,7 @@ impl fmt::Debug for Value {
             Self::Function => "Function",
             Self::Derivation(_) => "Derivation(..)",
             Self::Withheld => "Withheld",
+            Self::Origin(_) => "Origin(..)",
         })
     }
 }
@@ -255,7 +261,12 @@ fn shown_name(name: &str) -> String {
     } else {
         format!(
             "\"{}\"",
-            sanitize_line(&name.replace('\n', "\\n").replace('"', "\\\""))
+            sanitize_line(
+                &name
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('"', "\\\""),
+            )
         )
     }
 }
@@ -297,6 +308,8 @@ struct Node {
     state: State,
     open: bool,
     revealed: bool,
+    /// Whether its name or one above it looks secret, worked out once.
+    secret: bool,
     /// When the operator last opened it: a later one's children are evaluated first.
     opened: u64,
     children: Vec<(Segment, Self)>,
@@ -377,6 +390,34 @@ pub struct Rows {
     pub cursor: usize,
 }
 
+#[derive(Clone)]
+enum PanelState {
+    Wanted,
+    Asking,
+    Done(Box<Origin>),
+    Failed(String),
+    GivenUp,
+}
+
+/// The panel that says where one node's value was set.
+#[derive(Clone)]
+struct Panel {
+    path: Path,
+    /// Whether the values of a secret-looking path were asked for.
+    revealed: bool,
+    state: PanelState,
+}
+
+/// The panel as a shell draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelView {
+    /// The node it is about.
+    pub title: String,
+    pub lines: Vec<PanelLine>,
+    /// Whether it still waits for its answer.
+    pub waiting: bool,
+}
+
 /// The inspector's tree.
 #[derive(Clone)]
 pub struct Tree {
@@ -389,6 +430,9 @@ pub struct Tree {
     /// The children of open nodes, a batch per node, the one opened last first.
     queue: Vec<Batch>,
     current: Option<Path>,
+    panel: Option<Panel>,
+    /// Whether what is out is the panel's question, not a node.
+    asking_panel: bool,
     /// How many times a node has been opened.
     opens: u64,
     /// The evaluator that answered last.
@@ -432,6 +476,8 @@ impl Tree {
             asked: VecDeque::from([Vec::new()]),
             queue: Vec::new(),
             current: None,
+            panel: None,
+            asking_panel: false,
             opens: 0,
             loaded: None,
             notice: None,
@@ -456,6 +502,17 @@ impl Tree {
     pub fn next_request(&mut self) -> Option<(Path, bool)> {
         if self.current.is_some() {
             return None;
+        }
+        // The panel goes ahead of what is queued: the operator is looking at it.
+        if let Some(panel) = &mut self.panel
+            && matches!(panel.state, PanelState::Wanted)
+        {
+            panel.state = PanelState::Asking;
+            let reveal = !secret_path(&panel.path) || panel.revealed;
+            let path = panel.path.clone();
+            self.current = Some(path.clone());
+            self.asking_panel = true;
+            return Some((path, reveal));
         }
         while let Some(path) = self.pop() {
             let secret = secret_path(&path);
@@ -504,6 +561,10 @@ impl Tree {
 
     fn reload(&mut self) {
         self.current = None;
+        self.asking_panel = false;
+        if let Some(panel) = &mut self.panel {
+            panel.state = PanelState::Wanted;
+        }
         self.queue.clear();
         self.root.forget();
         self.root.state = State::Queued;
@@ -522,6 +583,12 @@ impl Tree {
         let Some(path) = self.current.take() else {
             return;
         };
+        if std::mem::take(&mut self.asking_panel) {
+            if let Some(panel) = &mut self.panel {
+                panel.state = PanelState::GivenUp;
+            }
+            return;
+        }
         if let Some(node) = self.node_mut(&path) {
             node.children = Vec::new();
             node.state = State::GivenUp;
@@ -539,6 +606,10 @@ impl Tree {
         let Some(path) = self.current.take() else {
             return;
         };
+        if std::mem::take(&mut self.asking_panel) {
+            self.panel_answered(result);
+            return;
+        }
         let Some(node) = self.node_mut(&path) else {
             return;
         };
@@ -546,7 +617,9 @@ impl Tree {
         let revealed = node.revealed;
         match result {
             // Hidden again while it was on its way: it is not kept.
-            Ok(Value::Str { .. } | Value::Scalar(_) | Value::Path(_)) if secret && !revealed => {
+            Ok(Value::Str { .. } | Value::Scalar(_) | Value::Path(_) | Value::Derivation(_))
+                if secret && !revealed =>
+            {
                 node.state = State::Done(Value::Withheld);
             }
             // Asked for while the answer without it was on its way: ask again.
@@ -564,15 +637,14 @@ impl Tree {
                     }
                     _ => Vec::new(),
                 };
-                let mut old = std::mem::take(&mut node.children);
+                let mut old: HashMap<Segment, Node> =
+                    std::mem::take(&mut node.children).into_iter().collect();
                 node.children = segments
                     .into_iter()
                     .map(|s| {
-                        let kept = old
-                            .iter_mut()
-                            .find(|(o, _)| *o == s)
-                            .map(|(_, n)| std::mem::take(n));
-                        (s, kept.unwrap_or_default())
+                        let mut child = old.remove(&s).unwrap_or_default();
+                        child.secret = secret || matches!(&s, Segment::Attr(a) if looks_secret(a));
+                        (s, child)
                     })
                     .collect();
                 node.state = State::Done(value);
@@ -599,6 +671,123 @@ impl Tree {
         if self.node(&path).is_some_and(|n| n.open) {
             self.want_children(&path);
         }
+    }
+
+    fn panel_answered(&mut self, result: Result<Value, String>) {
+        let Some(panel) = &mut self.panel else {
+            return;
+        };
+        // Asked again while this was out: its answer is not the one wanted.
+        if !matches!(panel.state, PanelState::Asking) {
+            return;
+        }
+        let kept_back = secret_path(&panel.path) && !panel.revealed;
+        panel.state = match result {
+            Ok(Value::Origin(mut origin)) => {
+                if kept_back {
+                    origin.withhold(HIDDEN_ERROR);
+                }
+                PanelState::Done(origin)
+            }
+            Ok(_) => PanelState::Failed("the evaluator's answer was not understood".to_owned()),
+            Err(_) if kept_back => PanelState::Failed(HIDDEN_ERROR.to_owned()),
+            Err(why) => PanelState::Failed(why),
+        };
+    }
+
+    /// `p`: opens the panel for the node under the cursor.
+    pub fn open_panel(&mut self) {
+        if self.panel.is_some() {
+            return;
+        }
+        if let Some(path) = self.on() {
+            self.panel = Some(Panel {
+                path,
+                revealed: false,
+                state: PanelState::Wanted,
+            });
+        }
+    }
+
+    /// Closes the panel. What it was waiting for is no longer wanted.
+    pub fn close_panel(&mut self) {
+        self.panel = None;
+        if std::mem::take(&mut self.asking_panel) {
+            self.current = None;
+        }
+    }
+
+    #[must_use]
+    pub const fn has_panel(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    /// Whether what [`Self::next_request`] named last is the panel's question.
+    #[must_use]
+    pub const fn asking_panel(&self) -> bool {
+        self.asking_panel
+    }
+
+    /// `r` in the panel: asks again.
+    pub fn panel_again(&mut self) {
+        if let Some(panel) = &mut self.panel
+            && !matches!(panel.state, PanelState::Asking)
+        {
+            panel.state = PanelState::Wanted;
+        }
+    }
+
+    /// `v` in the panel: asks for the values of a secret-looking path, or forgets them.
+    pub fn panel_reveal(&mut self) {
+        let Some(panel) = &mut self.panel else {
+            return;
+        };
+        if !secret_path(&panel.path) {
+            return;
+        }
+        panel.revealed = !panel.revealed;
+        if panel.revealed {
+            panel.state = PanelState::Wanted;
+        } else {
+            match &mut panel.state {
+                PanelState::Done(origin) => origin.withhold(HIDDEN_ERROR),
+                PanelState::Failed(why) => HIDDEN_ERROR.clone_into(why),
+                PanelState::Asking => panel.state = PanelState::Wanted,
+                PanelState::Wanted | PanelState::GivenUp => {}
+            }
+        }
+    }
+
+    /// The panel to draw, when one is open.
+    #[must_use]
+    pub fn panel(&self) -> Option<PanelView> {
+        let panel = self.panel.as_ref()?;
+        let line = |tone, text: &str| PanelLine {
+            tone,
+            text: sanitize_line(text),
+        };
+        let waiting = matches!(panel.state, PanelState::Wanted | PanelState::Asking);
+        let lines = match &panel.state {
+            PanelState::Wanted if self.current.is_some() && !self.asking_panel => {
+                vec![line(
+                    origin::Tone::Dim,
+                    "waiting for the tree's evaluation…",
+                )]
+            }
+            PanelState::Wanted | PanelState::Asking => {
+                vec![line(origin::Tone::Dim, "finding where it was set…")]
+            }
+            PanelState::Done(found) => found.lines(&panel.path),
+            PanelState::Failed(why) => why.lines().map(|l| line(origin::Tone::Error, l)).collect(),
+            PanelState::GivenUp => {
+                vec![line(origin::Tone::Dim, "given up (r tries again)")]
+            }
+        };
+        Some(PanelView {
+            title: show_path(&self.name, &panel.path),
+            lines,
+            waiting,
+        })
     }
 
     /// Queues the children of an open node that have not been looked at, in their order,
@@ -758,6 +947,14 @@ impl Tree {
         ) {
             return;
         }
+        // What is running under it is about to be forgotten.
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.len() > path.len() && c.starts_with(&path))
+        {
+            self.give_up();
+        }
         self.drop_queued(&path);
         if let Some(node) = self.node_mut(&path) {
             node.children = Vec::new();
@@ -888,7 +1085,7 @@ impl Tree {
         }
         let node = line.node;
         let label = line.path.last().map_or_else(|| self.name.clone(), label);
-        let secret = secret_path(&line.path);
+        let secret = node.secret;
         let revealed = node.revealed;
         let (kind, summary, detail) = match &node.state {
             State::Unevaluated => (RowKind::Waiting, String::new(), Vec::new()),
@@ -1015,6 +1212,8 @@ fn describe(value: &Value) -> (RowKind, String, Vec<String>) {
         }
         Value::Scalar(text) | Value::Path(text) => leaf(text.clone()),
         Value::Function => leaf("«function»".to_owned()),
+        // A node's state never holds one: it is the panel's.
+        Value::Origin(_) => leaf(String::new()),
         Value::Derivation(name) => leaf(format!("«derivation {name}»")),
         Value::Withheld => (
             RowKind::Hidden,
@@ -1027,6 +1226,137 @@ fn describe(value: &Value) -> (RowKind, String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found(value: &str) -> Value {
+        Value::Origin(Box::new(origin::Origin {
+            meta: Some(Ok(Some(origin::Meta {
+                loc: vec![value.to_owned()],
+                used: 1,
+                ..origin::Meta::default()
+            }))),
+            ..origin::Origin::default()
+        }))
+    }
+
+    fn panel_text(tree: &Tree) -> String {
+        let lines = tree.panel().map(|p| p.lines).unwrap_or_default();
+        lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[test]
+    fn an_answer_asked_for_before_v_is_not_taken() {
+        let mut tree = holding("password");
+        tree.answered(Ok(Value::Withheld));
+        tree.move_by(1);
+        tree.open_panel();
+        assert!(tree.next_request().is_some());
+        tree.panel_reveal();
+        tree.answered(Ok(found("stale")));
+        assert!(!panel_text(&tree).contains("stale"));
+        assert_eq!(
+            tree.next_request(),
+            Some((vec![Segment::Attr("password".to_owned())], true))
+        );
+    }
+
+    #[test]
+    fn an_edited_flake_asks_the_panel_again() {
+        let answer = |repl, fingerprint: &str, node| Answer {
+            source: None,
+            node: Ok(node),
+            loaded: Some(Loaded {
+                repl,
+                fingerprint: Some(fingerprint.to_owned()),
+            }),
+        };
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.receive(answer(
+            1,
+            "a",
+            Value::Set {
+                total: 0,
+                names: Vec::new(),
+            },
+        ));
+        tree.open_panel();
+        tree.next_request();
+        tree.receive(answer(1, "a", found("before")));
+        assert!(panel_text(&tree).contains("before"));
+        tree.panel_again();
+        tree.next_request();
+        tree.receive(answer(2, "b", found("after")));
+        assert!(!panel_text(&tree).contains("after"));
+        assert!(tree.next_request().is_some() && tree.asking_panel());
+    }
+
+    /// A tree whose root holds `name`, its first child being evaluated.
+    fn holding(name: &str) -> Tree {
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.answered(Ok(Value::Set {
+            total: 1,
+            names: vec![name.to_owned()],
+        }));
+        tree.next_request();
+        tree
+    }
+
+    #[test]
+    fn a_derivation_under_a_secret_name_is_not_kept() {
+        let mut tree = holding("password");
+        tree.answered(Ok(Value::Derivation("HUNTER".to_owned())));
+        let rows = tree.rows().rows;
+        assert_eq!(rows[1].kind, RowKind::Hidden);
+        assert!(!rows.iter().any(|r| r.summary.contains("HUNTER")));
+    }
+
+    #[test]
+    fn r_above_the_node_being_evaluated_gives_it_up() {
+        let mut tree = holding("a");
+        assert!(tree.busy());
+        tree.again();
+        assert!(!tree.busy(), "what ran below is given up");
+        assert_eq!(tree.next_request(), Some((Vec::new(), true)));
+    }
+
+    #[test]
+    fn a_backslash_in_a_name_cannot_pass_for_an_escape() {
+        let shown = |name: &str| show_path("c", &[Segment::Attr(name.to_owned())]);
+        assert_ne!(shown("a\nb"), shown("a\\nb"));
+        assert_eq!(shown("a\\nb"), r#"c."a\\nb""#);
+    }
+
+    #[test]
+    fn a_secrets_panel_drops_what_was_not_asked_for() {
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.answered(Ok(Value::Set {
+            total: 1,
+            names: vec!["password".to_owned()],
+        }));
+        tree.move_by(1);
+        tree.open_panel();
+        assert_eq!(
+            tree.next_request(),
+            Some((vec![Segment::Attr("password".to_owned())], false))
+        );
+        assert!(tree.asking_panel());
+        // An evaluator that sent the value all the same.
+        tree.answered(Ok(Value::Origin(Box::new(origin::Origin {
+            meta: Some(Ok(Some(origin::Meta {
+                loc: vec!["password".to_owned()],
+                used: 1,
+                ..origin::Meta::default()
+            }))),
+            winners: Some(Ok(vec!["a.nix".to_owned()])),
+            winner_values: Some(Ok(vec!["HUNTER".to_owned()])),
+            ..origin::Origin::default()
+        }))));
+        let lines = tree.panel().map(|p| p.lines).unwrap_or_default();
+        assert!(lines.iter().any(|l| l.text.contains("a.nix")));
+        assert!(!lines.iter().any(|l| l.text.contains("HUNTER")));
+    }
 
     #[expect(clippy::unnecessary_wraps, reason = "what `answered` takes")]
     fn set(names: &[&str]) -> Result<Value, String> {

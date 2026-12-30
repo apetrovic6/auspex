@@ -32,6 +32,11 @@ pub enum InspectEvent {
     Collapse,
     /// `r`: evaluates it again.
     Again,
+    /// `p`: opens the panel saying where the node's value was set. While it is open `r`, `v`
+    /// and `x` are its own.
+    Origin,
+    /// Closes that panel.
+    CloseOrigin,
     /// `v`: shows or hides a secret-looking value.
     Reveal,
     /// `/`: the text to filter names by.
@@ -109,7 +114,11 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
                     InspectEvent::Last => tree.last(),
                     InspectEvent::Expand => tree.open(),
                     InspectEvent::Collapse => tree.close(),
+                    InspectEvent::Origin => tree.open_panel(),
+                    InspectEvent::CloseOrigin => tree.close_panel(),
+                    InspectEvent::Again if tree.has_panel() => tree.panel_again(),
                     InspectEvent::Again => tree.again(),
+                    InspectEvent::Reveal if tree.has_panel() => tree.panel_reveal(),
                     InspectEvent::Reveal => tree.reveal(),
                     InspectEvent::Filter(text) => tree.set_filter(&text),
                     InspectEvent::GiveUp => tree.give_up(),
@@ -160,17 +169,29 @@ fn ask(model: &mut Model) -> Option<Command<Effect, Event>> {
     let id = RequestId(model.next_id);
     model.next_id += 1;
     open.pending = Some(id);
+    let (flake, machine, class) = (open.flake.clone(), open.machine.clone(), open.class);
+    let op = if open.tree.asking_panel() {
+        InspectOp::Origin {
+            flake,
+            machine,
+            class,
+            path,
+            reveal,
+        }
+    } else {
+        InspectOp::Eval {
+            flake,
+            machine,
+            class,
+            path,
+            reveal,
+        }
+    };
     Some(
         Command::request_from_shell(InspectRequest {
             id,
             session: open.session,
-            op: InspectOp::Eval {
-                flake: open.flake.clone(),
-                machine: open.machine.clone(),
-                class: open.class,
-                path,
-                reveal,
-            },
+            op,
         })
         .then_send(move |answer| Event::Inspect(InspectEvent::Answered { id, answer })),
     )
@@ -213,6 +234,7 @@ pub(super) fn view(model: &Model) -> Option<InspectorView> {
         attribute: format!("{}.{}.config", open.class.flake_output(), open.machine),
         source: open.source.clone(),
         tree: open.tree.rows(),
+        panel: open.tree.panel(),
         selected: open.tree.selected(),
         filter: open.tree.filter().to_owned(),
         evaluating: open.tree.evaluating(),

@@ -89,6 +89,7 @@ const SCREEN: Screen = Screen {
     history: false,
     vars: false,
     inspector: false,
+    panel: false,
     page: 20,
     matches: 3,
     listing_for: None,

@@ -269,3 +269,12 @@ pub fn patient_git() -> auspex_effects::cache::GitParams<'static> {
     git.read_timeout = PATIENT;
     git
 }
+
+/// The `nix` for the real-nix tests, and whether it must work: the check that provides one says
+/// so through `AUSPEX_TEST_NIX`, and then nothing is skipped.
+pub fn real_nix() -> Option<(std::ffi::OsString, bool)> {
+    std::env::var_os("AUSPEX_TEST_NIX").map_or_else(
+        || find_on_path("nix").map(|_| ("nix".into(), false)),
+        |program| Some((program, true)),
+    )
+}

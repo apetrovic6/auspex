@@ -34,6 +34,7 @@ const FLAKE: &str = r#"{
       boom = throw "boom";
       loop = let x = x; in x;
       password = "hunter2";
+      token = derivation { name = "HUNTER-drv"; system = "x86_64-linux"; builder = "/bin/sh"; };
       long = builtins.concatStringsSep "" (builtins.genList (_: "é") 5000);
       "a.b" = 1;
       "\${abort \"pwned\"}" = 2;
@@ -66,11 +67,14 @@ fn git(dir: &Path, args: &[&str]) {
     reason = "one repl, asked about every kind of value"
 )]
 async fn the_fixture_with_a_real_nix_repl() {
-    for tool in ["nix", "git"] {
-        if find_on_path(tool).is_none() {
-            eprintln!("SKIPPED: {tool} is not on PATH (as inside the ci-pure sandbox)");
-            return;
-        }
+    let Some((nix, required)) = common::real_nix() else {
+        eprintln!("SKIPPED: nix is not on PATH");
+        return;
+    };
+    if find_on_path("git").is_none() {
+        assert!(!required, "git is not on PATH");
+        eprintln!("SKIPPED: git is not on PATH");
+        return;
     }
     let repo = tempdir();
     fs::write(repo.path().join("flake.nix"), FLAKE).unwrap();
@@ -80,7 +84,7 @@ async fn the_fixture_with_a_real_nix_repl() {
 
     let (jobs, incoming) = mpsc::unbounded_channel();
     let params = Params {
-        program: "nix".into(),
+        program: nix,
         timeout: Duration::from_secs(600),
         max_memory_mib: 2048,
     };
@@ -97,6 +101,7 @@ async fn the_fixture_with_a_real_nix_repl() {
                 .map(|a| Segment::Attr((*a).to_owned()))
                 .collect(),
             reveal,
+            origin: false,
             cancel: CancellationToken::new(),
             reply,
         })
@@ -161,6 +166,11 @@ async fn the_fixture_with_a_real_nix_repl() {
     let looped = ask(&["loop"], true).await.node.unwrap_err();
     assert!(looped.contains("infinite recursion"), "{looped}");
     assert_eq!(ask(&["password"], false).await.node, Ok(Value::Withheld));
+    assert_eq!(ask(&["token"], false).await.node, Ok(Value::Withheld));
+    assert_eq!(
+        ask(&["token"], true).await.node,
+        Ok(Value::Derivation("HUNTER-drv".to_owned()))
+    );
     // Nix prints values and source lines in errors: none of it gets through.
     for (name, said) in [
         ("neighbour", "attribute 'missing' missing"),

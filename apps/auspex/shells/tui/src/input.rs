@@ -126,6 +126,8 @@ pub struct Screen {
     pub vars: bool,
     /// The core's config inspector is open: it takes every key.
     pub inspector: bool,
+    /// Its panel saying where a value was set is open.
+    pub panel: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -152,6 +154,7 @@ impl Screen {
             history: view.history.is_some(),
             vars: view.vars.is_some(),
             inspector: view.inspector.is_some(),
+            panel: view.inspector.as_ref().is_some_and(|i| i.panel.is_some()),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -195,6 +198,7 @@ impl Input {
         if let Some(kind) = screen.confirm {
             self.count = None;
             self.pending.clear();
+            self.inspector.forget_pending();
             self.prompt = None;
             // A typed confirmation takes text, so its keys are not "y or anything": every
             // character goes to the core, which keeps only what a machine name can contain,
@@ -207,6 +211,7 @@ impl Input {
             return vec![Event::ConfirmAnswer(yes)];
         }
         if screen.inspector {
+            self.inspector.panel = screen.panel;
             return self.inspector_key(key, keymap);
         }
         if let Some(prompt) = self.prompt.take() {

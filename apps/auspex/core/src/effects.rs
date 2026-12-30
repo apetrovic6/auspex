@@ -547,6 +547,15 @@ pub enum InspectOp {
         /// Whether a leaf's value may be sent. False for a name that looks secret.
         reveal: bool,
     },
+    /// Where the value at a node was set. Answered with [`auspex_domain::inspect::Value::Origin`].
+    Origin {
+        flake: String,
+        machine: String,
+        class: MachineClass,
+        path: auspex_domain::inspect::Path,
+        /// Whether values may be sent. False for a path that looks secret.
+        reveal: bool,
+    },
     /// End the evaluator. Not answered.
     Close,
 }

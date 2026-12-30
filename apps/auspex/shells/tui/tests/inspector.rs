@@ -192,6 +192,10 @@ async fn lists_filter_close_and_leave() {
     let filtered = v.frame();
     assert!(filtered.contains("filter: syst_"), "{filtered}");
     assert!(!filtered.contains("users"), "{filtered}");
+    assert!(
+        filtered.contains("system"),
+        "what matches stays: {filtered}"
+    );
     v.keys("\n").await;
     v.key(KeyCode::Esc).await;
     assert_eq!(v.inspector().filter, "", "Esc clears the filter first");
@@ -220,6 +224,91 @@ async fn q_leaves_and_ctrl_c_quits() {
     assert!(v.shell.view().quit);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_panel_beside_the_tree_and_over_it() {
+    let mut v = View::open().await;
+    v.go("config.networking").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.networking.hostName").await;
+    v.keys("p").await;
+    let narrow = v.frame();
+    assert!(narrow.contains("overridden:"), "{narrow}");
+    expect_file("snapshots", "origin_80.txt", &narrow);
+    let wide = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 120, 40);
+    assert!(wide.contains("domain  null"), "{wide}");
+    expect_file("snapshots", "origin_120.txt", &wide);
+
+    // Beside the tree from 100 columns, over it below that.
+    let split = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 100, 40);
+    assert!(split.contains("domain  null"), "{split}");
+    let over = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 99, 40);
+    assert!(!over.contains("domain  null"), "{over}");
+
+    // The tree does not move while the panel is open: the same keys scroll the panel.
+    v.keys("jjG").await;
+    assert_eq!(v.inspector().selected, "config.networking.hostName");
+    let scrolled = v.frame();
+    assert!(scrolled.contains("What the demo says"), "{scrolled}");
+    // Esc closes the panel first and the inspector next.
+    v.key(KeyCode::Esc).await;
+    assert_eq!(v.inspector().panel, None);
+    v.key(KeyCode::Esc).await;
+    assert_eq!(v.shell.view().inspector, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_panel_keeps_a_secret_until_v() {
+    let mut v = View::open().await;
+    for name in ["users", "users.users", "users.users.root"] {
+        v.go(&format!("config.{name}")).await;
+        v.key(KeyCode::Enter).await;
+    }
+    v.go("config.users.users.root.hashedPassword").await;
+    v.keys("p").await;
+    let all = |v: &View| {
+        format!(
+            "{:?}",
+            v.inspector()
+                .panel
+                .map(|p| p.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>())
+        )
+    };
+    assert!(!all(&v).contains("$y$demo"), "{}", all(&v));
+    assert!(all(&v).contains("hidden (v shows it)"), "{}", all(&v));
+    assert!(!format!("{:?}", v.inspector()).contains(SECRET));
+    v.keys("v").await;
+    assert!(all(&v).contains(SECRET), "{}", all(&v));
+    assert!(all(&v).contains("an-older-one"), "{}", all(&v));
+    assert!(!format!("{:?}", v.inspector()).contains(SECRET));
+    v.keys("v").await;
+    assert!(!all(&v).contains("$y$demo"), "{}", all(&v));
+    assert!(v.shell.view().inspector.is_some());
+    v.keys("q").await;
+    assert_eq!(v.inspector().panel, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_pane_still_says_how_to_leave() {
+    let mut v = View::open().await;
+    for rows in 4..=10 {
+        let frame = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 80, rows);
+        assert!(frame.contains("esc leave"), "{rows} rows:\n{frame}");
+    }
+    v.keys("p").await;
+    for rows in 4..=10 {
+        let frame = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 80, rows);
+        assert!(frame.contains("esc close"), "{rows} rows:\n{frame}");
+    }
+}
+
+/// `wait_for_pids` blocks, so not on the runtime.
+async fn pids(path: &std::path::Path, n: usize) -> Vec<i32> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || wait_for_pids(&path, n))
+        .await
+        .unwrap()
+}
+
 /// Real time: the children are real processes.
 #[tokio::test(flavor = "multi_thread")]
 async fn esc_and_quit_leave_no_nix_behind() {
@@ -246,12 +335,12 @@ async fn esc_and_quit_leave_no_nix_behind() {
 
     let (mut ui, keymap) = (Ui::default(), Keymap::defaults());
     type_keys(&shell, &mut ui, &keymap, "i");
-    let first = wait_for_pids(&pids, 2);
+    let first = self::pids(&pids, 2).await;
     type_keys(&shell, &mut ui, &keymap, "\u{1b}");
     assert_eq!(common::still_alive_after_wait(&first), [0i32; 0]);
 
     type_keys(&shell, &mut ui, &keymap, "i");
-    let second = wait_for_pids(&pids, 4);
+    let second = self::pids(&pids, 4).await;
     shell.send(Event::Quit);
     shell.shutdown().await;
     assert_eq!(common::still_alive_after_wait(&second), [0i32; 0]);
