@@ -7,7 +7,7 @@
 //! where a pasted line ends in a newline that is delivered as keys.
 //!
 //! - **On the loop thread** the panic ends auspex. The hook gives the terminal back (bracketed
-//!   paste off, raw mode off, the main screen), lets the hook under it ([`print`], which `main`
+//!   paste off, raw mode off, the main screen), lets the hook under it ([`print()`], which `main`
 //!   sets) print the message, and runs the cordon last resort ([`crate::cordon::Cordons::last_resort`]): every node cordoned for an
 //!   update that has not started is uncordoned, within a bound, and the ones that are not are
 //!   named with the command that gives them back.
