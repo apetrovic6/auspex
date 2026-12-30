@@ -52,7 +52,7 @@ pub trait Terminal: Send + Sync + 'static {
     /// Raw mode off, the alternate screen left (what `ratatui::restore` does).
     fn restore(&self);
     /// Bracketed paste and focus reporting off.
-    fn paste_off(&self);
+    fn paste_and_focus_off(&self);
     /// One line from the hook (the last resort's report, a task panic that came first): stderr.
     fn say(&self, line: &str) {
         say(line);
@@ -68,7 +68,7 @@ impl Terminal for Real {
         ratatui::restore();
     }
 
-    fn paste_off(&self) {
+    fn paste_and_focus_off(&self) {
         let _ = crossterm::execute!(
             std::io::stdout(),
             crossterm::event::DisableBracketedPaste,
@@ -190,7 +190,7 @@ impl Hooks {
             !self.lent.load(Ordering::SeqCst) && !self.done.load(Ordering::SeqCst);
         if std::thread::current().id() == self.loop_thread {
             if terminal_is_ours {
-                self.terminal.paste_off();
+                self.terminal.paste_and_focus_off();
                 self.terminal.restore();
             }
             previous(info);

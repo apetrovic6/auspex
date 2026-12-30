@@ -345,15 +345,19 @@ async fn the_desktop_follows_the_focus() {
 #[tokio::test]
 async fn a_missing_notify_send_is_said_once() {
     let dir = common::tempdir();
-    let (n, log) = notifier("", &dir.path().join("nothing"));
+    let program = dir.path().join("nothing");
+    let (n, log) = notifier("", &program);
     for _ in 0..3 {
         n.tell(&ended(Action::Update, "terra"), &log);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Waits for the send; the next one is still taken.
+        n.drain().await;
     }
-    n.drain().await;
     assert_eq!(
         log.lines(),
-        ["no desktop notifications: notify-send is not installed"]
+        [format!(
+            "no desktop notifications: {} is not installed",
+            program.display()
+        )]
     );
 }
 
@@ -457,9 +461,8 @@ async fn a_failing_notify_send_is_said_once_until_it_works_again() {
             std::fs::write(&broken, "").unwrap();
         }
         n.tell(&ended(Action::Update, "terra"), &log);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        n.drain().await;
     }
-    n.drain().await;
     assert_eq!(log.lines().len(), 2, "{:?}", log.lines());
 }
 
@@ -540,8 +543,10 @@ async fn a_failing_notify_send_says_why_without_the_title_or_the_text() {
     n.drain().await;
     let lines = log.lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
-    let line = &lines[0];
-    assert!(line.contains("exit status: 1: bad arguments:"), "{line}");
+    // It is named as configured; what it said follows.
+    let named = format!("notification not sent: {}: ", program.display());
+    let line = lines[0].strip_prefix(&named).expect(&lines[0]);
+    assert!(line.starts_with("exit status: 1: bad arguments:"), "{line}");
     for kept_out in ["terra", "update of", "auspex", "first", "\u{1b}"] {
         assert!(!line.contains(kept_out), "{kept_out:?} in {line}");
     }

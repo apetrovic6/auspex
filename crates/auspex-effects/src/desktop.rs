@@ -36,7 +36,7 @@ fn escaped(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The last line `notify-send` wrote to stderr, without the title and the body should it quote
+/// The last line the program wrote to stderr, without the title and the body should it quote
 /// them: the line goes to the log.
 fn said(stderr: &[u8], title: &str, body: &str) -> Option<String> {
     let mut line = last_line(&lossy(stderr))?;
@@ -60,11 +60,14 @@ pub async fn notify(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Result<(), Failure>, Cancelled> {
+    // What failures call it: what was configured, which need not be `notify-send`.
+    let name = program.to_string_lossy();
+    let failure = |why: String| Failure::Failed(capped(&format!("{name}: {why}")));
     let failed = |e: &io::Error| {
         Ok(Err(if e.kind() == io::ErrorKind::NotFound {
             Failure::Missing
         } else {
-            Failure::Failed(format!("notify-send: {e}"))
+            failure(e.to_string())
         }))
     };
     let mut cmd = match process::command(program) {
@@ -94,14 +97,12 @@ pub async fn notify(
         Ok(ran) => match ran.end {
             End::Exited(status) if status.success() => Ok(()),
             End::Cancelled => return Err(Cancelled),
-            End::TimedOut => Err(Failure::Failed("notify-send: did not finish".to_owned())),
-            End::Overflow => Err(Failure::Failed("notify-send: printed too much".to_owned())),
-            End::Exited(status) => {
-                Err(Failure::Failed(said(&ran.stderr, title, body).map_or_else(
-                    || format!("notify-send: {status}"),
-                    |line| capped(&format!("notify-send: {status}: {line}")),
-                )))
-            }
+            End::TimedOut => Err(failure("did not finish".to_owned())),
+            End::Overflow => Err(failure("printed too much".to_owned())),
+            End::Exited(status) => Err(failure(
+                said(&ran.stderr, title, body)
+                    .map_or_else(|| status.to_string(), |line| format!("{status}: {line}")),
+            )),
         },
     })
 }

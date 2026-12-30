@@ -2316,7 +2316,7 @@ fn a_machine_of_a_roll_is_not_reported_lost_by_the_refresh_it_started_in() {
     for m in ALL {
         s.probe(m, observed(&old(m), ""));
     }
-    let mut alerts = s.alerts.remove(0);
+    let mut alerts = s.take_alerts();
     s.resolve(&mut alerts, Ok(Vec::new()));
     assert!(s.view().refresh.settled, "seen up once");
     s.send(Event::ToggleAct);
@@ -2324,6 +2324,7 @@ fn a_machine_of_a_roll_is_not_reported_lost_by_the_refresh_it_started_in() {
 
     // A new refresh, everything answered but the alerts: not settled when `U` is pressed.
     s.send(Event::Refresh);
+    s.drop_cancelled();
     let mut list = s.take_inventory();
     s.resolve(&mut list, Ok(inventory(FLEET)));
     let mut eval = s.take_eval();
@@ -2344,7 +2345,7 @@ fn a_machine_of_a_roll_is_not_reported_lost_by_the_refresh_it_started_in() {
     let mut eval = s.take_eval();
     s.eval_item(&mut eval, "luna", evaluated("luna", &new("luna")));
     s.resolve(&mut eval, EvalAnswer::Finished { error: None });
-    let mut alerts = s.alerts.remove(0);
+    let mut alerts = s.take_alerts();
     s.resolve(&mut alerts, Ok(Vec::new()));
     assert!(s.view().refresh.settled);
     let unreachable_message = |m: &Message| matches!(m, Message::Unreachable { .. });
@@ -2392,4 +2393,45 @@ fn a_roll_takes_clan_from_the_vars_tab() {
     assert_eq!(state, Some(auspex_core::VarsState::Busy));
     s.send(Event::Vars);
     assert!(s.vars.is_empty());
+}
+
+/// A machine the roll skipped goes down while the roll runs: nothing sees it then (a refresh is
+/// refused, and it gets no turn), and the next refresh tells it.
+#[test]
+fn a_skipped_machine_that_goes_down_during_a_roll_is_reported_lost_at_the_next_refresh() {
+    let mut s = settled(config_with(k8s(), 2));
+    start(&mut s, healthy_cluster());
+    pass_checks(&mut s, "luna");
+    let mut a = take_action(&mut s, "luna");
+    s.resolve(&mut a, ended(ActionResult::Failed));
+    assert!(matches!(state(&s, "mars"), RollState::Skipped(_)));
+    finish_machine(&mut s, "alfrost");
+    finish_machine(&mut s, "cerberus");
+    assert_eq!(s.view().roll.expect("a roll").status, RollStatus::Ended);
+    s.notifications.clear();
+
+    s.send(Event::Refresh);
+    s.drop_cancelled();
+    let mut list = s.take_inventory();
+    s.resolve(&mut list, Ok(inventory(FLEET)));
+    let mut eval = s.take_eval();
+    for m in ALL {
+        s.eval_item(&mut eval, m, evaluated(m, &new(m)));
+    }
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    for m in ALL {
+        let outcome = if m == "mars" {
+            unreachable("no route to host")
+        } else {
+            observed(&old(m), "")
+        };
+        s.probe(m, outcome);
+    }
+    assert!(s.view().refresh.settled);
+    assert_eq!(
+        told(&s),
+        [Message::Unreachable {
+            machines: vec!["mars".to_owned()]
+        }]
+    );
 }

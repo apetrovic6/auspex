@@ -103,6 +103,9 @@ let
   # `https` without credentials, whitespace or a character a host cannot hold; what only the
   # parser can see (a port out of range, an unmatched bracket) is refused by auspex at start.
   httpsUrl = types.strMatching "https://[^@/?#<>^|%\\[:space:][:cntrl:]]+([/?#][^[:space:][:cntrl:]]*)?";
+  # `ntfy.url` as auspex takes it: http or https, no credentials, nothing after the host but `/`.
+  # A query or a fragment, which auspex would drop, is refused here too.
+  ntfyServerUrl = "https?://([^@/?#<>^|%\\[:space:][:cntrl:]]+|\\[[0-9A-Fa-f:.]+](:[0-9]+)?)/?";
   # Where a token may be sent: https, with a host as `httpsUrl` takes one (no credentials, nothing
   # after it but `/`), or this machine. The loopback half is stricter than auspex, which also takes
   # other spellings of a loopback address.
@@ -299,6 +302,10 @@ in
           {
             assertion = (pruned.ntfy or { }) ? url == (pruned.ntfy or { }) ? topic;
             message = "programs.auspex.settings.ntfy.url and ntfy.topic must be set together or not at all: auspex refuses the file.";
+          }
+          {
+            assertion = !((pruned.ntfy or { }) ? url) || builtins.match ntfyServerUrl pruned.ntfy.url != null;
+            message = "programs.auspex.settings.ntfy.url must be the server's address, http or https, with no credentials and nothing after the host (the topic goes in ntfy.topic): auspex refuses the file.";
           }
           {
             assertion = !hasNtfyTokenFile || !lib.hasPrefix "${builtins.storeDir}/" ntfyTokenFilePath;
