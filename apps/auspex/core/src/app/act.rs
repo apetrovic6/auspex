@@ -134,6 +134,8 @@ pub(super) enum Confirm {
     UpdateAll(Box<Planned>),
     /// Quit while an action runs.
     Quit,
+    /// The preview of what the update of `machine` to `path` would restart.
+    Preview { machine: String, path: StorePath },
 }
 
 /// A typed confirmation in progress.
@@ -233,6 +235,7 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
             (ConfirmKind::CheckingCluster, Vec::new(), Vec::new(), None)
         }
         Confirm::UpdateAll(_) => (ConfirmKind::UpdateAll, Vec::new(), Vec::new(), None),
+        Confirm::Preview { .. } => (ConfirmKind::Preview, Vec::new(), Vec::new(), None),
         Confirm::Reboot {
             machine,
             review,
@@ -308,6 +311,7 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
         typed,
         lines: match confirm {
             Confirm::UpdateAll(planned) => planned.lines(),
+            Confirm::Preview { machine, .. } => super::preview::explanation(machine),
             // The commit (and the digest of the changes) the update is held to at the `y`, so a
             // refusal that names commits is checkable against what was shown.
             Confirm::Update { answer, review, .. } if review.refusals.is_empty() => {
@@ -383,6 +387,9 @@ fn question(model: &Model, confirm: &Confirm) -> String {
                 if n == 1 { "" } else { "s" }
             )
         }
+        Confirm::Preview { machine, .. } => {
+            format!("preview what the update of {machine} would restart? y/N")
+        }
         Confirm::Quit => {
             if let Some(roll) = model.roll.as_ref().filter(|r| r.active()) {
                 return roll::quit_question(roll);
@@ -401,6 +408,9 @@ fn question(model: &Model, confirm: &Confirm) -> String {
                 }
                 Some(ActionKind::Reboot) => {
                     " (a reboot already asked for goes ahead; only the waiting stops)"
+                }
+                Some(ActionKind::Preview) => {
+                    " (a dry run already started on the machine ends by itself)"
                 }
                 Some(ActionKind::Build) | None => "",
             };
@@ -458,6 +468,7 @@ pub(super) fn request(model: &mut Model, kind: ActionKind) -> Command<Effect, Ev
     if let Some(wait) = &model.lock_wait {
         let what = match wait {
             roll::LockWait::Reboot { .. } => "a reboot",
+            roll::LockWait::Preview { .. } => "a preview",
             _ => "an update",
         };
         return model.notice(format!("{what} is starting: ask again in a moment"));
@@ -1027,6 +1038,9 @@ pub(super) fn action_request(
         build_host: row.machine.build_host.clone(),
         target: row.target.as_ref().ok().map(|t| t.target.to_string()),
         log,
+        preview: (kind == ActionKind::Preview)
+            .then(|| super::preview::system(model, machine))
+            .flatten(),
     })
 }
 
@@ -1043,6 +1057,21 @@ pub(super) fn launch_locked(
     lock: RequestId,
 ) -> Command<Effect, Event> {
     launch_with(model, ActionKind::Update, machine, Some(lock))
+}
+
+/// The preview's lock is held: decided once more, and started.
+pub(super) fn preview_locked(
+    model: &mut Model,
+    machine: String,
+    path: StorePath,
+    lock: RequestId,
+) -> Command<Effect, Event> {
+    if let Err(why) = super::preview::still(model, &machine, &path) {
+        let unlock = Command::notify_shell(FleetUnlockRequest { id: lock }).into();
+        return Command::all([unlock, model.notice(why)]);
+    }
+    super::preview::started(model, machine.clone(), path);
+    launch_with(model, ActionKind::Preview, machine, Some(lock))
 }
 
 fn launch_with(
@@ -1370,6 +1399,7 @@ pub(super) fn answer(model: &mut Model, yes: bool) -> Command<Effect, Event> {
         ),
         Confirm::Unfreeze { machine } => super::freeze::unfreeze_confirmed(model, machine),
         Confirm::UpdateAll(planned) => roll::confirmed(model, &planned),
+        Confirm::Preview { machine, path } => super::preview::confirmed(model, machine, path),
         Confirm::Quit => stop_and_quit(model),
     }
 }
@@ -1573,6 +1603,7 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
         ActionResult::Refused | ActionResult::Cancelled => None,
     };
     let (confirmed, before) = (action.confirmed.take(), action.before.take());
+    let end_of_preview = end.clone();
     action.phase = Phase::Ended(end);
     let mut commands: Vec<Command<Effect, Event>> = lock
         .map(|id| Command::notify_shell(FleetUnlockRequest { id }).into())
@@ -1585,8 +1616,12 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
         return Command::all(commands);
     }
     commands.extend(super::notify::ended(kind, &machine, result, id));
-    // A build changes nothing on the machine; an update or a reboot may have, however it ended.
-    if kind != ActionKind::Build {
+    if kind == ActionKind::Preview {
+        super::preview::ended(model, &machine, &end_of_preview);
+    }
+    // A build or a preview changes nothing that is read of the machine; an update or a reboot
+    // may have, however it ended.
+    if matches!(kind, ActionKind::Update | ActionKind::Reboot) {
         commands.extend(refresh_machine(model, &machine));
     }
     // After the refresh, which forgets an earlier one: its probe says what this made.
@@ -1702,6 +1737,8 @@ pub(super) fn event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         Event::ToggleAct => toggle_act(model),
         Event::UpdateSelected => request(model, ActionKind::Update),
         Event::RebootSelected => request(model, ActionKind::Reboot),
+        Event::PreviewAsked => super::preview::asked(model),
+        Event::PreviewClosed => super::preview::close(model),
         Event::UpdateAll => roll::request(model),
         Event::KubeAnswered { id, answer } => {
             roll::kube_answered(model, id, &answer).unwrap_or_else(Command::done)

@@ -652,16 +652,21 @@ pub enum ActionKind {
     Build,
     /// `systemctl reboot` on the machine, over ssh, and a wait for it to come back.
     Reboot,
+    /// The preview of what an update would restart: build here, copy to the machine, and run
+    /// the new system's `switch-to-configuration dry-activate` there as root. Switches nothing.
+    Preview,
 }
 
 impl ActionKind {
-    /// The word for the status bar and the confirmation: `update`, `build`, `reboot`.
+    /// The word for the status bar and the confirmation: `update`, `build`, `reboot`,
+    /// `preview`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Update => "update",
             Self::Build => "build",
             Self::Reboot => "reboot",
+            Self::Preview => "preview",
         }
     }
 }
@@ -716,6 +721,9 @@ pub struct ActionRequest {
     pub wait_seconds: u64,
     /// A reboot: how often that wait tries, in seconds (`update.poll_interval`).
     pub poll_seconds: u64,
+    /// A preview: the pending system the operator was shown, the only one that is built,
+    /// copied and tried. `None` for the others.
+    pub preview: Option<StorePath>,
 }
 
 impl ActionRequest {
@@ -733,6 +741,12 @@ impl ActionRequest {
             ActionKind::Reboot => {
                 return format!(
                     "rebooting {} over ssh: nothing is drained or cordoned",
+                    sanitize_line(&self.machine)
+                );
+            }
+            ActionKind::Preview => {
+                return format!(
+                    "preview of {}: built here, copied there, dry run as root; nothing is switched",
                     sanitize_line(&self.machine)
                 );
             }
@@ -797,6 +811,9 @@ pub struct ActionEnd {
     /// Plain words about a deploy that failed at ssh, and the fix
     /// ([`auspex_domain::act::explain_ssh_failure`]).
     pub explanation: Option<String>,
+    /// A preview that succeeded: the lines the dry run printed, sanitised, which the core reads
+    /// with [`auspex_domain::restarts::parse`].
+    pub preview: Option<Vec<String>>,
 }
 
 impl Operation for ActionRequest {

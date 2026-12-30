@@ -4,7 +4,7 @@
 │k up       up (count: 5k)               v             vars tab                │
 │ctrl-d     half a page down             i             config tree (p: origin) │
 │ctrl-u     half a page up               A             toggle act mode         │
-│gg home    first row (5gg: row 5)       u             update (act mode)       │
+│gg home    first row (5gg: row 5)       u             update; Tab: restarts   │
 │G end      last row (5G: row 5)         U             update all (act mode)   │
 │/          search names                 b             build it here           │
 │n          next match                   s             ssh to it (act mode)    │

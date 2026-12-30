@@ -15,8 +15,8 @@
 │> cypramund▏                          │
 │that is not cypramundi                │
 │                                      │
-│Enter confirms the exact name; Esc    │
-│cancels                               │
+│Enter confirms the name; Tab          │
+│previews; Esc cancels                 │
 └──────────────────────────────────────┘
 │                                      │
 └──────────────────────────────────────┘

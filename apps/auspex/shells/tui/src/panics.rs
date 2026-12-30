@@ -456,6 +456,7 @@ impl Internal for auspex_core::ActionEnd {
             exit_code: None,
             summary: vec![internal_error(why)],
             explanation: None,
+            preview: None,
         }
     }
 }

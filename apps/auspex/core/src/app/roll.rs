@@ -927,6 +927,12 @@ pub(super) enum LockWait {
     },
     /// A reboot of this machine, confirmed.
     Reboot { id: RequestId, machine: String },
+    /// A preview of this pending system of this machine, confirmed.
+    Preview {
+        id: RequestId,
+        machine: String,
+        path: StorePath,
+    },
     /// The lock for a `u` is held and the repository is being read once more: `id` is that
     /// request, `lock` the lock's. The update starts only if the tree is still as the dialog
     /// showed it.
@@ -948,6 +954,7 @@ impl LockWait {
         match self {
             Self::Update { id, .. }
             | Self::Reboot { id, .. }
+            | Self::Preview { id, .. }
             | Self::UpdateTree { id, .. }
             | Self::Roll { id, .. } => *id,
         }
@@ -982,6 +989,19 @@ pub(super) fn lock_for_reboot(model: &mut Model, machine: String) -> Command<Eff
     Command::all([lock_command(id, what), render()])
 }
 
+/// A preview was confirmed: take the fleet's lock, so that no other auspex updates the machine
+/// while its dry run holds the switch lock there.
+pub(super) fn lock_for_preview(
+    model: &mut Model,
+    machine: String,
+    path: StorePath,
+) -> Command<Effect, Event> {
+    let id = model.fresh_id();
+    let what = format!("preview {machine}");
+    model.lock_wait = Some(LockWait::Preview { id, machine, path });
+    Command::all([lock_command(id, what), render()])
+}
+
 /// The shell's answer about the lock.
 pub(super) fn lock_answered(
     model: &mut Model,
@@ -994,6 +1014,7 @@ pub(super) fn lock_answered(
     if let Err(why) = answer {
         let doing = match wait {
             LockWait::Reboot { .. } => "rebooting",
+            LockWait::Preview { .. } => "previewing",
             _ => "updating",
         };
         return model.notice(format!("not {doing}: {why}"));
@@ -1038,6 +1059,9 @@ pub(super) fn lock_answered(
             ])
         }
         LockWait::Reboot { machine, .. } => super::act::reboot_locked(model, machine, id),
+        LockWait::Preview { machine, path, .. } => {
+            super::act::preview_locked(model, machine, path, id)
+        }
         // Not the lock's answer: that is a tree look, which has its own.
         LockWait::UpdateTree { .. } => Command::done(),
         LockWait::Roll { planned, .. } => start(model, &planned, id),

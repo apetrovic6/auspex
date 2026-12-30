@@ -132,6 +132,7 @@ pub mod closure;
 pub mod deploylog;
 pub mod desktop;
 pub mod dns;
+pub mod dryrun;
 pub mod files;
 pub mod fleetlock;
 pub mod forge;

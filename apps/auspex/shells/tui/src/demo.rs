@@ -232,6 +232,17 @@ fn access_config(port: u16, name_server: &str) -> Result<AccessConfig, String> {
     parse_config(&serde_json::Value::Object(all).to_string())
 }
 
+const DEMO_DRY_RUN: &[&str] = &[
+    "would stop the following units: docker.service, docker.socket, logrotate.timer",
+    "would NOT stop the following changed units: getty@tty1.service",
+    "would activate the configuration...",
+    "updating users...",
+    "would restart systemd",
+    "would reload the following units: dbus.service, firewall.service",
+    "would restart the following units: nix-daemon.service, sshd.service, tailscaled.service",
+    "would start the following units: docker.socket, logrotate.timer",
+];
+
 const INVENTORY: &str = r#"{
   "alfrost":    {"deploy": {"targetHost": "root@203.0.113.7"}, "tags": ["base", "server"]},
   "callisto":   {"deploy": {"targetHost": "root@192.168.1.31", "buildHost": "localhost"}, "tags": ["base"]},
@@ -993,6 +1004,31 @@ impl Demo {
         RebootEnd::Rebooted
     }
 
+    /// A preview: the lines a dry run would print, touching nothing.
+    pub(crate) async fn dry_run(
+        &self,
+        op: &auspex_core::effects::ActionRequest,
+        cancel: &CancellationToken,
+        sink: &(dyn Fn(Stream, &str) + Sync),
+    ) -> Result<Result<Vec<String>, String>, Cancelled> {
+        sink(
+            Stream::Note,
+            &format!(
+                "demo: nothing is run; the preview of {} is scripted",
+                op.machine
+            ),
+        );
+        after(900, cancel).await?;
+        if script(&op.machine).is_some_and(|s| matches!(s.probe, Probe::Unreachable(_))) {
+            return Ok(Err("the machine cannot be reached".to_owned()));
+        }
+        let lines: Vec<String> = DEMO_DRY_RUN.iter().map(|l| (*l).to_owned()).collect();
+        for line in &lines {
+            sink(Stream::Stdout, line);
+        }
+        Ok(Ok(lines))
+    }
+
     /// `Effect::RunAction`: a few scripted lines and a result, touching nothing. An update of
     /// the unreachable host fails at ssh, so the explanation can be seen.
     pub(crate) async fn run_action(
@@ -1018,9 +1054,9 @@ impl Demo {
                 .run_action(op, cancel, sink, &starting_then_panic)
                 .await;
         }
-        // [`Self::reboot`] is the reboot's.
-        if op.kind == ActionKind::Reboot {
-            return Ok(Err("refused: a reboot is not run this way".to_owned()));
+        // [`Self::reboot`] is the reboot's, [`Self::dry_run`] the preview's.
+        if matches!(op.kind, ActionKind::Reboot | ActionKind::Preview) {
+            return Ok(Err("refused: not run this way".to_owned()));
         }
         if op.kind == ActionKind::Update {
             starting();
@@ -1036,7 +1072,7 @@ impl Demo {
             ),
         );
         let steps: &[(Stream, &str)] = match op.kind {
-            ActionKind::Reboot => &[],
+            ActionKind::Reboot | ActionKind::Preview => &[],
             ActionKind::Build => &[
                 (Stream::Stderr, "these 3 derivations will be built:"),
                 (Stream::Stdout, "building the system configuration..."),

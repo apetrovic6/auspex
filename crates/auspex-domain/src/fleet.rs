@@ -840,6 +840,9 @@ pub enum SshOperation {
     /// that is not a machine-run probe, so it has none of the probe's guards (see
     /// [`ssh_args`]).
     Interactive,
+    /// The options alone, for a program that starts its own ssh (`nix copy`, through
+    /// `NIX_SSHOPTS`): the probe's guards, no control master, and no destination.
+    Copy,
 }
 
 /// What [`ssh_args`] needs besides the target: the effects layer's settings.
@@ -950,10 +953,20 @@ pub fn ssh_args(target: &Target, options: &SshOptions<'_>) -> Result<Vec<String>
         "-o".to_owned(),
         format!("ControlPersist={}s", options.control_persist),
     ];
+    if options.operation == SshOperation::Copy {
+        // nix finds out that ssh connected by a `LocalCommand`, which a connection through
+        // an existing master never runs: it opens its own.
+        args.truncate(args.len() - 6);
+        args.remove(0);
+        args.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(str::to_owned));
+    }
     match options.operation {
         SshOperation::Check => args.extend(["-O".to_owned(), "check".to_owned()]),
         SshOperation::Exit => args.extend(["-O".to_owned(), "exit".to_owned()]),
-        SshOperation::Probe | SshOperation::Connect | SshOperation::Interactive => {}
+        SshOperation::Probe
+        | SshOperation::Connect
+        | SshOperation::Interactive
+        | SshOperation::Copy => {}
     }
     for (k, v) in &target.options {
         args.push("-o".to_owned());
@@ -962,6 +975,9 @@ pub fn ssh_args(target: &Target, options: &SshOptions<'_>) -> Result<Vec<String>
     if let Some(p) = target.port {
         args.push("-p".to_owned());
         args.push(p.to_string());
+    }
+    if options.operation == SshOperation::Copy {
+        return Ok(args);
     }
     args.push("--".to_owned());
     args.push(target.destination());

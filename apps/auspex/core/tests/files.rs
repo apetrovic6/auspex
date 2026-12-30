@@ -332,6 +332,7 @@ fn nothing_is_listed_beside_a_running_update_and_its_machine_is_counted_again() 
             exit_code: Some(0),
             summary: Vec::new(),
             explanation: None,
+            preview: None,
         },
     );
     assert_eq!(

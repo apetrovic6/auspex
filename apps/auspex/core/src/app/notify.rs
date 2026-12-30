@@ -50,8 +50,10 @@ pub(super) fn ended(
         ActionResult::TimedOut => Outcome::TimedOut,
         ActionResult::Cancelled | ActionResult::Refused => return None,
     };
-    // Exhaustive: a new kind of action has to decide what it is called here.
+    // Exhaustive: a new kind of action has to decide what it is called here. A preview is
+    // waited for by whoever asked, and changed nothing: it is not told about.
     let action = match kind {
+        ActionKind::Preview => return None,
         ActionKind::Update => Told::Update,
         ActionKind::Build => Told::Build,
         ActionKind::Reboot => Told::Reboot,
@@ -86,7 +88,7 @@ pub(super) fn after(model: &mut Model) -> Option<Command<Effect, Event>> {
             a.active()
                 && match a.kind {
                     ActionKind::Update | ActionKind::Reboot => true,
-                    ActionKind::Build => false,
+                    ActionKind::Build | ActionKind::Preview => false,
                 }
         })
         .map(|a| a.machine.clone());

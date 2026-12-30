@@ -1,0 +1,24 @@
+┌ machines (18) ───────────────────────────────────────────────────────────────┐
+│ ✓    alfrost                         in sync                                 │
+│ ✓    callisto                        in sync                                 │
+│ ✓⚠   cerberus                        in sync                                 │
+│ ↑    cypramundi                      update pending                          │
+│┌ confirm ───────────────────────────────────────────────────────────────────┐│
+││it builds the pending system here, copies it to luna, and runs that         ││
+││  system's switch-to-configuration dry-activate there as root.              ││
+││nothing is switched; no profile and no boot entry changes. The dry run      ││
+││  does run the activation snippets that say they support it.                ││
+││stopping it leaves what was copied; a dry run already started may go on     ││
+││  for up to 120 s.                                                          ││
+││                                                                            ││
+││preview what the update of luna would restart? y/N                          ││
+││                                                                            ││
+││y confirms; any other key cancels                                           ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+│ ✗    triton                          unreachable                             │
+│ !    vulcan                          eval error                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+fleet demo:omnissiah
+ACT │ settled │ 0 pending │ prom: ok │ alerts: ok                         ? help

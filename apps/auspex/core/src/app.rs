@@ -65,6 +65,7 @@ mod history;
 mod inspect;
 mod journal;
 mod notify;
+mod preview;
 mod roll;
 mod vars;
 
@@ -183,6 +184,11 @@ pub enum Event {
     AccessViewOpened,
     /// The diff view was closed.
     AccessViewClosed,
+    /// Tab in the update dialog: what would the update restart? Shows the preview there is,
+    /// or asks whether to make one.
+    PreviewAsked,
+    /// The preview was closed.
+    PreviewClosed,
     /// The shell's preview query `id` now holds a preview slot, so its `timeouts.diff` clock
     /// has started. A query that never gets here before [`Event::PreviewDeadlinePassed`] is
     /// failed as having had no slot, not as having timed out. Ignored when stale.
@@ -765,6 +771,7 @@ pub struct Model {
     watch: notify::State,
     /// The option diff: what was asked and what is kept of it (`app/access.rs`).
     access: access::Store,
+    preview: Option<preview::Preview>,
 }
 
 impl Model {
@@ -966,6 +973,7 @@ impl App for Auspex {
         // whoever holds `clan`; those cancels go out ahead of what the event asked for.
         let mut commands = access::reap(model);
         commands.extend(vars::yield_clan(model));
+        preview::reap(model);
         // Whether to ask for, or give up, a count of the commits touching a machine's files.
         let mut later = files::schedule(model);
         // And any event may be the one that settles the refresh.
@@ -1094,6 +1102,7 @@ impl App for Auspex {
             vars: vars::view(model),
             inspector: inspect::view(model),
             access: access::view(model),
+            preview: preview::view(model),
             quit: model.view.quit,
             mode,
             action,
@@ -1235,6 +1244,8 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
         | Event::ToggleAct
         | Event::UpdateSelected
         | Event::RebootSelected
+        | Event::PreviewAsked
+        | Event::PreviewClosed
         | Event::UpdateAll
         | Event::KubeAnswered { .. }
         | Event::AwaitAnswered { .. }
@@ -2311,6 +2322,8 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::AccessAnswered { .. }
         | Event::AccessViewOpened
         | Event::AccessViewClosed
+        | Event::PreviewAsked
+        | Event::PreviewClosed
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll

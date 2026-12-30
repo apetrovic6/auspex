@@ -211,6 +211,7 @@ fn ended(result: ActionResult) -> ActionEnd {
         },
         summary: vec!["the last line".to_owned()],
         explanation: None,
+        preview: None,
     }
 }
 

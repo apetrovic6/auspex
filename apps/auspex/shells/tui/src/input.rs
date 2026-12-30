@@ -94,6 +94,9 @@ pub struct Input {
     /// The first visible line of the history view (`H`). Whether it is open is the core's
     /// ([`Screen::history`]); the drawing clamps it, as it does the other scrolls.
     pub history_scroll: usize,
+    /// The first visible row of the restart preview, set and clamped as [`Self::history_scroll`]
+    /// is.
+    pub preview_scroll: usize,
     /// Where the history view's second section starts, as the last frame drew it.
     pub history_jump: usize,
     /// The vars tab's first visible row, set and clamped as [`Self::diff_scroll`] is. Whether
@@ -128,6 +131,8 @@ pub struct Screen {
     pub inspector: bool,
     /// Its panel saying where a value was set is open.
     pub panel: bool,
+    /// The core's restart preview is open, over everything else: it takes every key.
+    pub preview: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -155,6 +160,7 @@ impl Screen {
             vars: view.vars.is_some(),
             inspector: view.inspector.is_some(),
             panel: view.inspector.as_ref().is_some_and(|i| i.panel.is_some()),
+            preview: view.preview.is_some(),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -196,21 +202,13 @@ impl Input {
         // asks, the second stops the action and quits, and a third (the core's `Quit` while
         // it is stopping) forces.
         if let Some(kind) = screen.confirm {
-            self.count = None;
-            self.pending.clear();
-            self.inspector.forget_pending();
-            self.prompt = None;
-            // A typed confirmation takes text, so its keys are not "y or anything": every
-            // character goes to the core, which keeps only what a machine name can contain,
-            // and only Enter with the exact name confirms.
-            if matches!(kind, ConfirmKind::UpdateTyped | ConfirmKind::RebootTyped) {
-                return typed_confirmation_key(key);
-            }
-            let yes = matches!(key.text(), Some('y' | 'Y'))
-                || (kind == ConfirmKind::Quit && key == Key::ctrl('c'));
-            return vec![Event::ConfirmAnswer(yes)];
+            return self.confirm_key(kind, key);
         }
-        if screen.inspector {
+        if screen.preview {
+            // It can open by itself, over a half-typed prompt.
+            self.prompt = None;
+        }
+        if screen.inspector && !screen.preview {
             self.inspector.panel = screen.panel;
             return self.inspector_key(key, keymap);
         }
@@ -219,6 +217,9 @@ impl Input {
         }
         let esc = key == Key::plain(KeyCode::Esc);
         if esc {
+            if screen.preview {
+                return vec![Event::PreviewClosed];
+            }
             if screen.help_open {
                 return vec![Event::CloseHelp];
             }
@@ -285,17 +286,42 @@ impl Input {
             || self.runners_open
             || screen.journal.is_some()
             || screen.history
-            || screen.vars)
+            || screen.vars
+            || screen.preview)
             && action == Action::Quit
             && key.ctrl
         {
             return vec![Event::Quit];
         }
-        if screen.help_open && !matches!(action, Action::Help | Action::Quit) {
+        if screen.help_open && !screen.preview && !matches!(action, Action::Help | Action::Quit) {
             // The overlay covers the list; keys that move it would act unseen.
             return Vec::new();
         }
         self.action(action, count, screen, keymap, current_query)
+    }
+
+    /// A key while a question is open: every one answers it, but Tab in an update's.
+    fn confirm_key(&mut self, kind: ConfirmKind, key: Key) -> Vec<Event> {
+        self.count = None;
+        self.pending.clear();
+        self.inspector.forget_pending();
+        self.prompt = None;
+        // Not a character a name can have, so it is free in a typed confirmation too.
+        if matches!(kind, ConfirmKind::Update | ConfirmKind::UpdateTyped)
+            && key == Key::plain(KeyCode::Tab)
+        {
+            self.preview_scroll = 0;
+            return vec![Event::PreviewAsked];
+        }
+        // A typed confirmation takes text, so its keys are not "y or anything": every
+        // character goes to the core, which keeps only what a machine name can contain,
+        // and only Enter with the exact name confirms.
+        if matches!(kind, ConfirmKind::UpdateTyped | ConfirmKind::RebootTyped) {
+            return typed_confirmation_key(key);
+        }
+        let yes = matches!(key.text(), Some('y' | 'Y'))
+            || (kind == ConfirmKind::Quit && key == Key::ctrl('c'));
+        vec![Event::ConfirmAnswer(yes)]
     }
 
     /// A key while the inspector is open, which takes them all.
@@ -323,6 +349,9 @@ impl Input {
     ) -> Vec<Event> {
         let n = count.unwrap_or(1);
         let half = screen.page.max(1);
+        if screen.preview {
+            return self.preview_action(action, n, half);
+        }
         if let Some(from) = screen.journal {
             return self.journal_action(action, n, half, from == ReadFrom::Top);
         }
@@ -571,6 +600,25 @@ impl Input {
             | Action::Shell
             | Action::Reboot
             | Action::Freeze => {}
+        }
+        Vec::new()
+    }
+
+    /// What an action does while the restart preview is open: scroll it, close it, or go on to
+    /// the update it was for. Nothing else reaches what it covers.
+    fn preview_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
+        let step = n.saturating_mul(half / 2).max(1);
+        let scroll = &mut self.preview_scroll;
+        match action {
+            Action::Quit => return vec![Event::PreviewClosed],
+            Action::Update => return vec![Event::PreviewClosed, Event::UpdateSelected],
+            Action::Down => *scroll = scroll.saturating_add(n),
+            Action::Up => *scroll = scroll.saturating_sub(n),
+            Action::HalfPageDown => *scroll = scroll.saturating_add(step),
+            Action::HalfPageUp => *scroll = scroll.saturating_sub(step),
+            Action::Top => *scroll = 0,
+            Action::Bottom => *scroll = usize::MAX,
+            _ => {}
         }
         Vec::new()
     }

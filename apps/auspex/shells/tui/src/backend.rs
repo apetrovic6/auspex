@@ -31,6 +31,7 @@ use auspex_effects::access::{self, AccessAnswer, AccessParams};
 use auspex_effects::cache::{self, CacheParams, GitParams};
 use auspex_effects::clan::{self, ClanLine, ClanLocator, ClanRun, ResolveParams, RunParams};
 use auspex_effects::closure::{self, PendingParams};
+use auspex_effects::dryrun::{self, DryRunParams};
 use auspex_effects::files::{self, FilesParams, Session};
 use auspex_effects::forge::{self, Token};
 use auspex_effects::http::HttpClient;
@@ -511,6 +512,25 @@ impl Backend {
         match self {
             Self::Real(r) => r.reboot(op, cancel, say).await,
             Self::Demo(d) => d.reboot(op, cancel, say).await,
+        }
+    }
+
+    /// `Effect::RunAction` of a preview: build the pending system, copy it to the machine and
+    /// run its dry run there. Progress and output go to `sink`; the dry run's lines are the
+    /// answer, or why there is none.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired: every local child has been killed and reaped.
+    pub async fn dry_run(
+        &self,
+        op: &ActionRequest,
+        cancel: &CancellationToken,
+        sink: &(dyn Fn(Stream, &str) + Sync),
+    ) -> Result<Result<Vec<String>, String>, Cancelled> {
+        match self {
+            Self::Real(r) => r.dry_run(op, cancel, sink).await,
+            Self::Demo(d) => d.dry_run(op, cancel, sink).await,
         }
     }
 
@@ -1663,6 +1683,63 @@ impl Real {
         reboot::reboot(&target, &params, wait, cancel, say).await
     }
 
+    /// The preview of what an update would restart ([`dryrun::preview`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn dry_run(
+        &self,
+        op: &ActionRequest,
+        cancel: &CancellationToken,
+        sink: &(dyn Fn(Stream, &str) + Sync),
+    ) -> Result<Result<Vec<String>, String>, Cancelled> {
+        let target = match op.target.as_deref().map(Target::parse) {
+            Some(Ok(t)) => t,
+            Some(Err(e)) => return Ok(Err(format!("refused: {e}"))),
+            None => return Ok(Err("refused: no usable ssh target".to_owned())),
+        };
+        let Some(system) = &op.preview else {
+            return Ok(Err("refused: no system to preview".to_owned()));
+        };
+        let control_dir = match &self.control_dir {
+            Ok(d) => d,
+            Err(why) => return Ok(Err(format!("ssh cannot be used: {why}"))),
+        };
+        let flake = match FlakeRef::new(&op.flake) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(self.fleet_error(&op.flake, &e.0))),
+        };
+        let mut ssh = ProbeParams::new(control_dir);
+        ssh.ssh_program = &self.ssh;
+        ssh.connect_timeout = self.connect_timeout;
+        ssh.control_persist = self.control_persist;
+        ssh.approval_deadline = self.approval_deadline;
+        ssh.deadline = self.probe_deadline;
+        let local = clan::current_system();
+        let params = DryRunParams {
+            nix: &self.nix,
+            flake: &flake,
+            machine: &op.machine,
+            class: op.class,
+            system_type: op.system.as_deref(),
+            local_system: &local,
+            system,
+            target: &target,
+            ssh,
+            run: RunParams::new(),
+        };
+        dryrun::preview(&params, cancel, &|stream, text| {
+            let stream = match stream {
+                Some(clan::Stream::Stdout) => Stream::Stdout,
+                Some(clan::Stream::Stderr) => Stream::Stderr,
+                None => Stream::Note,
+            };
+            sink(stream, text);
+        })
+        .await
+    }
+
     /// `Update`: resolve the fleet's pinned `clan` (a build of `clan-cli` the first time, which
     /// can take minutes and is said in the output), then run it. `Build`: `nix build` here.
     ///
@@ -1724,6 +1801,10 @@ impl Real {
             // [`Self::reboot`]: a reboot has no program here to run.
             ActionKind::Reboot => {
                 return Ok(Err("refused: a reboot is not run this way".to_owned()));
+            }
+            // [`Self::dry_run`].
+            ActionKind::Preview => {
+                return Ok(Err("refused: a preview is not run this way".to_owned()));
             }
             ActionKind::Build => {
                 let local = clan::current_system();

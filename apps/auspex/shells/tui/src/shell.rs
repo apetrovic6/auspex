@@ -1390,7 +1390,8 @@ impl Shell {
         self.log_row(NewAction {
             kind: match op.kind {
                 ActionKind::Update => LoggedKind::Deploy,
-                ActionKind::Build => LoggedKind::Build,
+                // A preview is never logged (see `perform`).
+                ActionKind::Build | ActionKind::Preview => LoggedKind::Build,
                 ActionKind::Reboot => LoggedKind::Reboot,
             },
             machine: op.machine.clone(),
@@ -1716,7 +1717,7 @@ impl Shell {
         let shell = Arc::clone(self);
         self.tasks.spawn(async move {
             // What changes a machine can lift nothing a freeze holds: asked again, here.
-            let gate = if op.kind == ActionKind::Build {
+            let gate = if matches!(op.kind, ActionKind::Build | ActionKind::Preview) {
                 Ok(())
             } else {
                 // A panic reading the file is a refusal (nothing was done), not a lost answer.
@@ -1740,6 +1741,12 @@ impl Shell {
                 let logged = Some(shell.log_action(&op));
                 let ran = guarded(shell.reboot(&op, &token, key)).await;
                 (logged, ran.map(Did::Reboot))
+            } else if op.kind == ActionKind::Preview {
+                // Not in the action log: it changes nothing, and the log's schema lists its
+                // kinds, which an older auspex sharing the file reads.
+                let say = |stream, text: &str| shell.output.push_to(key, stream, text);
+                let ran = guarded(shell.backend.dry_run(&op, &token, &say)).await;
+                (None, ran.map(Did::Preview))
             } else {
                 // A machine of an update of all has its row open already when it was drained, and
                 // closes it when its run ends (with the wait, the uncordon); a lone `u` or `b` has
@@ -1775,6 +1782,7 @@ impl Shell {
                     action_end(&shell.output, key, &op, gate_refused, started, ran)
                 }
                 Ok(Did::Reboot(end)) => reboot_end(&shell.output, key, end),
+                Ok(Did::Preview(ran)) => preview_end(&shell.output, key, ran),
                 Err(why) => panicked_end(&shell.output, key, &op, gate_refused, started, &why),
             };
             if key.is_none() {
@@ -1846,6 +1854,35 @@ enum Did {
     /// A program that ran, or did not.
     Ran(Result<Result<ClanRun, String>, Cancelled>),
     Reboot(RebootEnd),
+    /// What the dry run printed, or why there is none.
+    Preview(Result<Result<Vec<String>, String>, Cancelled>),
+}
+
+/// How a preview ended. Why there is none is said in the Log tab and in the status bar.
+fn preview_end(
+    output: &Output,
+    key: Option<u64>,
+    ran: Result<Result<Vec<String>, String>, Cancelled>,
+) -> ActionEnd {
+    let (result, summary, preview) = match ran {
+        Ok(Ok(lines)) => (
+            ActionResult::Succeeded,
+            "the dry run is over".to_owned(),
+            Some(lines),
+        ),
+        Ok(Err(why)) => {
+            output.push_to(key, Stream::Note, &why);
+            (ActionResult::Failed, why, None)
+        }
+        Err(Cancelled) => (ActionResult::Cancelled, "cancelled".to_owned(), None),
+    };
+    ActionEnd {
+        result,
+        exit_code: None,
+        summary: vec![summary],
+        explanation: None,
+        preview,
+    }
 }
 
 /// How a reboot ended, in the words of the status bar, the Log tab and the action log.
@@ -1909,6 +1946,7 @@ fn reboot_end(output: &Output, key: Option<u64>, end: RebootEnd) -> ActionEnd {
         exit_code,
         summary: vec![why],
         explanation: None,
+        preview: None,
     }
 }
 
@@ -1941,6 +1979,7 @@ fn action_end(
                 exit_code: None,
                 summary: vec![reason],
                 explanation: None,
+                preview: None,
             }
         }
         // Stopped before `clan` was spawned (while the pinned one was being resolved), in a roll:
@@ -1954,6 +1993,7 @@ fn action_end(
                 exit_code: None,
                 summary: vec![reason],
                 explanation: None,
+                preview: None,
             }
         }
         Err(Cancelled) => ActionEnd {
@@ -1961,6 +2001,7 @@ fn action_end(
             exit_code: None,
             summary: summary(),
             explanation: None,
+            preview: None,
         },
         Ok(Err(reason)) => {
             output.push_to(key, Stream::Note, &reason);
@@ -1969,6 +2010,7 @@ fn action_end(
                 exit_code: None,
                 summary: vec![reason],
                 explanation: None,
+                preview: None,
             }
         }
         Ok(Ok(run)) => {
@@ -1997,6 +2039,7 @@ fn action_end(
                     .then(|| output.last_lines_of(key, EXPLAIN_LINES))
                     .and_then(|lines| auspex_domain::act::explain_ssh_failure(&lines))
                     .map(|e| e.line()),
+                preview: None,
             }
         }
     }
@@ -2577,6 +2620,7 @@ if [ ! -e '{first}' ]; then : > '{first}'; exec sleep 300; fi
             build_host: None,
             target: None,
             log,
+            preview: None,
         };
         let end = |kind, log: Option<RequestId>, started| {
             action_end(

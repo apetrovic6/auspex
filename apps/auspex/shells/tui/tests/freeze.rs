@@ -90,6 +90,7 @@ const SCREEN: Screen = Screen {
     vars: false,
     inspector: false,
     panel: false,
+    preview: false,
     page: 20,
     matches: 3,
     listing_for: None,
@@ -1439,6 +1440,7 @@ async fn the_shell_never_starts_clan_for_a_machine_frozen_in_the_file() {
         log: None,
         wait_seconds: 0,
         poll_seconds: 0,
+        preview: None,
     };
 
     // Control: nothing frozen, so it goes through.
