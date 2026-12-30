@@ -1166,16 +1166,24 @@ modules that take part: the fleet's own first, then those of lock file inputs, t
 nixpkgs' own modules, about 1,900 of them, are behind `a`. In a panel, `f` offers only the files of
 its definitions, and goes straight to the file when there is one. Modules without a file show as nix
 names them (`<unknown-file>`); a module written inside another carries that file's name and is
-counted as inline. A submodule's own modules are not in the list.
+counted as inline. A file imported with arguments (`(import ./x.nix "a")`) is not in the list: nix
+gives its options to the importing file. A submodule's own modules are not in the list either.
 
 Choosing a file lists every option path its `config` sets, one row each, with whether it **counts**
 or is **overridden**, and the priority in words. The walk stops at an option: `systemd.services` is
 one row, which names the entries the file gives there, and says single ones may be off or overridden.
 A row may also say `not set: its condition is false` (an `mkIf`), `an alias of …: look there`,
-`no option of this name`, `cannot be walked` or `not known`; a condition that throws shows nix's
+`no option of this name`, `taken by the freeform type`, `cannot be walked` or `not known`; a condition that throws shows nix's
 error on its row. A file that sets nothing (it only declares options or imports others) says so, and
 one that also declares options says that too. `imports` and `freeformType` are not options and are
-not rows; `_module.args` is one, marked as the module system's own. Values are not read for the list.
+not rows; `_module.args` is one, marked as the module system's own. An option that is hidden and
+has no description is often only an old name, and its row says so.
+
+Values are not read for the list, but a mark evaluates the conditions and the outermost form of
+every definition of that option. Where one of those reads the output of a derivation, **that starts
+a build**, with no key pressed for it: the rows near the cursor are marked on their own. The marks
+that take seconds (`assertions`, `warnings`, `system.systemBuilderCommands`, `system.build`) are
+asked only with the cursor on the row.
 
 Enter on a row goes to the option in the tree, `p` opens the panel over the list, `/` filters,
 `r` asks again, and Esc, `q`, left or `h` goes back one step (panel, a file's rows, the list, the

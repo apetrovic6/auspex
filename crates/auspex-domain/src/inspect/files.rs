@@ -16,6 +16,15 @@ use super::origin::{Field, Origin, Tone, priority_words, shown_file};
 use super::{Path, Segment, Value, secret_path, shown_name};
 use crate::text::sanitize_line;
 
+/// Whether nix takes seconds to say whether a definition of it counts.
+fn slow(path: &[String]) -> bool {
+    match path {
+        [a] => a == "assertions" || a == "warnings",
+        [a, b, ..] => a == "system" && (b == "systemBuilderCommands" || b == "build"),
+        [] => false,
+    }
+}
+
 /// Rows this far from the cursor get their mark, nearest first.
 const WINDOW: usize = 40;
 /// The priority from which nix has no definition at all.
@@ -50,8 +59,9 @@ pub struct Module {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct FileList {
     pub modules: Vec<Module>,
-    /// Where nixpkgs' own modules are; empty when not said.
+    /// Where nixpkgs' own modules are; empty when not said. On nix-darwin, nix-darwin's.
     pub nixpkgs: String,
+    pub darwin: bool,
     /// As [`Origin::roots`].
     pub roots: Vec<(String, String)>,
 }
@@ -62,6 +72,8 @@ pub enum Found {
     Option,
     /// No option of this name.
     NoOption,
+    /// No option of this name, and the machine's freeform type takes it.
+    Freeform,
     /// The way to what is below could not be walked, and why when nix said.
     Broken(std::option::Option<String>),
 }
@@ -94,6 +106,8 @@ pub struct Marked {
     pub defs: Vec<(String, i64)>,
     /// The files of the winners, as nix says.
     pub won: Vec<String>,
+    /// Not shown in the manual and without a description, as options kept for an old name are.
+    pub hidden: bool,
     /// How many names the definitions give in the option, and the first of them.
     pub named: usize,
     pub names: Vec<String>,
@@ -157,11 +171,12 @@ pub fn parse_file_list(json: &[u8]) -> Field<FileList> {
                 })
             })
             .collect::<Field<_>>()?,
+        darwin: false,
         roots: Vec::new(),
     })
 }
 
-/// `[{p, x?, e?}]`.
+/// `[{p, x?, f?, e?}]`.
 ///
 /// # Errors
 ///
@@ -178,6 +193,8 @@ pub fn parse_rows(rows: &Json) -> Field<Vec<RowFound>> {
                     .collect::<Field<_>>()?,
                 found: if flag(r, "e") {
                     Found::Broken(None)
+                } else if flag(r, "x") && flag(r, "f") {
+                    Found::Freeform
                 } else if flag(r, "x") {
                     Found::NoOption
                 } else {
@@ -204,7 +221,7 @@ pub fn parse_file_rows(json: &[u8]) -> Field<FileRows> {
     })
 }
 
-/// `{alias, high, defs: [{file, prio}], won, n, names}`.
+/// `{alias, high, defs: [{file, prio}], won, hidden, n, names}`.
 ///
 /// # Errors
 ///
@@ -229,6 +246,7 @@ pub fn parse_marked(json: &[u8]) -> Field<Marked> {
             })
             .collect::<Field<_>>()?,
         won: strings("won")?,
+        hidden: flag(&v, "hidden"),
         named: number(v.get("n"))?,
         names: strings("names")?,
     })
@@ -282,6 +300,9 @@ impl Marked {
         } else {
             return unsure();
         };
+        if self.hidden {
+            words.push_str(" · in a hidden option, perhaps an old name");
+        }
         if let Some((other, _)) = self.defs.iter().find(|(f, _)| f != file) {
             words = format!("{words} · set here as {}", shown_file(roots, other));
         }
@@ -428,6 +449,7 @@ pub(super) struct ByFile {
     /// The files to choose among, when the panel gave them; empty for all.
     only: Vec<String>,
     nixpkgs: bool,
+    darwin: bool,
     filter: String,
     cursor: usize,
     chosen: Option<Chosen>,
@@ -437,6 +459,11 @@ pub(super) struct ByFile {
 
 fn matches(label: &str, filter: &str) -> bool {
     filter.is_empty() || label.to_lowercase().contains(&filter.to_lowercase())
+}
+
+/// Whose the modules under [`FileList::nixpkgs`] are.
+const fn modules_of(darwin: bool) -> &'static str {
+    if darwin { "nix-darwin" } else { "nixpkgs" }
 }
 
 /// The list as shown: one line a file, in its group's order.
@@ -461,15 +488,20 @@ fn listed(list: &FileList) -> Vec<Listed> {
                 Group::Fleet => String::new(),
                 Group::Input => "input".to_owned(),
                 Group::Other => "not a file of the flake or an input".to_owned(),
-                Group::Nixpkgs => "nixpkgs".to_owned(),
+                Group::Nixpkgs => modules_of(list.darwin).to_owned(),
             };
             if inline > 0 {
                 let sep = if note.is_empty() { "" } else { " · " };
                 note = format!("{note}{sep}{inline} inline");
             }
+            let mut label = shown_file(&list.roots, file);
+            // A `_file` written by hand could pass for the fleet's own file of that name.
+            if group == Group::Other && !label.starts_with(['/', '<']) {
+                label = format!("_file = \"{label}\"");
+            }
             Listed {
                 file: file.to_owned(),
-                label: sanitize_line(&shown_file(&list.roots, file)),
+                label: sanitize_line(&label),
                 group,
                 note,
             }
@@ -555,6 +587,11 @@ fn segments(path: &[String]) -> Path {
 fn row_line(row: &Row) -> FileLine {
     let (tone, mut note) = match (&row.found, &row.mark) {
         (Found::NoOption, _) => (Tone::Dim, "no option of this name: not walked".to_owned()),
+        (Found::Freeform, _) => (Tone::Dim, "taken by the freeform type".to_owned()),
+        (Found::Option, None) if slow(&row.path) => (
+            Tone::Dim,
+            "slow to tell: asked with the cursor on it".to_owned(),
+        ),
         (Found::Broken(why), _) => (
             Tone::Error,
             why.as_ref().map_or_else(
@@ -590,6 +627,7 @@ impl ByFile {
             list: Load::Wanted,
             only: Vec::new(),
             nixpkgs: false,
+            darwin: false,
             filter: String::new(),
             cursor: 0,
             chosen: None,
@@ -639,15 +677,18 @@ impl ByFile {
             .map(|(i, _)| i)
             .collect();
         let cursor = chosen.cursor.min(visible.len().saturating_sub(1));
+        let wanted = |i: &usize| {
+            held.rows
+                .get(*i)
+                .is_some_and(|r| r.found == Found::Option && r.mark.is_none())
+        };
+        // A slow one is asked only with the cursor on it, and after all that is near.
         let at = (0..=WINDOW)
             .flat_map(|d| [cursor.checked_add(d), cursor.checked_sub(d)])
             .flatten()
             .filter_map(|i| visible.get(i).copied())
-            .find(|&i| {
-                held.rows
-                    .get(i)
-                    .is_some_and(|r| r.found == Found::Option && r.mark.is_none())
-            })?;
+            .find(|i| wanted(i) && held.rows.get(*i).is_some_and(|r| !slow(&r.path)))
+            .or_else(|| visible.get(cursor).copied().filter(wanted))?;
         let row = held.rows.get_mut(at)?;
         row.mark = Some(Load::Asking);
         let path = segments(&row.path);
@@ -667,6 +708,7 @@ impl ByFile {
                     self.list = match result {
                         Ok(Value::Files(found)) => {
                             let lines = listed(&found);
+                            self.darwin = found.darwin;
                             Load::Done((lines, found.roots.clone()))
                         }
                         Ok(_) => Load::Failed(not_understood()),
@@ -958,7 +1000,7 @@ impl ByFile {
         };
         let mut count = format!("{} of {total}", lines.len());
         if hidden > 0 {
-            count = format!("{count}, {hidden} of nixpkgs hidden");
+            count = format!("{count}, {hidden} of {} hidden", modules_of(self.darwin));
         }
         FilesView {
             title: title.to_owned(),
@@ -1051,6 +1093,7 @@ mod tests {
                 module("/fleet/a.nix", true),
             ],
             nixpkgs: "/np/nixos/modules".to_owned(),
+            darwin: false,
             roots: vec![
                 (String::new(), "/fleet".to_owned()),
                 ("extra".to_owned(), "/in".to_owned()),
@@ -1147,5 +1190,118 @@ mod tests {
         assert_eq!(by.next().map(|(_, p, _)| p.len()), Some(2));
         by.set_filter("b");
         assert_eq!(by.row_path(), Some(vec![Segment::Attr("b".to_owned())]));
+    }
+
+    #[test]
+    fn a_late_mark_of_another_file_is_not_this_ones() {
+        let mut by = chosen(vec![row(&["a"], Found::Option)]);
+        let (_, path, _) = by.next().unwrap();
+        let counts = Value::Marked(Box::new(marked(100, &[100], true)));
+        by.answered(
+            &What::FileRow("/s/b.nix".to_owned()),
+            &path,
+            Ok(counts.clone()),
+        );
+        assert_eq!(by.view().lines[0].note, "…");
+        by.answered(&What::FileRow(FILE.to_owned()), &path, Ok(counts));
+        assert_eq!(by.view().lines[0].note, "counts: plain (100)");
+    }
+
+    #[test]
+    fn a_row_says_where_else_it_was_set_and_an_old_name() {
+        let mut m = marked(100, &[100], true);
+        m.defs.push(("/other.nix".to_owned(), 100));
+        m.won.push("/other.nix".to_owned());
+        assert!(m.say(FILE, &[]).1.contains("set here as /other.nix"));
+        assert!(!m.say(FILE, &[]).1.contains("old name"));
+        m.hidden = true;
+        let (mark, words) = m.say(FILE, &[]);
+        assert_eq!(mark, Mark::Counts);
+        assert!(words.contains("perhaps an old name"), "{words}");
+    }
+
+    #[test]
+    fn slow_marks_wait_for_the_cursor_and_go_last() {
+        let mut by = chosen(vec![
+            row(&["assertions"], Found::Option),
+            row(&["boot"], Found::Option),
+            row(&["system", "build"], Found::Option),
+            row(&["warnings"], Found::Option),
+        ]);
+        let asked = |by: &mut ByFile| {
+            let mut out = Vec::new();
+            while let Some((what, path, _)) = by.next() {
+                out.push(super::super::show_path("", &path));
+                by.answered(&what, &path, Err("no".to_owned()));
+            }
+            out
+        };
+        // The cursor is on the first row, a slow one: it is asked after the others.
+        assert_eq!(asked(&mut by), [".boot", ".assertions"]);
+        assert!(by.view().lines[3].note.starts_with("slow to tell"));
+        by.move_by(3);
+        assert_eq!(asked(&mut by), [".warnings"]);
+    }
+
+    #[test]
+    fn a_given_up_mark_is_not_left_waiting() {
+        let mut by = chosen(vec![row(&["a"], Found::Option)]);
+        let (what, ..) = by.next().unwrap();
+        by.give_up(&what);
+        assert!(by.view().lines[0].note.starts_with("given up"));
+    }
+
+    #[test]
+    fn a_new_filter_starts_at_its_first_row() {
+        let mut by = chosen(vec![
+            row(&["a"], Found::Option),
+            row(&["ab"], Found::Option),
+        ]);
+        by.move_by(1);
+        by.set_filter("a");
+        assert_eq!(by.view().cursor, 0);
+    }
+
+    #[test]
+    fn a_definition_file_that_is_no_module_is_offered() {
+        let found = Origin {
+            winners: Some(Ok(vec!["/fleet/a.nix".to_owned(), "/gone.nix".to_owned()])),
+            ..Origin::default()
+        };
+        let mut by = ByFile::of(&found).unwrap();
+        by.next();
+        by.answered(&What::Files, &[], Ok(Value::Files(Box::new(file_list()))));
+        assert_eq!(listed_view(&by), ["./a.nix", "/gone.nix"]);
+        assert_eq!(by.view().lines[1].note, "no module of the top level");
+    }
+
+    #[test]
+    fn other_names_are_not_taken_for_the_fleets() {
+        let mut list = file_list();
+        list.modules.clear();
+        for file in ["/fleet-x/a.nix", "./c.nix"] {
+            list.modules.push(Module {
+                file: file.to_owned(),
+                inline: false,
+                declares: false,
+            });
+        }
+        list.darwin = true;
+        list.modules.push(Module {
+            file: "/np/nixos/modules/z.nix".to_owned(),
+            inline: false,
+            declares: false,
+        });
+        let mut by = ByFile::all();
+        by.next();
+        by.answered(&What::Files, &[], Ok(Value::Files(Box::new(list))));
+        assert_eq!(listed_view(&by), ["/fleet-x/a.nix", "_file = \"./c.nix\""]);
+        assert!(
+            by.view()
+                .lines
+                .iter()
+                .all(|l| l.note.starts_with("not a file"))
+        );
+        assert!(by.view().count.ends_with("of nix-darwin hidden"));
     }
 }

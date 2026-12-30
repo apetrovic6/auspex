@@ -32,6 +32,12 @@ const FLAKE: &str = r#"{
       specialArgs = { who = "special"; };
       modules = [ ./options.nix ./entries.nix ./a.nix ./b.nix ./c.nix extra.module ];
     }) // { inherit (nixlib) lib; };
+    nixosConfigurations.free = (nixlib.lib.evalModules {
+      modules = [ { _module.freeformType = nixlib.lib.types.attrsOf nixlib.lib.types.anything; } ./f.nix ];
+    }) // { inherit (nixlib) lib; };
+    nixosConfigurations.loose = (nixlib.lib.evalModules {
+      modules = [ ./f.nix ];
+    }) // { inherit (nixlib) lib; };
   };
 }
 "#;
@@ -111,6 +117,7 @@ in
     ./d.nix
     (lib.mkRenamedOptionModule [ "old" ] [ "new" ])
     (lib.mkRenamedOptionModule [ "older" ] [ "newer" ])
+    (lib.mkRemovedOptionModule [ "gone" ] "")
     { _file = "/first.nix"; env.EDITOR = mkDefault "nano"; }
     { _file = "/second.nix"; env.EDITOR = "vim"; }
     { _file = "/first.nix"; variables.EDITOR = mkDefault "nano"; }
@@ -134,6 +141,7 @@ in
     { named = lib.mkDefinition { file = "/elsewhere.nix"; value = "x"; }; }
   ];
   options = {
+    assertions = mkOption { type = types.listOf types.unspecified; default = [ ]; };
     env = mkOption { type = types.attrsOf str; };
     variables = mkOption {
       type = types.attrsOf (types.oneOf [ (types.listOf str) str ]);
@@ -196,6 +204,7 @@ const D: &str = r#"{ config, lib, ... }:
       argued = lib.mkIf false "from-d";
       old = lib.mkIf false "x";
       older = "y";
+      gone = 1;
       twice = lib.mkForce "once";
       secretToken = lib.mkDefault "HUNTER-d";
       users.carol.password = "HUNTER-carol";
@@ -207,6 +216,9 @@ const D: &str = r#"{ config, lib, ... }:
   ];
 }
 "#;
+
+/// A name no option declares.
+const F: &str = "{ nobody = 1; }";
 
 const EXTRA_FLAKE: &str = "{ outputs = _: { module = ./m.nix; }; }";
 const EXTRA: &str = "{ fromInput = \"from the input\"; }";
@@ -295,6 +307,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
         ("b.nix", B.to_owned()),
         ("c.nix", C.to_owned()),
         ("d.nix", D.to_owned()),
+        ("f.nix", F.to_owned()),
     ];
     for (name, text) in &files {
         fs::write(repo.path().join(name), text).unwrap();
@@ -607,6 +620,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
             "bag",
             "cond",
             "flag",
+            "gone",
             "host",
             "old",
             "older",
@@ -630,6 +644,11 @@ async fn where_values_were_set_with_a_real_nix_repl() {
     for (path, want, words) in [
         ("argued", Mark::Off, "condition is false"),
         ("flag", Mark::Off, "condition is false"),
+        (
+            "gone",
+            Mark::Counts,
+            "in a hidden option, perhaps an old name",
+        ),
         ("bag", Mark::Counts, "mkForce (50) · names 2: x, y"),
         (
             "host",
@@ -650,6 +669,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
             "{path}: {mark:?} {said}"
         );
     }
+    assert!(!mark(&d, "twice").await.unwrap().1.contains("old name"));
     // A condition that throws is said on its row.
     let why = mark(&d, "cond").await.unwrap_err();
     assert!(why.contains("boom-condition"), "{why}");
@@ -668,6 +688,40 @@ async fn where_values_were_set_with_a_real_nix_repl() {
                 matches!(mark, Mark::Counts | Mark::Overridden),
                 "{file} {path}: {said}"
             );
+        }
+    }
+
+    // A name no option declares is a row all the same. Without a freeform type the whole
+    // `config` fails for it, and the row says that.
+    for (machine, taken) in [("free", true), ("loose", false)] {
+        let ask = async |what: What| -> Value {
+            let (reply, answer) = oneshot::channel();
+            jobs.send(Job {
+                flake: flake.clone(),
+                machine: machine.to_owned(),
+                class: MachineClass::Nixos,
+                path: Vec::new(),
+                reveal: false,
+                what,
+                cancel: CancellationToken::new(),
+                reply,
+            })
+            .unwrap();
+            answer.await.unwrap().unwrap().node.unwrap()
+        };
+        let Value::Files(list) = ask(What::Files).await else {
+            panic!("no files");
+        };
+        let f = list.modules.iter().find(|m| m.file.ends_with("/f.nix"));
+        let Value::FileRows(rows) = ask(What::FileRows(f.unwrap().file.clone())).await else {
+            panic!("no rows");
+        };
+        assert_eq!(rows.rows.len(), 1, "{machine}");
+        let found = &rows.rows[0].found;
+        if taken {
+            assert!(*found == Found::Freeform, "{machine}");
+        } else {
+            assert!(matches!(found, Found::Broken(Some(_))), "{machine}");
         }
     }
 

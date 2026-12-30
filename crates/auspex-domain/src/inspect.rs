@@ -980,10 +980,12 @@ impl Tree {
         let waiting = matches!(panel.state, PanelState::Wanted | PanelState::Asking);
         let lines = match &panel.state {
             PanelState::Wanted if self.current.is_some() && self.what != What::Origin => {
-                vec![line(
-                    origin::Tone::Dim,
-                    "waiting for the tree's evaluation…",
-                )]
+                let what = if matches!(self.what, What::FileRow(_)) {
+                    "waiting for the row being marked…"
+                } else {
+                    "waiting for the tree's evaluation…"
+                };
+                vec![line(origin::Tone::Dim, what)]
             }
             PanelState::Wanted | PanelState::Asking => {
                 vec![line(origin::Tone::Dim, "finding where it was set…")]
@@ -1725,6 +1727,51 @@ mod tests {
             tree.answered(Ok(Value::Scalar("1".to_owned())));
         }
         assert!(then.contains(&vec![attr("a"), attr("e")]), "{then:?}");
+    }
+
+    #[test]
+    fn p_goes_before_any_waiting_mark() {
+        let mut tree = on_rows(&[&["a", "b"], &["a", "c"]]);
+        tree.next_request();
+        assert!(matches!(tree.what(), What::FileRow(_)));
+        tree.open_panel();
+        let waiting = tree.panel().map(|p| p.lines).unwrap_or_default();
+        assert!(waiting.iter().any(|l| l.text.contains("row being marked")));
+        tree.answered(Err("no".to_owned()));
+        tree.next_request();
+        assert!(tree.asking_panel());
+    }
+
+    #[test]
+    fn enter_leaves_no_panel_behind() {
+        let mut tree = on_rows(&[&["a", "b"]]);
+        tree.choose();
+        while tree.next_request().is_some() {
+            tree.answered(Ok(Value::Scalar("1".to_owned())));
+        }
+        tree.open_files();
+        tree.back();
+        assert!(tree.files().is_none() && !tree.has_panel());
+    }
+
+    #[test]
+    fn a_secret_rows_error_is_hidden() {
+        let mut tree = on_rows(&[&["password"]]);
+        tree.next_request();
+        tree.answered(Err("HUNTER".to_owned()));
+        let note = tree.files().and_then(|f| f.lines.first().cloned());
+        let note = note.map(|l| l.note).unwrap_or_default();
+        assert!(note.contains(HIDDEN_ERROR), "{note}");
+        assert!(!note.contains("HUNTER"), "{note}");
+    }
+
+    #[test]
+    fn closing_a_tree_node_does_not_give_up_a_mark() {
+        let mut tree = on_rows(&[&["a", "b"]]);
+        tree.next_request();
+        tree.open();
+        tree.close();
+        assert!(tree.busy());
     }
 
     #[test]

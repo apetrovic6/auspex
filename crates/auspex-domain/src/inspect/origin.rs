@@ -1166,4 +1166,14 @@ mod tests {
         assert!(parse_values(b"9\nab").is_err());
         assert!(parse_values(b"x\nab").is_err());
     }
+
+    #[test]
+    fn a_defaults_declaring_file_defines_nothing() {
+        let found = Origin {
+            state: Some(Ok((OPTION_DEFAULT, true))),
+            winners: Some(Ok(vec!["/declares.nix".to_owned()])),
+            ..Origin::default()
+        };
+        assert_eq!(found.files(), Vec::<String>::new());
+    }
 }

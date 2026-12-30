@@ -226,6 +226,7 @@ fn files(machine: &str) -> FileList {
             ),
         ],
         nixpkgs: format!("{NIXPKGS}/nixos/modules"),
+        darwin: false,
         roots: roots(),
     }
 }
@@ -282,6 +283,7 @@ fn mark(file: &str, path: &[Segment]) -> Marked {
         } else {
             vec![file.to_owned()]
         },
+        hidden: false,
         named: names.len(),
         names,
     }
