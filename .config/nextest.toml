@@ -13,6 +13,14 @@
 # the long budget lets through is a lock held for some seconds per write: see `PATIENT`. They
 # still run one at a time and, below, with no other test beside them, which keeps a run short.
 deploylog-processes = { max-threads = 1 }
+# Tests that run a real nix. In ci-test they all use one store of their own (see
+# nix/auspex/platform-args.nix), and two of them creating its database at the same moment fail
+# with an SQLite error from nix.
+real-nix = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(auspex-effects) & test(real_nix)'
+test-group = 'real-nix'
 
 [[profile.default.overrides]]
 filter = '''
