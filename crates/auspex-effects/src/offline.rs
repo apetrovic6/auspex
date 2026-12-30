@@ -11,6 +11,9 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
 use crate::inspect::clean;
 
@@ -19,6 +22,9 @@ const DEAD_PROXY: &str = "http://127.0.0.1:1";
 
 /// What stands where `hg` is looked for.
 const NO_HG: &str = "#!/bin/sh\necho 'auspex runs no hg here' >&2\nexit 1\n";
+
+/// What [`NO_HG`] says when it is run.
+const NO_HG_SAYS: &[u8] = b"auspex runs no hg here\n";
 
 /// The options, for any `nix` command.
 pub const ARGS: [&str; 7] = [
@@ -38,8 +44,32 @@ pub struct NoHg(
     #[cfg_attr(not(test), expect(dead_code, reason = "held for its drop"))] tempfile::TempDir,
 );
 
-/// The environment that goes with [`ARGS`]. Fails when the `hg` stand-in cannot be written,
-/// and then `nix` must not be run.
+/// Runs the stand-in once. Where it cannot be run (a temporary directory mounted `noexec`, no
+/// `/bin/sh`), looking for `hg` along `PATH` would go on to the user's.
+fn stands_in(hg: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    let ran = loop {
+        match std::process::Command::new(hg).stdin(Stdio::null()).output() {
+            // A process started meanwhile by another thread still holds the file as written.
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            ran => break ran,
+        }
+    };
+    let why = match ran {
+        Ok(out) if out.stderr == NO_HG_SAYS && !out.status.success() => return Ok(()),
+        Ok(_) => "it did not answer as it should".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    Err(io::Error::other(format!(
+        "auspex's stand-in for hg cannot be run in the temporary directory: {why}"
+    )))
+}
+
+/// The environment that goes with [`ARGS`]. Fails when the `hg` stand-in cannot be written or
+/// run, and then `nix` must not be run.
 pub fn env(cmd: &mut tokio::process::Command) -> io::Result<NoHg> {
     cmd.env("GIT_ALLOW_PROTOCOL", "file");
     for name in ["http_proxy", "https_proxy", "ftp_proxy", "all_proxy"] {
@@ -49,12 +79,14 @@ pub fn env(cmd: &mut tokio::process::Command) -> io::Result<NoHg> {
     cmd.env_remove("NO_PROXY").env_remove("no_proxy");
 
     let dir = tempfile::Builder::new().prefix("auspex-no-hg-").tempdir()?;
+    let hg = dir.path().join("hg");
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o700)
-        .open(dir.path().join("hg"))?
+        .open(&hg)?
         .write_all(NO_HG.as_bytes())?;
+    stands_in(&hg)?;
     let set = cmd
         .as_std()
         .get_envs()
@@ -95,8 +127,9 @@ pub fn wanted_the_network(said: &str) -> bool {
 /// Whether it failed for wanting to build something.
 pub fn wanted_to_build(said: &str) -> bool {
     let message = message(said);
-    // The second is how nix 2.35 puts a build no slot will ever take.
-    ["Unable to start any build", "Cannot build "]
+    // The second is how nix 2.35 puts a build no slot will ever take. With the store's path: a
+    // package may say "Cannot build …" of itself.
+    ["Unable to start any build", "Cannot build '/nix/store/"]
         .iter()
         .any(|m| message.starts_with(m))
 }
@@ -153,6 +186,29 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// As in a directory mounted `noexec`: `PATH` would be followed past it.
+    #[test]
+    fn a_stand_in_that_cannot_be_run_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mode, text, says) in [
+            ("not-allowed", 0o600, NO_HG, "ermission"),
+            ("no-shell", 0o700, "#!/nowhere/sh\n", "No such file"),
+            ("another", 0o700, "#!/bin/sh\nexit 1\n", "did not answer"),
+        ] {
+            let path = dir.path().join(name);
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+            let why = stands_in(&path).unwrap_err().to_string();
+            assert!(why.contains(says), "{name}: {why}");
+        }
+    }
+
     #[test]
     fn only_nixs_own_message_says_what_it_wanted() {
         for own in [
@@ -169,6 +225,7 @@ mod tests {
             "error: a 'max-jobs' setting of 0",
             "trace: Cannot build it\nerror: boom: transport 'http' not allowed",
             "error: the Cannot build case",
+            "error: Cannot build Swift for this platform",
         ] {
             assert!(!wanted_the_network(theirs), "{theirs}");
             assert!(!wanted_to_build(theirs), "{theirs}");

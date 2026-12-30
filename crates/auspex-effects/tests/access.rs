@@ -146,6 +146,20 @@ async fn what_cannot_be_compared_says_why_and_evaluates_nothing() {
     assert!(!remote.dir.path().join("nix-argv").exists());
 }
 
+/// The `hg` that `nix` finds is auspex's, for as long as `nix` runs.
+#[tokio::test]
+async fn nix_finds_the_hg_that_does_nothing() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let f = fakes(
+        &t,
+        HAS_IT,
+        "hg clone ssh://invalid.invalid/x 2>> '@dir@/hg-said'\n@cat@ '@dir@/answer'",
+    );
+    ask(&f, ID).await.unwrap();
+    let said = fs::read_to_string(f.dir.path().join("hg-said")).unwrap();
+    assert_eq!(said.matches("auspex runs no hg here").count(), 2, "{said}");
+}
+
 #[tokio::test]
 async fn a_failing_or_garbled_eval_says_which_side() {
     let Some(t) = tools(&["cat"]) else { return };

@@ -180,7 +180,8 @@ name), the dialog says the tree may have changed, and the answer is not reused.
 
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
 not there, and nix may build nothing. Mercurial is not run: the `hg` nix finds is one of auspex's
-that only fails. An input that is not in the store is "cannot compare".
+that only fails, and where that one cannot be run (a temporary directory mounted `noexec`) nix is
+not started. An input that is not in the store is "cannot compare".
 
 Limits: the login user and port are the target's, else `root` and 22 (`~/.ssh/config` is not
 read). Firewall reachability is judged from the options, not from custom rules. Submodules are
@@ -1209,8 +1210,8 @@ what it is beside the reference:
 `differs`. Two values that differ only in an invisible character, or only past the end of a cut
 line, look the same beside `differs`; the value under the rows does not scroll, and there is no
 entry-by-entry diff, so open a smaller part of a large value and compare that. `not set` is only
-said where it can be checked: an old name of an unset option, or an unset option inside a submodule,
-is `not known` with nix's words. A float that is infinite or no number is `not known`. `not set`,
+said where it can be checked: an old name of an unset option, an unset option inside a submodule or
+one whose name needs quotes is `not known` with nix's words. A float that is infinite or no number is `not known`. `not set`,
 `no such option` and `not there` are said of a secret-looking path before `v`: they tell whether
 there is a value, not what it is.
 

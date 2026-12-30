@@ -405,6 +405,13 @@ impl Compare {
         }
     }
 
+    /// What stands in the place of a value that was compared but is not shown: a set of some
+    /// forty levels is deeper than what reads the text follows.
+    fn unshown(&self, at: usize) -> Option<&'static str> {
+        let held = matches!(self.machines[at].state, State::Done(Compared::Value { .. }));
+        (held && !self.changed && self.value(at).is_none()).then_some("too deep to show")
+    }
+
     #[must_use]
     pub fn view(&self) -> CompareView {
         let rows: Vec<CompareRow> = (0..self.machines.len())
@@ -414,7 +421,7 @@ impl Compare {
                     (Some(v), _) => short(&v),
                     (None, Some(why)) => why.lines().next().unwrap_or_default().to_owned(),
                     (None, None) if verdict == Verdict::Hidden => "v shows it".to_owned(),
-                    (None, None) => String::new(),
+                    (None, None) => self.unshown(at).unwrap_or_default().to_owned(),
                 };
                 CompareRow {
                     machine: sanitize_line(&self.machines[at].name),
@@ -432,6 +439,7 @@ impl Compare {
             (None, Some(_)) => self
                 .verdict(self.cursor)
                 .1
+                .or_else(|| self.unshown(self.cursor))
                 .map(|why| why.lines().map(str::to_owned).collect())
                 .unwrap_or_default(),
             (None, None) => Vec::new(),
@@ -851,6 +859,31 @@ mod tests {
         secretly(&mut c, "\"HUNTER\"");
         assert_eq!(verdicts(&c), [Verdict::Hidden]);
         assert_eq!(c.view().detail, [""; 0]);
+    }
+
+    #[test]
+    fn v_off_keeps_an_error_found_before_v() {
+        let mut c = run("services.x", 2);
+        answer(&mut c, Err("error: boom"));
+        answer(&mut c, Ok(Compared::Hidden));
+        c.toggle_reveal();
+        secretly(&mut c, "\"HUNTER\"");
+        c.toggle_reveal();
+        let view = c.view();
+        assert_eq!(view.detail, ["error: boom"]);
+        assert_eq!(view.rows[1].verdict, Verdict::Hidden);
+    }
+
+    #[test]
+    fn a_value_too_deep_to_show_says_so() {
+        let deep = format!("{}1{}", r#"{"s":[["a","#.repeat(60), "]]}".repeat(60));
+        let mut c = run("a", 2);
+        answer(&mut c, Ok(value(&deep)));
+        answer(&mut c, Ok(value(&deep)));
+        let view = c.view();
+        assert_eq!(view.rows[1].verdict, Verdict::Equal);
+        assert_eq!(view.rows[1].value, "too deep to show");
+        assert_eq!(view.detail, ["too deep to show"]);
     }
 
     /// The machines' error came with `v`, from inside a set with no secret name of its own.
