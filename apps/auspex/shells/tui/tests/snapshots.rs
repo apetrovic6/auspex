@@ -8,7 +8,7 @@
 
 mod common;
 
-use auspex_tui::keymap::Keymap;
+use auspex_tui::keymap::{Action, Keymap};
 use auspex_tui::ui::Ui;
 use common::{expect_file, render, settled_demo, type_keys};
 
@@ -46,6 +46,54 @@ async fn the_help_overlay() {
         "{frame}"
     );
     expect_file("snapshots", "help_120.txt", &frame);
+}
+
+/// Every key and every badge, at the smallest usual terminal and at a large one.
+#[tokio::test(start_paused = true)]
+async fn the_help_shows_every_key_at_80_by_24_and_120_by_40() {
+    let shell = settled_demo().await;
+    let mut ui = Ui::default();
+    let km = Keymap::defaults();
+    type_keys(&shell, &mut ui, &km, "?");
+    for (width, height) in [(80, 24), (120, 40)] {
+        let frame = render(
+            &shell.view(),
+            &mut ui,
+            &km,
+            &shell.log.lines(),
+            width,
+            height,
+        );
+        for action in Action::ALL {
+            let keys = km.keys_for(action).join(" ");
+            let what = [action.description(), action.brief()];
+            assert!(
+                frame.lines().any(|l| l.contains(&keys)
+                    && (what.iter().any(|w| l.contains(w)) || l.contains("vars tab"))),
+                "{width}x{height} {action:?}: {frame}"
+            );
+            assert!(action.brief().len() <= 24, "{action:?}");
+        }
+        for badge in [
+            "checking",
+            "evaluating",
+            "in sync",
+            "update pending",
+            "cached",
+            "failed units / alerts",
+            "reboot needed",
+            "not installed",
+            "unreachable",
+            "eval error",
+            "frozen",
+            "command (:q, :refresh)",
+        ] {
+            assert!(frame.contains(badge), "{width}x{height} {badge}: {frame}");
+        }
+        if width == 80 {
+            expect_file("snapshots", "help_80.txt", &frame);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

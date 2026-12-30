@@ -85,7 +85,7 @@ async fn other_keys_do_nothing_behind_it_and_esc_closes() {
     let (mut ui, km) = (Ui::default(), Keymap::defaults());
     type_keys(&shell, &mut ui, &km, "/cerberus\nH");
     let selected = shell.view().selected;
-    type_keys(&shell, &mut ui, &km, "fdRr:J/uUbsAXy");
+    type_keys(&shell, &mut ui, &km, "fdRr:/uUbsAXy");
     let view = shell.view();
     assert_eq!(view.selected, selected);
     assert!(view.confirm.is_none() && view.action.is_none() && view.journal.is_none());

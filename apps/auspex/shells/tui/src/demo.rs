@@ -23,7 +23,7 @@ use auspex_core::effects::{
     AlertsAnswer, BehindRequest, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest,
     FilesRequest, GenerationsAnswer, GenerationsRequest, InventoryAnswer, JournalAnswer,
     JournalRequest, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
-    PrometheusRequest, ResolveRequest, TimelineAnswer,
+    PrometheusRequest, ResolveRequest, TimelineAnswer, VarsAnswer, VarsRequest,
 };
 use auspex_core::{
     AlertmanagerConfig, Config, DiffConfig, FilesConfig, FreezeConfig, PrometheusConfig,
@@ -41,6 +41,7 @@ use auspex_domain::observe::{
 };
 use auspex_domain::preflight::{Edits, TreeState, Upstream};
 use auspex_domain::status::NarCache;
+use auspex_domain::vars::{CheckParser, VarsReport, join, parse_listing};
 use auspex_effects::clan::{ClanRun, RunEnd};
 use auspex_effects::nix::EvalItem;
 use auspex_effects::reboot::{Asked, RebootEnd};
@@ -482,6 +483,21 @@ pub enum Fault {
     Reboot,
 }
 
+/// How many vars fetches run, and the most that ever did at once.
+#[derive(Debug, Default)]
+pub struct VarsRuns {
+    running: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl VarsRuns {
+    /// The most that ran at once.
+    #[must_use]
+    pub fn most(&self) -> usize {
+        self.most.load(Ordering::SeqCst)
+    }
+}
+
 /// The script. `Demo::default()` is what `--demo` runs; the fields exist for the shell's
 /// own tests, to make the evaluator or Alertmanager misbehave in ways the shell must not hide.
 #[derive(Debug, Default)]
@@ -496,6 +512,9 @@ pub struct Demo {
     pub hang_behind: Option<Arc<AtomicUsize>>,
     /// The listings of a machine's files never answer and ignore their cancel.
     pub hang_files: bool,
+    /// The vars fetches take a while to stop when cancelled, as a process takes to be reaped;
+    /// counts how many ran at once.
+    pub slow_vars: Option<Arc<VarsRuns>>,
     /// Run `u` and `b` for real, with these adapters (fake `clan` and `nix` programs), over the
     /// scripted fleet. `None`: actions are scripted too and touch nothing.
     pub real_actions: Option<Box<crate::backend::Real>>,
@@ -734,6 +753,31 @@ impl Demo {
             )),
             machine => Ok(closure(machine, false)),
         })
+    }
+
+    /// One machine for each state of the vars tab, and nothing run.
+    pub(crate) async fn vars(
+        &self,
+        op: &VarsRequest,
+        cancel: &CancellationToken,
+    ) -> Result<VarsAnswer, Cancelled> {
+        // The tests' fake `clan` and `nix`, as for actions.
+        if let Some(real) = &self.real_actions {
+            return real.vars(op, cancel).await;
+        }
+        if let Some(runs) = &self.slow_vars {
+            let running = runs.running.fetch_add(1, Ordering::SeqCst) + 1;
+            runs.most.fetch_max(running, Ordering::SeqCst);
+            let answer = after(300, cancel).await;
+            if answer.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            runs.running.fetch_sub(1, Ordering::SeqCst);
+            answer?;
+        } else {
+            after(300, cancel).await?;
+        }
+        Ok(Ok(scripted_vars(&op.machine)))
     }
 
     /// Scripted entries for the machine with a failed unit (cerberus).
@@ -980,6 +1024,7 @@ impl Demo {
             },
             lines_dropped: 0,
             long_lines: 0,
+            unread: false,
         }))
     }
 }
@@ -1050,5 +1095,60 @@ impl Demo {
             },
             |a| a.tree,
         ))
+    }
+}
+
+/// What the demo's `clan vars check` says for `lines` after its header, joined with `list`.
+fn vars_report(machine: &str, code: i32, lines: &[&str], list: Result<&str, &str>) -> VarsReport {
+    let mut parser = CheckParser::new(machine);
+    parser.line(&format!("Check results for machine '{machine}': "));
+    for line in lines {
+        parser.line(line);
+    }
+    join(
+        parser.finish(Some(code)),
+        list.map_err(str::to_owned).and_then(parse_listing),
+    )
+}
+
+/// The demo's vars, by machine: mixed (`alfrost`), no vars (`cerberus`), a failed check
+/// (`mars`), unknown output (`sol`), a failed list (`terra`) and all ok (the rest).
+fn scripted_vars(machine: &str) -> VarsReport {
+    const LIST: &str = r#"{
+        "openssh": {"share": false, "files": ["ssh.id_ed25519", "ssh.id_ed25519.pub"]},
+        "root-password": {"share": true, "files": ["password-hash"]},
+        "state-version": {"share": false, "files": ["version"]},
+        "wireguard": {"share": false, "files": ["key", "key.pub"]},
+        "zerotier": {"share": false, "files": ["identity-secret"]}
+    }"#;
+    const ALL: &[&str] = &["All vars are present and valid."];
+    const MISSING: &[&str] = &["Missing secret vars:", "  - zerotier/identity-secret"];
+    match machine {
+        "alfrost" => vars_report(
+            machine,
+            1,
+            &[
+                "Missing secret vars:",
+                "  - zerotier/identity-secret",
+                "Unfixed secret vars:",
+                "  - root-password/password-hash",
+                "Invalid generators (outdated invalidation hash):",
+                "  - wireguard",
+            ],
+            Ok(LIST),
+        ),
+        "cerberus" => vars_report(machine, 0, ALL, Ok("{}")),
+        "mars" => join(
+            CheckParser::new(machine).finish(Some(1)),
+            parse_listing(LIST),
+        ),
+        "sol" => vars_report(machine, 0, &[ALL[0], "something new"], Ok(LIST)),
+        "terra" => vars_report(
+            machine,
+            1,
+            MISSING,
+            Err("cannot list the generators: nix eval exited 1"),
+        ),
+        _ => vars_report(machine, 0, ALL, Ok(LIST)),
     }
 }

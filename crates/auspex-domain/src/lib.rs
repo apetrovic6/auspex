@@ -38,6 +38,7 @@
 //! - [`status`]: the status-badge rules.
 //! - [`report`]: the versioned `--json` contract.
 //! - [`text`]: making remote-controlled text safe for a terminal, for adapters too.
+//! - [`vars`]: what `clan vars check` printed and the generators nix lists, without a value.
 
 pub mod act;
 pub mod alerts;
@@ -59,3 +60,4 @@ pub mod roll;
 pub mod runners;
 pub mod status;
 pub mod text;
+pub mod vars;

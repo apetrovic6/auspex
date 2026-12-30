@@ -16,7 +16,7 @@ use auspex_core::effects::{
     GenerationsRequest, InventoryAnswer, InventoryRequest, JournalAnswer, JournalRequest,
     KubeAnswer, KubeOp, KubeReply, KubeRequest, PendingClosureRequest, PreflightAnswer,
     PreflightRequest, ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
-    RunnersRequest, ShellRequest, TreeRequest,
+    RunnersRequest, ShellRequest, TreeRequest, VarsAnswer, VarsRequest,
 };
 use auspex_domain::behind::{BehindAnswer, BehindUnknown};
 use auspex_domain::files::{FilesAnswer, FilesUnknown};
@@ -25,6 +25,8 @@ use auspex_domain::observe::{ProbeOutcome, StorePath};
 use auspex_domain::preflight::TreeState;
 use auspex_domain::runners::{ForgeAnswer, Scope};
 use auspex_domain::status::NarCache;
+use auspex_domain::text::sanitized_tail;
+use auspex_domain::vars::join;
 use auspex_effects::cache::{self, CacheParams, GitParams};
 use auspex_effects::clan::{self, ClanLine, ClanLocator, ClanRun, ResolveParams, RunParams};
 use auspex_effects::closure::{self, PendingParams};
@@ -37,7 +39,7 @@ use auspex_effects::reboot::{self, RebootEnd, RebootWait};
 use auspex_effects::ssh::{self, ControlDir, ProbeParams};
 use auspex_effects::{
     CancellationToken, Cancelled, act, alertmanager, behind, dns, history, journal, narinfo,
-    preflight, prometheus, runners as forge_runners,
+    preflight, prometheus, runners as forge_runners, vars,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -338,6 +340,22 @@ impl Backend {
         }
     }
 
+    /// `Effect::Vars`: a machine's generators and their status.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn vars(
+        &self,
+        op: &VarsRequest,
+        cancel: &CancellationToken,
+    ) -> Result<VarsAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.vars(op, cancel).await,
+            Self::Demo(d) => d.vars(op, cancel).await,
+        }
+    }
+
     /// `Effect::Journal`: a failed unit's journal.
     ///
     /// # Errors
@@ -582,6 +600,9 @@ fn forge_failure(why: &str) -> ForgeAnswer {
     }
 }
 
+/// How long the vars tab waits for `clan vars check`: it evaluates the machine, uncached.
+pub const VARS_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// One `[[runners.forge]]` entry as the adapter needs it: where, whose runners, and the token
 /// read at start (or why it could not be: then no request is made, as for the CI badge).
 struct RunnerAdapter {
@@ -637,6 +658,8 @@ pub struct Real {
     /// How long one short `kubectl` call may take, when not [`KubeParams`]'s 30 s: set only by
     /// [`Self::with_kube_timeout`], for tests.
     kube_timeout: Option<Duration>,
+    /// How long the vars tab's `clan vars check` may take.
+    vars_timeout: Duration,
 }
 
 impl std::fmt::Debug for Real {
@@ -722,6 +745,7 @@ impl Real {
             kubectl: program("AUSPEX_KUBECTL", OsString::from(kube::DEFAULT_KUBECTL)),
             kubeconfig: crate::config::resolve_kubeconfig(settings.kubeconfig.as_deref()),
             kube_timeout: None,
+            vars_timeout: VARS_CHECK_TIMEOUT,
         }
     }
 
@@ -788,6 +812,7 @@ impl Real {
             kubectl: OsString::from(kube::DEFAULT_KUBECTL),
             kubeconfig: Err(off()),
             kube_timeout: None,
+            vars_timeout: VARS_CHECK_TIMEOUT,
         }
     }
 
@@ -833,6 +858,45 @@ impl Real {
     pub const fn with_kube_timeout(mut self, timeout: Duration) -> Self {
         self.kube_timeout = Some(timeout);
         self
+    }
+
+    /// The vars tab's deadlines (the check's and the names'), shortened: for tests.
+    #[must_use]
+    pub const fn with_vars_timeout(mut self, timeout: Duration) -> Self {
+        self.vars_timeout = timeout;
+        self.eval_timeout = timeout;
+        self
+    }
+
+    /// `Effect::Vars`: what `clan vars check` says about the machine, then the generators' names.
+    /// One failing leaves the other; neither one's output is in a reason.
+    pub(crate) async fn vars(
+        &self,
+        op: &VarsRequest,
+        cancel: &CancellationToken,
+    ) -> Result<VarsAnswer, Cancelled> {
+        let flake = match FlakeRef::new(&op.flake) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(self.fleet_error(&op.flake, &e.0))),
+        };
+        let resolve = self.resolve_params();
+        let check = match self.clan.resolve(&resolve, &flake, cancel).await? {
+            Ok(clan) => {
+                vars::check(&clan.path, &flake, &op.machine, self.vars_timeout, cancel).await?
+            }
+            Err(e) => Err(sanitized_tail(&e.to_string(), 3).join(" ")),
+        };
+        let list = vars::names(
+            &self.nix,
+            &flake,
+            &op.machine,
+            op.class,
+            self.eval_timeout,
+            self.max_memory_mib,
+            cancel,
+        )
+        .await?;
+        Ok(Ok(join(check, list)))
     }
 
     /// What is wrong locally and will affect every request of a kind, said once at start
@@ -1637,6 +1701,7 @@ fn run_outcome(
                 },
                 lines_dropped: 0,
                 long_lines: 0,
+                unread: false,
             })
         }
         other => other.map_err(|e| e.to_string()),

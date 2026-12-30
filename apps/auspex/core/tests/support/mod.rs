@@ -15,7 +15,7 @@ use auspex_core::effects::{
     ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InventoryRequest, JournalRequest,
     KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest, PendingClosureRequest,
     PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest,
-    SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest,
+    SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest, VarsRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -174,6 +174,8 @@ pub struct Shell {
     pub timelines: Vec<Request<TimelineRequest>>,
     pub generations: Vec<Request<GenerationsRequest>>,
     pub made: Vec<DeployedNote>,
+    /// The vars tab's reads, which the test answers as the shell would.
+    pub vars: Vec<Request<VarsRequest>>,
     pub deployed: Vec<Request<DeployedClosureRequest>>,
     pub pending_closures: Vec<Request<PendingClosureRequest>>,
     /// Update and build requests, which the test answers as the shell would.
@@ -243,6 +245,7 @@ impl Shell {
             timelines: Vec::new(),
             generations: Vec::new(),
             made: Vec::new(),
+            vars: Vec::new(),
             deployed: Vec::new(),
             pending_closures: Vec::new(),
             actions: Vec::new(),
@@ -346,6 +349,10 @@ impl Shell {
                     self.generations.push(r);
                 }
                 Effect::Deployed(r) => self.made.push(r.operation),
+                Effect::Vars(r) => {
+                    self.issued.push(r.operation.id);
+                    self.vars.push(r);
+                }
                 Effect::DeployedClosure(r) => {
                     self.issued.push(r.operation.id);
                     self.deployed.push(r);

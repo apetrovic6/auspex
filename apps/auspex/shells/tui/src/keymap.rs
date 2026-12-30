@@ -63,6 +63,8 @@ pub enum Action {
     /// The selected machine's timeline and system generations; again, read them again
     /// (read-only).
     History,
+    /// The vars tab: the selected machine's generators and their status (read-only).
+    Vars,
     /// Toggle act mode (asks first; off again at once).
     Act,
     /// Update the selected machine (act mode only).
@@ -84,7 +86,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the help overlay lists them.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Down,
         Self::Up,
         Self::HalfPageDown,
@@ -100,6 +102,7 @@ impl Action {
         Self::Runners,
         Self::Journal,
         Self::History,
+        Self::Vars,
         Self::Act,
         Self::Update,
         Self::UpdateAll,
@@ -135,6 +138,7 @@ impl Action {
             Self::Runners => "runners",
             Self::Journal => "journal",
             Self::History => "history",
+            Self::Vars => "vars",
             Self::Act => "act",
             Self::Update => "update",
             Self::UpdateAll => "update_all",
@@ -143,6 +147,27 @@ impl Action {
             Self::Reboot => "reboot",
             Self::Freeze => "freeze",
             Self::Quit => "quit",
+        }
+    }
+
+    /// The description for a help drawn in two columns: at most 24 cells.
+    #[must_use]
+    pub const fn brief(self) -> &'static str {
+        match self {
+            Self::Log => "log tab (Tab: notes)",
+            Self::Diff => "package diff",
+            Self::Runners => "CI runners tab",
+            Self::Journal => "failed unit's journal",
+            Self::History => "timeline, generations",
+            Self::Vars => "vars tab",
+            Self::Act => "toggle act mode",
+            Self::Update => "update (act mode)",
+            Self::UpdateAll => "update all (act mode)",
+            Self::Build => "build it here",
+            Self::Shell => "ssh to it (act mode)",
+            Self::Reboot => "reboot (act mode)",
+            Self::Freeze => "freeze or unfreeze",
+            _ => self.description(),
         }
     }
 
@@ -168,6 +193,7 @@ impl Action {
             Self::Runners => "CI runners tab (q closes)",
             Self::Journal => "failed unit's journal (again: next)",
             Self::History => "timeline and generations (q closes)",
+            Self::Vars => "vars tab (r there: ask again)",
             Self::Act => "toggle act mode (asks first)",
             Self::Update => "update the machine (act mode)",
             Self::UpdateAll => "update all that are pending (act mode)",
@@ -201,6 +227,7 @@ impl Action {
             Self::Runners => &["R"],
             Self::Journal => &["J"],
             Self::History => &["H"],
+            Self::Vars => &["v"],
             Self::Act => &["A"],
             Self::Update => &["u"],
             Self::UpdateAll => &["U"],

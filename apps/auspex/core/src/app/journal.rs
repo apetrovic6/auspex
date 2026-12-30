@@ -97,8 +97,7 @@ pub(super) fn press(model: &mut Model) -> Command<Effect, Event> {
     let looked = look(row, unit.as_deref());
     let target = row.target.as_ref().ok().map(|r| r.target.clone());
 
-    let mut commands = close_commands(model);
-    commands.extend(super::history::close_commands(model));
+    let mut commands = model.close_views();
     let (state, pending) = match (looked, target) {
         (Ok(name), Some(target)) => {
             let generation = model.generation;

@@ -34,7 +34,8 @@ use crate::cache::{
 };
 use crate::nix::{EvalMachine, FlakeRef, eval_machines_json};
 use crate::process::{
-    Head, Line, Lines, OnExit, PIPE_GRACE, Spawned, command, describe_status, spawn, spawn_error,
+    Head, Line, Lines, OnExit, PIPE_GRACE, Spawned, address_space_limit, command, describe_status,
+    spawn, spawn_error,
 };
 use crate::text::{lossy, reason};
 
@@ -468,15 +469,9 @@ async fn run(
     })
 }
 
-/// The address space the evaluation may have: `eval.max_memory_mb`, or this process's own hard
-/// limit when that is lower (it cannot be raised). `None` where no limit can be set.
+/// The evaluation's address space limit (`eval.max_memory_mb`).
 fn memory_limit(params: &FilesParams<'_>) -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let wanted = u64::from(params.max_memory_mib.max(1)) << 20;
-    let hard = rustix::process::getrlimit(rustix::process::Resource::As).maximum;
-    Some(hard.map_or(wanted, |hard| wanted.min(hard)))
+    address_space_limit(params.max_memory_mib)
 }
 
 /// The listing is the least urgent thing auspex does: it yields the CPU to everything else.

@@ -43,6 +43,7 @@
 //!   fleet at a time.
 //! - [`forge`]: the CI badge: `HEAD` of the fleet checkout, the forge's combined commit status for it,
 //!   and the API token (read from a file that only its owner can reach).
+//! - [`vars`]: the vars tab's two reads, `clan vars check` and the generator names, without a value.
 //! - [`runners`]: the CI runners view: a forge entry's runners (paged) and its waiting jobs, bounded and
 //!   guarded for the token as the badge is.
 //! - [`dns`]: hostname resolution for the shared-IP lint.
@@ -145,6 +146,7 @@ pub mod prometheus;
 pub mod reboot;
 pub mod runners;
 pub mod ssh;
+pub mod vars;
 
 #[cfg(test)]
 mod patience;

@@ -40,3 +40,4 @@ pub mod runners;
 pub mod shell;
 pub mod theme;
 pub mod ui;
+pub mod vars;

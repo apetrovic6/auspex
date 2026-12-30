@@ -86,8 +86,7 @@ pub(super) fn press(model: &mut Model) -> Command<Effect, Event> {
     let darwin = row.machine.class == MachineClass::Darwin;
     let refused = unreachable(row);
     let target = row.target.as_ref().ok().map(|r| r.target.clone());
-    let mut commands = close_commands(model);
-    commands.extend(super::journal::close_commands(model));
+    let mut commands = model.close_views();
     let generation = model.generation;
 
     let timeline = RequestId(model.next_id);

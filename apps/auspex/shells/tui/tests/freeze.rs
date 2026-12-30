@@ -87,6 +87,7 @@ const SCREEN: Screen = Screen {
     help_open: false,
     journal: None,
     history: false,
+    vars: false,
     page: 20,
     matches: 3,
     listing_for: None,

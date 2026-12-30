@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use auspex_domain::history::{Generations, Timeline};
 use auspex_domain::journal::Journal;
 use auspex_domain::report::FleetReport;
+use auspex_domain::vars::VarsReport;
 
 use crate::effects::{ActionEnd, ActionKind, Generation};
 
@@ -51,6 +52,8 @@ pub struct ViewModel {
     pub journal: Option<JournalView>,
     /// The history view (`H`), while it is open.
     pub history: Option<HistoryView>,
+    /// The vars tab (`v`), while it is open.
+    pub vars: Option<VarsView>,
     /// The user asked to quit and nothing is left running. The shell exits once it has drawn
     /// this: every outstanding request has been cancelled, and an action that was running has
     /// been killed, reaped and answered.
@@ -109,6 +112,28 @@ pub enum GenerationsState {
     Unreachable(String),
     /// ssh connected and the probe did not complete: the reason. Nothing is asked.
     ProbeFailed(String),
+}
+
+/// The vars tab: the selected machine's generators. No value, public or secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VarsView {
+    /// The machine.
+    pub machine: String,
+    /// What is known.
+    pub state: VarsState,
+}
+
+/// What the vars tab shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarsState {
+    /// Asked, no answer yet.
+    Loading,
+    /// Not asked: an update holds `clan`.
+    Busy,
+    /// Answered.
+    Read(VarsReport),
+    /// Nothing could be asked, and why.
+    Failed(String),
 }
 
 /// The journal view: a failed unit of the selected machine.
