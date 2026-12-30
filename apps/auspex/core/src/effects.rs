@@ -569,6 +569,17 @@ pub enum InspectOp {
         /// Whether values may be sent. False for a path that looks secret.
         reveal: bool,
     },
+    /// One machine's side of a comparison, by an evaluator of its own that is gone when the
+    /// answer is in, and that neither fetches nor builds. Answered with
+    /// [`auspex_domain::inspect::Value::Compared`].
+    Compare {
+        flake: String,
+        machine: String,
+        class: MachineClass,
+        path: auspex_domain::inspect::Path,
+        /// Whether what looks secret may be sent.
+        reveal: bool,
+    },
     /// End the evaluator. Not answered.
     Close,
 }

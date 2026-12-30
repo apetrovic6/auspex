@@ -429,3 +429,133 @@ async fn esc_and_quit_leave_no_nix_behind() {
     shell.shutdown().await;
     assert_eq!(common::still_alive_after_wait(&second), [0i32; 0]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_option_across_the_machines() {
+    let mut v = View::open().await;
+    v.go("config.networking").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.networking.firewall").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.networking.firewall.enable").await;
+    v.keys("c").await;
+    let narrow = v.frame();
+    let rows = v.inspector().compare.expect("the comparison").rows;
+    let said = |name: &str| {
+        let row = rows.iter().find(|r| r.machine == name).expect("a row");
+        row.verdict.word()
+    };
+    for (machine, word) in [
+        ("alfrost", "reference"),
+        ("callisto", "equal"),
+        ("io", "no such option"),
+        ("luna", "differs"),
+        ("mars", "not known"),
+    ] {
+        assert_eq!(said(machine), word, "{machine}");
+    }
+    expect_file("snapshots", "compare_80.txt", &narrow);
+    let wide = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 120, 40);
+    expect_file("snapshots", "compare_120.txt", &wide);
+
+    // Esc is back where `c` was pressed.
+    v.key(KeyCode::Esc).await;
+    let inspector = v.inspector();
+    assert!(inspector.compare.is_none());
+    assert_eq!(inspector.selected, "config.networking.firewall.enable");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_compared_secret_is_hidden_until_v() {
+    let mut v = View::open().await;
+    for path in [
+        "config.users",
+        "config.users.users",
+        "config.users.users.root",
+    ] {
+        v.go(path).await;
+        v.key(KeyCode::Enter).await;
+    }
+    v.go("config.users.users.root.hashedPassword").await;
+    v.keys("c").await;
+    let hidden = v.frame();
+    assert!(hidden.contains("v shows it"), "{hidden}");
+    for word in ["equal", "differs", SECRET] {
+        assert!(!hidden.contains(word), "{word}: {hidden}");
+    }
+    v.keys("v").await;
+    let shown = v.frame();
+    assert!(shown.contains(SECRET) && shown.contains("equal"), "{shown}");
+    v.keys("v").await;
+    assert!(!v.frame().contains(SECRET));
+}
+
+#[tokio::test(start_paused = true)]
+async fn c_on_a_group_says_to_open_one() {
+    let mut v = View::open().await;
+    v.go("config.services").await;
+    v.keys("c").await;
+    let frame = v.frame();
+    assert!(frame.contains("a group of options: open one"), "{frame}");
+}
+
+/// A repl for the tree, which answers that every node is a set of one name; a comparison's,
+/// which runs with no network, never answers and has a child of its own.
+const COMPARE_HANGS: &str = r#"case "$*" in
+  *--offline*) echo $$ >> '@dir@/pids'; '@sleep@' 150 & echo $! >> '@dir@/pids'; wait ;;
+esac
+while IFS= read -r line; do
+  case "$line" in
+    'builtins.trace "'*)
+      m=${line#'builtins.trace "'}; m=${m%%'"'*}
+      printf 'trace: %s\n' "$m" >&2
+      printf '"%s"\n' "$m" ;;
+    '__auspex_d '*) printf '%s\n' '"{\"t\":\"set\",\"n\":1}\n[\"a\"]"' ;;
+    builtins.toJSON*) printf '%s\n' '"{\"rev\":\"abc\",\"full\":\"abc\"}"' ;;
+  esac
+done"#;
+
+/// Real time: the children are real processes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_left_or_quit_leaves_no_nix_behind() {
+    let Some(tools) = tools(&["sleep"]) else {
+        return;
+    };
+    let dir = tempdir();
+    let nix = tools.script(dir.path(), "nix", COMPARE_HANGS);
+    let demo = Demo {
+        inspect_with: Some(auspex_effects::inspect::Params {
+            program: nix.into_os_string(),
+            timeout: PATIENT,
+            max_memory_mib: 256,
+        }),
+        ..Demo::default()
+    };
+    let shell = settled_demo_with(demo).await;
+    let path = dir.path().join("pids");
+    let (mut ui, keymap) = (Ui::default(), Keymap::defaults());
+    type_keys(&shell, &mut ui, &keymap, "i");
+    let asked = async |shell: &Arc<Shell>| {
+        let deadline = std::time::Instant::now() + PATIENT;
+        loop {
+            let inspector = shell.view().inspector.expect("open");
+            if inspector.evaluating.is_none() && inspector.tree.rows.len() > 1 {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "no tree");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    asked(&shell).await;
+    type_keys(&shell, &mut ui, &keymap, "jc");
+    let first = pids(&path, 2).await;
+    type_keys(&shell, &mut ui, &keymap, "\u{1b}");
+    assert_eq!(common::still_alive_after_wait(&first), [0i32; 0]);
+    assert!(shell.view().inspector.unwrap().compare.is_none());
+
+    type_keys(&shell, &mut ui, &keymap, "c");
+    let second = pids(&path, 4).await;
+    shell.send(Event::Quit);
+    shell.shutdown().await;
+    assert_eq!(common::still_alive_after_wait(&second), [0i32; 0]);
+}

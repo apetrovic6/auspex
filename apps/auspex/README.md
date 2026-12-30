@@ -1117,6 +1117,7 @@ another machine, the end of an update of its machine or quitting closes it. `J` 
 | `v` | show a hidden value, or hide it again |
 | `p` | where the value was set (see below) |
 | `f` | what each file sets (see below) |
+| `c` | the option across machines (see below) |
 | Esc, `q` | leave (`Ctrl-C` quits auspex) |
 
 Opening a node evaluates its children one at a time; nothing below them is touched until you open it.
@@ -1190,10 +1191,33 @@ Enter on a row goes to the option in the tree, `p` opens the panel over the list
 tree). The list of rows is found first and the marks after it, those near the cursor first. The
 file list is the list you left when you go back to it. A changed flake drops the chosen file.
 
+**One option across machines: `c`.** On an option (in the tree, in its panel or on a file's row) `c`
+shows one row per machine of the list, the inspected one first as the reference, with the value and
+what it is beside the reference:
+
+| | |
+|---|---|
+| `equal`, `differs` | said only of two whole values; a set's names are compared in order, a derivation by its output path, a path as text |
+| `not set` | nix says the option has no value: no definition and no default |
+| `no such option`, `not there` | this machine has no option of the name, or has the option without that entry |
+| `hidden` | behind a secret-looking name: not asked for, and nothing is said of whether it matches, until `v` |
+| `not known` | with the reason: it failed, holds a function, is too large (64 KiB, 4000 values or 64 levels), or needs a download or a build |
+| `waiting`, `evaluating`, `not asked` | not there yet; a run asks 32 machines and `r` asks the next |
+
+Each machine is evaluated by a `nix repl` of its own, one after the other, with the inspector's time
+and memory limits, so a run takes about as long as loading the flake once per machine. These repls
+**neither fetch nor build** (the rules of the option diff, `D`): a machine that would need either is
+`not known`. The tree's own repl is not under those rules. If the flake changes during a run every
+verdict becomes `not known`. `x` leaves the machine being evaluated, `r` runs again, Esc goes back
+and ends the evaluator. `c` on a group of options says to open one. Nothing is compared unless you
+press `c`: not from `--json` and not from a refresh. It only reads, so it takes no lock and ignores
+freezes and act mode.
+
 **Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
 token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,
 or a word ending in `pass` (`passFile`, `smtpPass`, `dbpass`; not `bypass`, `compass`, `trespass`) shows `hidden` and is not even read from the evaluator until you press
-`v` on it. In the panel its definitions, the overridden ones too, and its default are not read until
+`v` on it. In a comparison `v` covers the whole run on screen; a set that holds a secret-looking name
+anywhere is hidden whole. In the panel its definitions, the overridden ones too, and its default are not read until
 `v`, and its errors say only that they are hidden; the description is the module's own text and is
 shown. An error of such a node says only that it is hidden. That is by name only: a secret under an innocent name is shown like any value, on your own
 terminal. Values never reach the action log, any other log, `--json` or a notification, and auspex

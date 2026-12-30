@@ -141,7 +141,7 @@ pub(super) async fn look(
                 .and_then(|b| parse_marked(&b))
                 .map(|m| Value::Marked(Box::new(m)))
         }
-        What::Node | What::Origin => Err("not a question about files".to_owned()),
+        What::Node | What::Origin | What::Compare => Err("not a question about files".to_owned()),
     })
 }
 

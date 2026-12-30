@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use auspex_core::{Event, InspectEvent, InspectorView};
+use auspex_domain::inspect::compare::{CompareRow, CompareView, Verdict};
 use auspex_domain::inspect::files::{FileLine, FilesView};
 use auspex_domain::inspect::origin::Tone;
 use auspex_domain::inspect::{PanelView, Row, RowKind};
@@ -47,6 +48,8 @@ pub struct Inspector {
     pub panel: bool,
     /// The files view is open: under the panel, its keys otherwise.
     pub files: bool,
+    /// The comparison is shown, over everything, and keys are its own: its first row shown.
+    compare: Option<usize>,
     /// The panel's first line shown.
     scroll: usize,
     /// `/` is open: printable keys are the filter's.
@@ -74,6 +77,11 @@ impl Inspector {
     /// What the core says is open, before a key is taken: each layer has a filter of its own.
     pub fn follow(&mut self, view: &InspectorView) {
         self.files = view.files.is_some();
+        let top = self.compare.unwrap_or_default();
+        self.compare = view.compare.is_some().then_some(top);
+        if self.compare.is_some() {
+            self.typing = false;
+        }
         let filter = view.files.as_ref().map_or(&view.filter, |f| &f.filter);
         // Also while typing: a layer can have been left since.
         filter.clone_into(&mut self.filter);
@@ -83,6 +91,9 @@ impl Inspector {
     pub fn key(&mut self, key: Key, keymap: &Keymap) -> Vec<Event> {
         // Half a two-key binding lasts one key, whatever takes that key.
         let pending = std::mem::take(&mut self.pending);
+        if self.compare.is_some() {
+            return self.compare_key(pending, key, keymap);
+        }
         if self.panel {
             return self.panel_key(pending, key, keymap);
         }
@@ -144,6 +155,9 @@ impl Inspector {
         if key == Key::plain(KeyCode::Char('f')) {
             return send(InspectEvent::Files);
         }
+        if key == Key::plain(KeyCode::Char('c')) {
+            return send(InspectEvent::Compare);
+        }
         let mut keys = pending;
         keys.push(key);
         let action = match keymap.lookup(&keys) {
@@ -197,6 +211,7 @@ impl Inspector {
             KeyCode::Esc | KeyCode::Left => return send(InspectEvent::CloseOrigin),
             KeyCode::Char('p') if !key.ctrl => return send(InspectEvent::CloseOrigin),
             KeyCode::Char('f') if !key.ctrl => return send(InspectEvent::Files),
+            KeyCode::Char('c') if !key.ctrl => return send(InspectEvent::Compare),
             KeyCode::Char('v') if !key.ctrl => return send(InspectEvent::Reveal),
             KeyCode::Char('x') if !key.ctrl && self.slow(Instant::now()) => {
                 return send(InspectEvent::GiveUp);
@@ -227,6 +242,45 @@ impl Inspector {
         Vec::new()
     }
 
+    /// A key while the comparison is shown.
+    fn compare_key(&mut self, pending: Vec<Key>, key: Key, keymap: &Keymap) -> Vec<Event> {
+        if key == Key::ctrl('c') {
+            return vec![Event::Quit];
+        }
+        let page = isize::try_from(self.page.max(1)).unwrap_or(1);
+        match key.code {
+            KeyCode::Up => return send(InspectEvent::Move(-1)),
+            KeyCode::Down => return send(InspectEvent::Move(1)),
+            KeyCode::PageUp => return send(InspectEvent::Move(-page)),
+            KeyCode::PageDown => return send(InspectEvent::Move(page)),
+            KeyCode::Home => return send(InspectEvent::First),
+            KeyCode::End => return send(InspectEvent::Last),
+            KeyCode::Esc | KeyCode::Left => return send(InspectEvent::Back),
+            KeyCode::Char('q' | 'h') if !key.ctrl => return send(InspectEvent::Back),
+            KeyCode::Char('v') if !key.ctrl => return send(InspectEvent::Reveal),
+            KeyCode::Char('x') if !key.ctrl => return send(InspectEvent::GiveUp),
+            _ => {}
+        }
+        let mut keys = pending;
+        keys.push(key);
+        match keymap.lookup(&keys) {
+            Lookup::Prefix => self.pending = keys,
+            Lookup::None => {}
+            Lookup::Action(action) => match action {
+                Action::Down => return send(InspectEvent::Move(1)),
+                Action::Up => return send(InspectEvent::Move(-1)),
+                Action::HalfPageDown => return send(InspectEvent::Move(page / 2 + 1)),
+                Action::HalfPageUp => return send(InspectEvent::Move(-(page / 2 + 1))),
+                Action::Top => return send(InspectEvent::First),
+                Action::Bottom => return send(InspectEvent::Last),
+                Action::Refresh => return send(InspectEvent::Again),
+                Action::Quit => return send(InspectEvent::Back),
+                _ => {}
+            },
+        }
+        Vec::new()
+    }
+
     /// Forgets half a two-key binding: a question has taken the keyboard.
     pub fn forget_pending(&mut self) {
         self.pending.clear();
@@ -251,6 +305,10 @@ impl Inspector {
     ) {
         frame.render_widget(Clear, area);
         // Once a frame: it remembers since when the same node is being evaluated.
+        if let Some(compare) = &view.compare {
+            self.draw_compare(frame, area, view, compare, theme, ticks);
+            return;
+        }
         let progress = |this: &mut Self, width| this.progress(view, theme, ticks, now, width);
         let Some(panel) = &view.panel else {
             self.scroll = 0;
@@ -318,9 +376,9 @@ impl Inspector {
         shown.resize(rows, Line::default());
         shown.push(progress(self, width));
         let keys = if more {
-            "↓ more  v reveal  r again  f files  esc close"
+            "↓ more  v reveal  r again  f files  c compare  esc close"
         } else {
-            "↑↓ scroll  v reveal  r again  f files  esc close"
+            "↑↓ scroll  v reveal  r again  f files  c compare  esc close"
         };
         shown.push(Line::from(Span::styled(
             cut(keys, width),
@@ -526,7 +584,7 @@ impl Inspector {
             format!("filter: {}_  (enter keep, esc clear)", self.filter)
         } else {
             let keys = if files.rows {
-                "enter tree  p origin  / filter  r again  esc back"
+                "enter tree  p origin  c compare  / filter  r again  esc back"
             } else {
                 "enter open  a nixpkgs  / filter  r again  esc back"
             };
@@ -537,6 +595,93 @@ impl Inspector {
             }
         };
         lines.push(dim(&keys));
+        keep_last(&mut lines, height);
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_compare(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        view: &InspectorView,
+        compare: &CompareView,
+        theme: &Theme,
+        ticks: u64,
+    ) {
+        let width = usize::from(area.width.saturating_sub(2));
+        let title = cut(&format!(" compare {} ", compare.title), width);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(title, theme.style(Role::Title)))
+            .border_style(theme.style(Role::Dim))
+            .style(theme.base());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let width = usize::from(inner.width);
+        let height = usize::from(inner.height);
+        let dim = |text: &str| Line::from(Span::styled(cut(text, width), theme.style(Role::Dim)));
+
+        // How far it is, the rows, a divider, the cursor's value in full, what runs and the
+        // keys.
+        let short = height <= SHORT_ROWS;
+        // The value takes what the rows leave, and as much as under the tree when they leave
+        // less.
+        let detail_rows = if short {
+            0
+        } else {
+            height
+                .saturating_sub(compare.rows.len() + 5)
+                .max(DETAIL_ROWS.min(height / 4))
+        };
+        let divider = usize::from(!short);
+        let source = view.source.as_deref().unwrap_or_default();
+        let head = format!(
+            "{} · {}",
+            compare.progress,
+            compare.note.as_deref().unwrap_or(source)
+        );
+        let mut lines = vec![dim(&head)];
+        self.page = height.saturating_sub(1 + detail_rows + divider + 2).max(1);
+        let mut top = self
+            .compare
+            .unwrap_or_default()
+            .min(compare.rows.len().saturating_sub(self.page))
+            .min(compare.cursor);
+        if compare.cursor >= top + self.page {
+            top = compare.cursor + 1 - self.page;
+        }
+        self.compare = Some(top);
+        let names = compare
+            .rows
+            .iter()
+            .map(|r| r.machine.width())
+            .max()
+            .unwrap_or_default()
+            .min(width / 3);
+        for (i, row) in compare.rows.iter().enumerate().skip(top).take(self.page) {
+            lines.push(compare_line(row, i == compare.cursor, names, width, theme));
+        }
+        lines.resize(1 + self.page, Line::default());
+        if !short {
+            lines.push(dim(&"─".repeat(width)));
+        }
+        let mut detail: Vec<Line> = compare
+            .detail
+            .iter()
+            .flat_map(|l| wrap_indented(l, width.max(1)))
+            .map(|l| Line::from(Span::styled(l, theme.style(Role::Text))))
+            .collect();
+        if detail.len() > detail_rows && detail_rows > 0 {
+            detail.truncate(detail_rows - 1);
+            detail.push(dim("…"));
+        }
+        detail.resize(detail_rows, Line::default());
+        lines.extend(detail);
+        lines.push(compare.evaluating.as_ref().map_or_else(Line::default, |m| {
+            let text = format!("{} evaluating {m}", spinner(ticks));
+            Line::from(Span::styled(cut(&text, width), theme.style(Role::Warning)))
+        }));
+        lines.push(dim("↑↓ move  v reveal  r again  x skip  esc back"));
         keep_last(&mut lines, height);
         frame.render_widget(Paragraph::new(lines), inner);
     }
@@ -613,6 +758,7 @@ fn footer(filter: &str, width: usize) -> String {
         ("r again", 0),
         ("p origin", 4),
         ("f files", 3),
+        ("c compare", 3),
         ("v reveal", 5),
         ("esc leave", 6),
     ];
@@ -677,6 +823,45 @@ const fn tone_role(tone: Tone) -> Role {
         Tone::Text => Role::Text,
         Tone::Dim => Role::Dim,
         Tone::Error => Role::Error,
+    }
+}
+
+/// A machine of the comparison: its name, what is said of it, its value.
+fn compare_line(
+    row: &CompareRow,
+    selected: bool,
+    names: usize,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    const WORD: usize = "no such option".len();
+    let cursor = if selected { ">" } else { " " };
+    let name = cut(&row.machine, names);
+    let pad = names.saturating_sub(name.width());
+    let head = cut(&format!("{cursor} {name}{:pad$}  ", ""), width);
+    let word = cut(
+        &format!("{:WORD$}  ", row.verdict.word()),
+        width.saturating_sub(head.width()),
+    );
+    let rest = cut(
+        &row.value,
+        width.saturating_sub(head.width() + word.width()),
+    );
+    let role = match row.verdict {
+        Verdict::Differs => Role::Warning,
+        Verdict::NotKnown => Role::Error,
+        Verdict::Reference | Verdict::Equal => Role::Text,
+        _ => Role::Dim,
+    };
+    let line = Line::from(vec![
+        Span::styled(head, theme.style(Role::Text)),
+        Span::styled(word, theme.style(role)),
+        Span::styled(rest, theme.style(Role::Text)),
+    ]);
+    if selected {
+        line.style(theme.style(Role::Selected))
+    } else {
+        line
     }
 }
 
@@ -810,6 +995,7 @@ mod tests {
             filter: String::new(),
             panel: None,
             files: None,
+            compare: None,
             evaluating: None,
             notice: None,
             loading: false,

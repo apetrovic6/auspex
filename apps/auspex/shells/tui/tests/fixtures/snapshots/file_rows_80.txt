@@ -19,6 +19,6 @@
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│enter tree  p origin  / filter  r again  esc back                             │
+│enter tree  p origin  c compare  / filter  r again  esc back                  │
 └──────────────────────────────────────────────────────────────────────────────┘
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

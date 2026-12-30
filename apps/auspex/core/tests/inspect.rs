@@ -4,8 +4,9 @@ mod support;
 
 use auspex_core::effects::{InspectOp, InspectRequest};
 use auspex_core::{Event, InspectEvent};
+use auspex_domain::inspect::compare::{Compared, Verdict};
 use auspex_domain::inspect::files::{FileList, FileRows, Found, Module, RowFound, What};
-use auspex_domain::inspect::{Answer, Value};
+use auspex_domain::inspect::{Answer, Loaded, Value};
 use crux_core::Request;
 use support::*;
 
@@ -21,8 +22,13 @@ fn take(shell: &mut Shell) -> Request<InspectRequest> {
 
 /// The inspector open on a machine, its root answered and the first child being evaluated.
 fn opened() -> (Shell, Request<InspectRequest>) {
+    opened_at(0)
+}
+
+fn opened_at(row: usize) -> (Shell, Request<InspectRequest>) {
     let mut shell = Shell::new();
     shell.start_with(bare_config(), THREE);
+    shell.send(Event::MoveDown(row));
     send(&mut shell, InspectEvent::Open);
     let mut root = take(&mut shell);
     let answer = Answer {
@@ -174,4 +180,111 @@ fn a_secret_rows_mark_is_asked_with_errors_hidden() {
         panic!("not a question about files");
     };
     assert!(!reveal);
+}
+
+/// The question a comparison has out, and which machine it is about.
+fn compared(shell: &mut Shell) -> (Request<InspectRequest>, String) {
+    let asked = take(shell);
+    let InspectOp::Compare { machine, .. } = &asked.operation.op else {
+        panic!("not a comparison: {:?}", asked.operation.op);
+    };
+    let machine = machine.clone();
+    (asked, machine)
+}
+
+fn found(shell: &mut Shell, request: &mut Request<InspectRequest>, text: &str) {
+    let answer = Answer {
+        source: None,
+        node: Ok(Value::Compared(Box::new(Compared::Value {
+            text: text.to_owned(),
+            secret: false,
+        }))),
+        loaded: Some(Loaded {
+            repl: 1,
+            fingerprint: Some("a".to_owned()),
+        }),
+    };
+    shell.resolve(request, answer);
+}
+
+fn verdicts(shell: &Shell) -> Vec<Verdict> {
+    let inspector = shell.view().inspector.expect("the inspector");
+    let compare = inspector.compare.expect("the comparison");
+    compare.rows.iter().map(|r| r.verdict).collect()
+}
+
+/// The inspector with its cursor on `a`, the tree's next node out, and `c` pressed.
+fn comparing() -> (Shell, Request<InspectRequest>) {
+    comparing_at(0)
+}
+
+/// The same, on the machine this many rows down the list.
+fn comparing_at(row: usize) -> (Shell, Request<InspectRequest>) {
+    let (mut shell, child) = opened_at(row);
+    send(&mut shell, InspectEvent::Move(1));
+    send(&mut shell, InspectEvent::Compare);
+    (shell, child)
+}
+
+#[test]
+fn c_asks_one_machine_at_a_time_the_one_shown_first() {
+    let (mut shell, child) = comparing_at(2);
+    // The node the tree had out goes on beside it; the tree asks nothing new meanwhile.
+    assert_eq!(shell.cancels, []);
+    let mut first = take(&mut shell);
+    let InspectOp::Compare {
+        machine,
+        path,
+        reveal,
+        ..
+    } = first.operation.op.clone()
+    else {
+        panic!("not a comparison");
+    };
+    assert_eq!(auspex_domain::inspect::show_path("c", &path), "c.a");
+    assert!(!reveal);
+    let shown = shell.view().inspector.unwrap().machine;
+    assert_eq!(machine, shown);
+    found(&mut shell, &mut first, "1");
+    let (mut second, other) = compared(&mut shell);
+    assert_ne!(other, shown);
+    found(&mut shell, &mut second, "2");
+    let (mut third, _) = compared(&mut shell);
+    found(&mut shell, &mut third, "1");
+    assert_eq!(shell.inspects.len(), 0);
+    assert_eq!(
+        verdicts(&shell),
+        [Verdict::Reference, Verdict::Differs, Verdict::Equal]
+    );
+    drop(child);
+}
+
+#[test]
+fn x_skips_esc_goes_back_and_closing_cancels() {
+    let (mut shell, _child) = comparing();
+    let (first, _) = compared(&mut shell);
+    send(&mut shell, InspectEvent::GiveUp);
+    assert_eq!(shell.cancels, [first.operation.id]);
+    let (second, _) = compared(&mut shell);
+    send(&mut shell, InspectEvent::Back);
+    assert_eq!(shell.cancels, [first.operation.id, second.operation.id]);
+    assert!(shell.view().inspector.unwrap().compare.is_none());
+    assert_eq!(shell.inspects.len(), 0, "the tree's node is still out");
+
+    send(&mut shell, InspectEvent::Compare);
+    let (third, _) = compared(&mut shell);
+    send(&mut shell, InspectEvent::Close);
+    assert!(shell.cancels.contains(&third.operation.id));
+}
+
+#[test]
+fn c_on_the_root_compares_nothing() {
+    let (mut shell, _child) = opened();
+    send(&mut shell, InspectEvent::Compare);
+    assert!(
+        shell.view().inspector.unwrap().compare.is_none(),
+        "the root is no option"
+    );
+    let inspector = shell.view().inspector.unwrap();
+    assert!(inspector.notice.unwrap().contains("move to one"));
 }

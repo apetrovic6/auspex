@@ -8,6 +8,7 @@
 //! Values are never printed by [`std::fmt::Debug`]: they can hold secrets, and a `Debug` of the
 //! core's model or of an event is the one way a value could reach a log by accident.
 
+pub mod compare;
 pub mod files;
 pub mod origin;
 
@@ -16,6 +17,7 @@ use std::fmt;
 
 use serde_json::Value as Json;
 
+use self::compare::Compared;
 use self::files::{ByFile, FileList, FileRows, FilesView, Marked, What};
 use self::origin::{Origin, PanelLine};
 use crate::text::sanitize_line;
@@ -69,6 +71,8 @@ pub enum Value {
     FileRows(Box<FileRows>),
     /// Whether one file's definition of an option counts.
     Marked(Box<Marked>),
+    /// One machine's side of a comparison, which was what was asked.
+    Compared(Box<Compared>),
 }
 
 impl fmt::Debug for Value {
@@ -86,6 +90,7 @@ impl fmt::Debug for Value {
             Self::Files(_) => "Files(..)",
             Self::FileRows(_) => "FileRows(..)",
             Self::Marked(_) => "Marked(..)",
+            Self::Compared(_) => "Compared(..)",
         })
     }
 }
@@ -1089,6 +1094,23 @@ impl Tree {
         Some(path)
     }
 
+    /// The option `c` compares: the panel's, the file's row under the cursor, or the tree's
+    /// node. `None` on the root and on a list of files.
+    pub fn subject(&mut self) -> Option<Path> {
+        let path = if let Some(panel) = &self.panel {
+            Some(panel.path.clone())
+        } else if let Some(by) = &self.by_file {
+            by.row_path()
+        } else {
+            self.on()
+        };
+        let path = path.filter(|p| !p.is_empty());
+        self.notice = path
+            .is_none()
+            .then(|| "c compares an option: move to one".to_owned());
+        path
+    }
+
     /// Enter: opens a set or list, or looks at a node that has not been looked at.
     pub fn open(&mut self) {
         let Some(path) = self.on() else {
@@ -1447,9 +1469,11 @@ fn describe(value: &Value) -> (RowKind, String, Vec<String>) {
         Value::Scalar(text) | Value::Path(text) => leaf(text.clone()),
         Value::Function => leaf("«function»".to_owned()),
         // A node's state never holds one: it is the panel's.
-        Value::Origin(_) | Value::Files(_) | Value::FileRows(_) | Value::Marked(_) => {
-            leaf(String::new())
-        }
+        Value::Origin(_)
+        | Value::Files(_)
+        | Value::FileRows(_)
+        | Value::Marked(_)
+        | Value::Compared(_) => leaf(String::new()),
         Value::Derivation(name) => leaf(format!("«derivation {name}»")),
         Value::Withheld => (
             RowKind::Hidden,

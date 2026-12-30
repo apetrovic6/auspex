@@ -153,6 +153,7 @@ pub mod runners;
 pub mod ssh;
 pub mod vars;
 
+mod offline;
 #[cfg(test)]
 mod patience;
 mod process;
