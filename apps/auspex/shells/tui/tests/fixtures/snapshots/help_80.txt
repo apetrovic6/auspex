@@ -8,7 +8,7 @@
 │G end      last row (5G: row 5)         U             update all (act mode)   │
 │/          search names                 b             build it here           │
 │n          next match                   s             ssh to it (act mode)    │
-│N          previous match               X             reboot (act mode)       │
+│N          previous match               X B           reboot / roll back      │
 │enter tab  machine detail (narrow)      f             freeze or unfreeze      │
 │L          log tab (Tab: notes)         r             scan again              │
 │d          update diff (q closes)       :             command (:q, :refresh)  │

@@ -52,7 +52,7 @@ reference, so **a machine file that is not tracked yet is not evaluated** (the s
 
 auspex starts in **observe** mode, always: act mode is never persisted, and `--plain` and `--json` can
 never leave it. `A` asks `turn on act mode? y/N`; the status bar then shows `ACT` in a warning
-colour, and `A` turns it off again at once. In observe mode `u`, `s` and `X` only say `act mode is off (A)`.
+colour, and `A` turns it off again at once. In observe mode `u`, `s`, `X` and `B` only say `act mode is off (A)`.
 
 | Key | What it does |
 |---|---|
@@ -61,6 +61,7 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s` and `X` onl
 | `b` | Builds the machine's pending system here (`nix build --no-link --print-out-paths --no-write-lock-file <fleet>#nixosConfigurations.luna.config.system.build.toplevel`; `darwinConfigurations.<m>.system` for darwin). Changes nothing on any machine, so it needs no act mode. Refused for a machine of another system than this one. |
 | `s` | Act mode only. Suspends the TUI and opens `ssh` to the selected machine (see below); when ssh ends the TUI is back, and the status bar says `ssh to luna exited (code N)`. |
 | `X` | Act mode only. Reboots the machine, after its name is typed (see *Rebooting a machine* below). |
+| `B` | Act mode only. Rolls the machine back to the generation chosen in `H`, or the one an offer names, after its name is typed (see *Rolling back* below). |
 | `f` | Freezes the machine: `u` refuses it from then on (`luna is frozen; f to unfreeze`) and a later `U` will skip it. Shows `❄` in the list and `frozen` in the detail panel. **Needs no act mode**, because it only prevents changes. On a frozen machine `f` asks `unfreeze luna? updates to it will be possible again. y/N` (answered like every question: only once it could be read). A freeze is kept across restarts, per fleet, in `$XDG_STATE_HOME/auspex/state.toml` (see *Freezing* below), and every freeze and unfreeze is a row in the action log. |
 | `L` | The Log tab: the streamed output of the current and last action, standard error in its own colour, the last 10 000 lines of each, following the tail until you scroll up (`k`, `Ctrl-u`, `gg`; `G` follows again). `Tab` switches to the adapters' notes. |
 | `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
@@ -1056,8 +1057,8 @@ join `systemd-journal`); or what else failed.
 `H` (action `history`, remappable) opens two sections for the selected machine; pressed again it
 reads both again. `q` or `Esc` closes it, the scroll keys move it, `Tab` (the `detail` key,
 named in the footer) jumps between the two sections, and every other key does nothing until it is
-closed. It is read-only, needs no act mode, and nothing on it rolls anything
-back. Neither a refresh nor `--json` asks for any of it.
+closed. Opening and reading it needs no act mode and changes nothing; `B` on a chosen generation
+(see *Rolling back* below) is what acts. Neither a refresh nor `--json` asks for any of it.
 
 **Timeline (from this computer's log).** The newest 100 rows of the action log for the machine:
 deploys, builds, reboots, freezes and unfreezes, with when (UTC), the result, how long, who and
@@ -1080,11 +1081,12 @@ generation it made and its closure size, when known:
 **Generations on the machine.** The newest 100 of `/nix/var/nix/profiles/system-*-link` (the rest
 are counted as `older not shown`): number, the link's date by the machine's clock (said when that
 clock is more than two minutes off), the NixOS or darwin version or else the store name, and
-`[current]` (`/run/current-system`), `[booted]` (`/run/booted-system`, NixOS) and
-`[boot default]` (the generation the system profile points at, which the boot loader was last
-installed from; a choice made by hand in the boot menu or with `bootctl` is not seen; NixOS).
+`[current]` (`/run/current-system`), `[booted]` (`/run/booted-system`, NixOS), and for the
+generation the system profile points at (NixOS) `[boot default]` when it is also what runs, else
+`[profile]`: after a switch that failed, the boot loader may still start the system that ran
+before. What the boot loader itself was told, by hand or with `bootctl`, is not read.
 When several generations share the running store path, only the one the profile link names is
-marked, if it is one of them. A current, booted or boot-default generation that is not in the
+marked, if it is one of them. A current, booted or profile generation that is not in the
 list is named below it (`not listed`).
 The query is one constant script on the probe's ssh, using shell builtins, `readlink`, `stat`,
 `date` and `sort`; no `nix-env`, no root. It is bounded (256 KiB, 60 s after `timeouts.ssh_approval`
@@ -1189,6 +1191,100 @@ fleet), so after editing it, leave and open the view again: `r` re-evaluates the
 same, the tree is reloaded from the root, with what was open still open, and the view says so. Like
 any evaluation it can build what the configuration imports from derivations. `--demo` has a small
 made-up tree.
+
+## Rolling back: `B`
+
+In `H`, `Tab` moves the keys between the timeline and the generations; on the generations the
+scroll keys move a cursor (`›`), and `B` (action `rollback`, remappable) asks about the generation
+under it. A `[gone]` generation has no system left in the store. `B` is an action like `u`: act
+mode, the machine's name typed, the freeze file read again, the fleet's lock, one action at a
+time, a `rollback` row in the action log, a notification, the Log tab. A frozen machine, a
+generation that runs already, is gone or is not listed, and a Mac are refused with the reason (for
+a Mac, with the command to run on it: `sudo darwin-rebuild --switch-generation N`).
+
+The dialog shows both generations (number, date, version, commit), the chosen store path, the
+address rules `u` and `X` have, and whether the kernel differs from the booted one. When the
+system profile does not point at what runs (as after a switch that failed) it says that too, and
+what runs can then be chosen, to put the profile back. **The fleet's code stays as it is**: the
+next update deploys it again.
+
+On the machine: `nix-env -p /nix/var/nix/profiles/system --switch-generation N`, then that
+generation's `switch-to-configuration switch` under `systemd-run`, in the unit `nixos-rebuild`
+uses. The unit's output goes to the journal, which auspex follows: the switch holds no pipe to
+the ssh, so it goes on when the connection is lost.
+
+Before either, the script checks, and otherwise changes nothing:
+
+- it is root (nothing asks for a password; `sudo` is never used) and systemd runs;
+- no switch is running: `nixos-rebuild`'s unit, and clan's `clan-switch-*` and `clan-boot-*`
+  (which is also how `u` deploys);
+- the lock every `switch-to-configuration` takes (`/run/nixos/switch-to-configuration.lock`) can
+  be had; it is held over the checks and `nix-env`;
+- generation N still is the confirmed store path and a NixOS system, and the profile and the
+  running system are still what the dialog showed;
+- that system's pre-switch checks pass. When critical components differ (`switchInhibitors`) a
+  live switch is refused, and auspex names the command for switching at the next boot.
+
+While a preview of the machine runs, or a cancelled one may still hold that lock, `B` is
+refused (with the time left), as `u` is.
+
+The dialog also says that the generation's ssh access is not compared (the update's lockout
+check says nothing about an older system), and, when the profile is ahead of what runs, that a
+deploy may be under way. Generations from before about NixOS 25.05 cannot be rolled back to from
+here: their `switch-to-configuration` has no `check`.
+
+**The first try on a real machine.** Take one with a console you can reach, not a Kubernetes
+node, router or DNS, with nobody deploying. Deploy a harmless change with `u`, so the generation
+before it is close. As root over ssh, see that `echo "[$NIXOS_NO_CHECK]"` is empty, that
+`command -v flock systemd-run journalctl` finds all three, that `<old
+system>/bin/switch-to-configuration check` exits 0, and note
+`readlink /run/current-system /nix/var/nix/profiles/system`. Keep a second root ssh with
+`journalctl -f -u nixos-rebuild-switch-to-configuration` open. Try a refusal first: `flock
+/run/nixos/switch-to-configuration.lock sleep 120` there, then `B`; both links must be unchanged.
+Roll back, check both links, `systemctl --failed`, the boot loader's default, that
+`/run/auspex-rollback.result` ends in 0 and that `H` says `[current] [boot default]`; reboot once;
+`u` forward again. Only then try cutting the ssh master during a switch. By hand if it goes wrong:
+`nix-env -p /nix/var/nix/profiles/system --switch-generation N`, that system's
+`bin/switch-to-configuration boot`, then a reboot; or the boot menu.
+
+**What this leaves open.** The switch takes the lock itself, so the script releases it just
+before: a switch that another program starts in that moment runs, and auspex's fails with the
+profile already moved. A deploy that has set the profile and not yet started its switch is seen
+only by the profile.
+
+Success is said only when the machine is then seen running the chosen path with no switch
+running. After a lost connection the unit must also have recorded that it ended with status 0;
+otherwise auspex says it is not known and names `journalctl -u
+nixos-rebuild-switch-to-configuration`. After a failed switch it says what runs, where the
+profile points, and that **what boots next is not known**: nothing is undone, and the boot
+loader is installed only if the switch got that far. Cancelling or quitting stops auspex's part
+only: a switch already started goes on.
+
+### The offer after an update
+
+After an update (`u`, or a machine of `U` that failed) the machine is looked at four times over
+`timeouts.settle` seconds (`0` turns this off). If units fail that had not failed before, or it
+stops answering, one line says so:
+
+```
+luna: 2 units failed after this update. B: roll back to generation 57
+```
+
+The generation named is the one that ran **before this update**, found by its store path. `u`
+reads it as its checks start; when it could not, the line says it is from the last probe and may
+be old. When it is not known or no longer listed, the line points to `H` instead. `B` opens the
+same dialog, never the action.
+
+The watch **never asks for an ssh approval**: it looks only over a connection that is already
+there, and otherwise the line says the machine was not looked at (`r`: refresh). A machine that
+does not answer cannot be rolled back over ssh: the line says so and names the way by hand (an
+older generation in the boot menu, or the console). After a failed update whose machine was never
+seen on the new system, it says that whether the update reached it is not known.
+
+Every later probe is compared with what had failed before, so a refresh can raise the line as
+well as take it away. `Esc` drops one line (the selected machine's, else the first); a new update
+or rollback of the machine drops its offer, a reboot does not. Nothing is ever rolled back by
+itself.
 
 ## Commits behind
 

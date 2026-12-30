@@ -84,6 +84,7 @@ async fn saved(shell: &Arc<Shell>) {
 const NOTHING: [String; 0] = [];
 
 const SCREEN: Screen = Screen {
+    offer: false,
     help_open: false,
     journal: None,
     history: false,
@@ -1429,6 +1430,7 @@ async fn the_shell_never_starts_clan_for_a_machine_frozen_in_the_file() {
     ));
     let ran = dir.path().join("clan-ran");
     let op = |id| ActionRequest {
+        rollback: None,
         id: RequestId(id),
         kind: ActionKind::Update,
         machine: "alfrost".to_owned(),

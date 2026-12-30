@@ -22,7 +22,7 @@
 │                               │U             update all that are pending (act mode)  │                               │
 │                               │b             build its pending system here           │                               │
 │                               │s             ssh to the machine (act mode)           │                               │
-│                               │X             reboot it (act mode, type name)         │                               │
+│                               │X B           reboot / roll back (act mode)           │                               │
 │                               │f             freeze the machine (asks to unfreeze)   │                               │
 │                               │r             scan again                              │                               │
 │                               │:             command (:q, :refresh)                  │                               │

@@ -79,6 +79,7 @@ async fn the_real_backend_previews_with_the_programs_it_was_given() {
             .unwrap(),
     ));
     let op = ActionRequest {
+        rollback: None,
         wait_seconds: 0,
         poll_seconds: 0,
         id: RequestId(1),

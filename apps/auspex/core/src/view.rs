@@ -71,6 +71,9 @@ pub struct ViewModel {
     pub access: Option<AccessView>,
     /// What an update would restart, while that is open.
     pub preview: Option<PreviewView>,
+    /// Machines that went wrong after an update, in name order. Gone with a new update of the
+    /// machine, a refresh that shows it well, or [`Event::OfferDismiss`](crate::Event).
+    pub offers: Vec<OfferView>,
     /// The user asked to quit and nothing is left running. The shell exits once it has drawn
     /// this: every outstanding request has been cancelled, and an action that was running has
     /// been killed, reaped and answered.
@@ -101,6 +104,55 @@ pub struct HistoryView {
     pub timeline: TimelineState,
     /// Its system generations.
     pub generations: GenerationsState,
+    /// The generation the rollback key acts on, as an index into the list once it is read.
+    pub cursor: usize,
+}
+
+/// A machine that went wrong after an update, and what can be done about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferView {
+    /// The machine.
+    pub machine: String,
+    /// A Mac: no boot menu, and no rollback from here.
+    pub darwin: bool,
+    /// What is wrong.
+    pub trouble: OfferTrouble,
+    /// Whether it is still being looked at.
+    pub watching: bool,
+}
+
+/// What an [`OfferView`] is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferTrouble {
+    /// Units failed that had not before the update.
+    Units {
+        /// How many.
+        count: usize,
+        /// Whether what had failed before the update is known; if not, some may be old.
+        baseline_known: bool,
+        /// The generation that ran before the update.
+        generation: OfferedGeneration,
+        /// What ran before is from a probe of unknown age: the machine could not be read as
+        /// the update began.
+        stale: bool,
+    },
+    /// It does not answer: it cannot be rolled back over ssh.
+    Unreachable,
+    /// It does not answer, and whether the failed update reached it is not known.
+    Unconfirmed,
+    /// It was not looked at: there is no ssh connection to it, and none was asked for.
+    NotLooked,
+}
+
+/// The generation an offer names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferedGeneration {
+    /// The generations are being read.
+    Looking,
+    /// The one that ran before the update, by its store path.
+    Number(u64),
+    /// What ran before is not known, or is in no listed generation, or cannot be rolled back to.
+    Unknown,
 }
 
 /// What the timeline section shows.
@@ -381,6 +433,8 @@ pub enum ConfirmKind {
     UpdateTyped,
     /// The reboot of a machine: its name has to be typed, always.
     RebootTyped,
+    /// A rollback: the machine's name has to be typed, always.
+    RollbackTyped,
     /// The checks refused the update. There is no way to proceed; any key closes the dialog.
     Refused,
     /// Quit while an action runs.

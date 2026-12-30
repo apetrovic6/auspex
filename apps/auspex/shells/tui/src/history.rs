@@ -6,7 +6,9 @@
 
 use std::fmt::Write as _;
 
-use auspex_core::{GenerationsState, HistoryView, TimelineState};
+use auspex_core::{
+    GenerationsState, HistoryView, OfferTrouble, OfferView, OfferedGeneration, TimelineState,
+};
 use auspex_domain::history::{
     Ended, Entry, Generations, Kind as Action, SystemGeneration, Timeline, made_by, utc,
 };
@@ -18,8 +20,12 @@ use auspex_domain::text::{sanitize_line, sanitized_tail};
 pub enum Kind {
     /// A section's name.
     Heading,
+    /// The heading of the generations: where the other section starts.
+    Section,
     /// A row.
     Row,
+    /// The generation the rollback key acts on.
+    Cursor,
     /// auspex's own words.
     Note,
     /// A failure.
@@ -38,13 +44,23 @@ pub fn title(view: &HistoryView) -> String {
 /// The view's text, unwrapped.
 #[must_use]
 pub fn lines(view: &HistoryView) -> Vec<(Kind, String)> {
+    lines_with(view, false)
+}
+
+/// [`lines`], with the cursor marked in the generations when `cursor` says the keys move it.
+#[must_use]
+pub fn lines_with(view: &HistoryView, cursor: bool) -> Vec<(Kind, String)> {
     let mut out = vec![(
         Kind::Heading,
         "timeline (from this computer's log)".to_owned(),
     )];
     let generations = match &view.generations {
         GenerationsState::Read(g) => Some(g),
-        _ => None,
+        GenerationsState::Loading
+        | GenerationsState::NotProbed
+        | GenerationsState::Unreachable(_)
+        | GenerationsState::ProbeFailed(_)
+        | GenerationsState::Failed(_) => None,
     };
     match &view.timeline {
         TimelineState::Loading => out.push((Kind::Note, "loading…".to_owned())),
@@ -52,7 +68,7 @@ pub fn lines(view: &HistoryView) -> Vec<(Kind, String)> {
         TimelineState::Read(t) => timeline(&mut out, t, generations),
     }
     out.push((Kind::Row, String::new()));
-    out.push((Kind::Heading, "generations on the machine".to_owned()));
+    out.push((Kind::Section, "generations on the machine".to_owned()));
     match &view.generations {
         GenerationsState::Loading => out.push((
             Kind::Note,
@@ -67,7 +83,9 @@ pub fn lines(view: &HistoryView) -> Vec<(Kind, String)> {
             trouble(&mut out, "the probe failed on this machine:", why);
         }
         GenerationsState::Failed(why) => trouble(&mut out, "could not read them:", why),
-        GenerationsState::Read(g) => listed(&mut out, g, view.darwin),
+        GenerationsState::Read(g) => {
+            listed(&mut out, g, view.darwin, cursor.then_some(view.cursor));
+        }
     }
     out
 }
@@ -135,7 +153,7 @@ fn result(e: &Entry) -> String {
         Some(end) if e.result != Some(Ended::Interrupted) => {
             format!("{word}, {}", took(end.saturating_sub(e.started)))
         }
-        _ => word.to_owned(),
+        Some(_) | None => word.to_owned(),
     }
 }
 
@@ -192,7 +210,7 @@ fn size(bytes: u64) -> String {
     format!("{}.{} {name}", tenths / 10, tenths % 10)
 }
 
-fn listed(out: &mut Vec<(Kind, String)>, g: &Generations, darwin: bool) {
+fn listed(out: &mut Vec<(Kind, String)>, g: &Generations, darwin: bool, cursor: Option<usize>) {
     if let Some(ahead) = g.clock_ahead {
         let side = if ahead > 0 { "ahead of" } else { "behind" };
         out.push((
@@ -206,17 +224,27 @@ fn listed(out: &mut Vec<(Kind, String)>, g: &Generations, darwin: bool) {
     if g.list.is_empty() {
         out.push((Kind::Note, "no generations".to_owned()));
     }
-    for generation in &g.list {
-        out.push((Kind::Row, row(generation, g, darwin)));
+    let current = marked(g, g.current.as_ref());
+    let booted = marked(g, g.booted.as_ref());
+    for (i, generation) in g.list.iter().enumerate() {
+        let row = row(generation, g, darwin, &current, &booted);
+        match cursor {
+            Some(at) if at == i => out.push((Kind::Cursor, format!("›{row}"))),
+            Some(_) => out.push((Kind::Row, format!(" {row}"))),
+            None => out.push((Kind::Row, row)),
+        }
     }
     if g.older > 0 {
         out.push((Kind::Note, format!("{} older not shown", g.older)));
     }
-    for (word, path) in [("current", &g.current), ("booted", &g.booted)] {
+    for (word, path, marks) in [
+        ("current", &g.current, &current),
+        ("booted", &g.booted, &booted),
+    ] {
         if let Some(path) = path
-            && marked(g, Some(path)).is_empty()
+            && marks.is_empty()
         {
-            let note = format!("{word}: {} (not listed)", name(path));
+            let note = format!("{word}: {} (not listed)", path.name());
             out.push((Kind::Note, note));
         }
     }
@@ -226,16 +254,9 @@ fn listed(out: &mut Vec<(Kind, String)>, g: &Generations, darwin: bool) {
     {
         out.push((
             Kind::Note,
-            format!("boot default: generation {n} (not listed)"),
+            format!("system profile: generation {n} (not listed)"),
         ));
     }
-}
-
-/// The name after the hash.
-fn name(path: &StorePath) -> &str {
-    path.as_str()
-        .split_once('-')
-        .map_or_else(|| path.as_str(), |(_, name)| name)
 }
 
 /// The listed generations to mark as running `path`: all that hold it, or the one of them the
@@ -249,30 +270,103 @@ fn marked(all: &Generations, path: Option<&StorePath>) -> Vec<u64> {
         .collect();
     match all.profile {
         Some(profile) if same.contains(&profile) => vec![profile],
-        _ => same,
+        Some(_) | None => same,
     }
 }
 
-fn row(generation: &SystemGeneration, all: &Generations, darwin: bool) -> String {
+/// `current` and `booted` are the generations [`marked`] as each.
+fn row(
+    generation: &SystemGeneration,
+    all: &Generations,
+    darwin: bool,
+    current: &[u64],
+    booted: &[u64],
+) -> String {
     let date = generation
         .made
         .map_or_else(|| "date unknown".to_owned(), utc);
     let what = match (&generation.version, &generation.store) {
         (Some(v), _) if darwin => format!("darwin {v}"),
         (Some(v), _) => format!("NixOS {v}"),
-        (None, Some(store)) => name(store).to_owned(),
+        (None, Some(store)) => store.name().to_owned(),
         (None, None) => "not a store path".to_owned(),
     };
     let mut out = format!("{:>4}  {date}  {what}", generation.number);
-    let is = |other: &Option<StorePath>| marked(all, other.as_ref()).contains(&generation.number);
-    if is(&all.current) {
+    if current.contains(&generation.number) {
         out.push_str(" [current]");
     }
-    if is(&all.booted) {
+    if booted.contains(&generation.number) {
         out.push_str(" [booted]");
     }
     if !darwin && all.profile == Some(generation.number) {
-        out.push_str(" [boot default]");
+        // After a switch that failed, the boot loader may start something else than the
+        // profile names, so that is all that is said of one that is not what runs.
+        out.push_str(if current.contains(&generation.number) {
+            " [boot default]"
+        } else {
+            " [profile]"
+        });
+    }
+    if !generation.present {
+        out.push_str(" [gone]");
     }
     out
+}
+
+/// The one line of an offer, with the keys as bound: `rollback` acts, `history` shows the
+/// generations.
+#[must_use]
+pub fn offer(view: &OfferView, rollback: &str, history: &str) -> String {
+    let machine = &view.machine;
+    match &view.trouble {
+        OfferTrouble::Unreachable => {
+            let by_hand = if view.darwin {
+                "at the console"
+            } else {
+                "an older generation in the boot menu, or at the console"
+            };
+            let trying = if view.watching {
+                "Still trying."
+            } else {
+                "No longer trying."
+            };
+            format!(
+                "{machine} does not answer after this update: it cannot be rolled back over ssh. \
+                 {trying} By hand: {by_hand}."
+            )
+        }
+        OfferTrouble::Unconfirmed => format!(
+            "{machine} does not answer, and whether the failed update reached it is not known."
+        ),
+        OfferTrouble::NotLooked => format!(
+            "{machine}: not looked at since this update (no ssh connection ready, and none is \
+             asked for). r: refresh."
+        ),
+        OfferTrouble::Units {
+            count,
+            baseline_known,
+            generation,
+            stale,
+        } => {
+            let units = if *count == 1 { "unit" } else { "units" };
+            let when = if *baseline_known {
+                "after this update"
+            } else {
+                "(which had failed before the update is not known)"
+            };
+            let what = match generation {
+                OfferedGeneration::Looking => {
+                    "Looking for the generation that ran before.".to_owned()
+                }
+                OfferedGeneration::Number(n) => format!("{rollback}: roll back to generation {n}"),
+                OfferedGeneration::Unknown => format!("{history}: see its generations"),
+            };
+            let age = if *stale {
+                " (what ran before is as of the last probe, which may be old)"
+            } else {
+                ""
+            };
+            format!("{machine}: {count} {units} failed {when}. {what}{age}")
+        }
+    }
 }

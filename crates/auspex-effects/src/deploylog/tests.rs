@@ -3340,3 +3340,34 @@ async fn an_older_program_and_this_one_write_one_log_at_once() {
     );
     assert!(column_names(&path).contains(&"closure_bytes".to_owned()));
 }
+
+#[tokio::test]
+async fn a_commit_that_is_kept_keeps_its_own_dirty_flag() {
+    let d = dir();
+    let log = open_in(d.path()).await;
+    let id = log
+        .start(NewAction {
+            fleet_commit: Some("def5678".to_owned()),
+            ..new_action(ActionKind::Deploy, "luna")
+        })
+        .await
+        .unwrap();
+    log.finish(id, outcome(ActionResult::Succeeded))
+        .await
+        .unwrap();
+    // What the machine says is of another commit, and dirty: neither is this row's.
+    log.record_made(
+        id,
+        Made {
+            fleet_dirty: Some(true),
+            ..made()
+        },
+    )
+    .await
+    .unwrap();
+    let row = log.recent("luna", 1).await.unwrap().remove(0);
+    assert_eq!(
+        (row.fleet_commit.as_deref(), row.fleet_dirty),
+        (Some("def5678"), None)
+    );
+}

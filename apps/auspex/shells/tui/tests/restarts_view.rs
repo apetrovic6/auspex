@@ -77,6 +77,7 @@ async fn a_hundred_units_scroll_at_80_by_24() {
 
 const fn screen(confirm: Option<ConfirmKind>) -> Screen {
     Screen {
+        offer: false,
         help_open: false,
         journal: None,
         history: false,

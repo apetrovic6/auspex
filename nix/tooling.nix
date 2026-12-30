@@ -47,5 +47,9 @@
     ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
       # Git's address-space cap must be installed before exec, not raced from the parent.
       pkgs.util-linux
-    ];
+      # auspex's rollback script runs on a machine's own `sh`: its tests use these too.
+      (import ./auspex/test-shells.nix pkgs)
+    ]
+    # util-linux's `flock`, for the same tests, where there is no util-linux.
+    ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.flock ];
 }

@@ -1,4 +1,4 @@
-//! Act mode, the three actions (`u` update, `b` build, `X` reboot), the questions asked before them, and
+//! Act mode, the actions (`u` update, `b` build, `X` reboot, `B` rollback), the questions asked before them, and
 //! quitting while one runs. Also `s`, the operator's own ssh session ([`open_shell`]), which is
 //! not an action: it has no process auspex runs, no output and no log row, only the terminal
 //! lent to ssh until it answers.
@@ -119,6 +119,13 @@ pub(super) enum Confirm {
         review: Preflight,
         typed: Option<Typed>,
     },
+    /// Roll `machine` back, as `plan` lays out. `review` and `typed` as for a reboot.
+    Rollback {
+        machine: String,
+        plan: Box<super::rollback::Plan>,
+        review: Preflight,
+        typed: Option<Typed>,
+    },
     /// Unfreeze `machine` (`f` on a machine frozen with `f`).
     Unfreeze { machine: String },
     /// The cluster is being read (request `id`) before an update of all is planned. Any key
@@ -163,9 +170,13 @@ pub(super) struct Action {
     quit_when_ended: bool,
     /// The fleet lock this action holds (a `u`), let go when it ends.
     lock: Option<RequestId>,
-    /// For a `u`: the system it was confirmed for, and what the machine ran then.
+    /// For a `u`: the system it was confirmed for, what the machine ran then and which units
+    /// had failed.
     confirmed: Option<StorePath>,
     before: Option<StorePath>,
+    baseline: Option<Vec<String>>,
+    /// `before` and `baseline` are from a probe of unknown age.
+    stale: bool,
 }
 
 impl Action {
@@ -188,7 +199,7 @@ impl Model {
     }
 
     /// Whether the list, the fleet's evaluation or `machine`'s own evaluation is out.
-    fn refresh_running(&self, machine: &str) -> bool {
+    pub(super) fn refresh_running(&self, machine: &str) -> bool {
         self.outstanding.values().any(|p| {
             matches!(p, Pending::Inventory | Pending::Eval)
                 || matches!(p, Pending::EvalOne(n) if n == machine)
@@ -223,6 +234,7 @@ pub(super) fn views(model: &Model) -> (Mode, Option<ActionView>, Option<ConfirmV
     (mode, action, confirm)
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per dialog")]
 fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
     let (kind, refusals, warnings, typed) = match confirm {
         Confirm::Act => (ConfirmKind::Act, Vec::new(), Vec::new(), None),
@@ -241,6 +253,25 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
         } => (
             if review.refusals.is_empty() {
                 ConfirmKind::RebootTyped
+            } else {
+                ConfirmKind::Refused
+            },
+            review.refusals.clone(),
+            review.warnings.clone(),
+            typed.as_ref().map(|t| TypedView {
+                expected: machine.clone(),
+                text: t.text.clone(),
+                mismatch: t.mismatch,
+            }),
+        ),
+        Confirm::Rollback {
+            machine,
+            review,
+            typed,
+            ..
+        } => (
+            if review.refusals.is_empty() {
+                ConfirmKind::RollbackTyped
             } else {
                 ConfirmKind::Refused
             },
@@ -306,6 +337,9 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
         lines: match confirm {
             Confirm::UpdateAll(planned) => planned.lines(),
             Confirm::Preview { machine, .. } => super::preview::explanation(model, machine),
+            Confirm::Rollback { plan, review, .. } if review.refusals.is_empty() => {
+                plan.lines.clone()
+            }
             // The commit (and the digest of the changes) the update is held to at the `y`, so a
             // refusal that names commits is checkable against what was shown.
             Confirm::Update { answer, review, .. } if review.refusals.is_empty() => {
@@ -324,6 +358,7 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one question per kind")]
 fn question(model: &Model, confirm: &Confirm) -> String {
     match confirm {
         Confirm::Act => "turn on act mode? updates will be possible. y/N".to_owned(),
@@ -368,6 +403,21 @@ fn question(model: &Model, confirm: &Confirm) -> String {
                 format!("{machine} will not be rebooted.")
             }
         }
+        Confirm::Rollback {
+            machine,
+            plan,
+            review,
+            ..
+        } => {
+            if review.refusals.is_empty() {
+                format!(
+                    "roll {machine} back to generation {}? Type {machine}, then Enter. Esc cancels",
+                    plan.chosen.number
+                )
+            } else {
+                format!("{machine} will not be rolled back.")
+            }
+        }
         Confirm::Unfreeze { machine } => {
             format!("unfreeze {machine}? updates to it will be possible again. y/N")
         }
@@ -405,6 +455,10 @@ fn question(model: &Model, confirm: &Confirm) -> String {
                 }
                 Some(ActionKind::Preview) => {
                     " (a dry run already started on the machine ends by itself)"
+
+                }
+                Some(ActionKind::Rollback) => {
+                    " (a switch already under way on the machine goes on)"
                 }
                 Some(ActionKind::Build) | None => "",
             };
@@ -454,25 +508,8 @@ pub(super) fn request(model: &mut Model, kind: ActionKind) -> Command<Effect, Ev
     if kind != ActionKind::Build && !model.act {
         return model.notice(ACT_MODE_OFF);
     }
-    // From the `y` of an update (of one machine or of all) to its start the fleet's lock is being
-    // taken: nothing else is asked for or started meanwhile.
-    if model.roll_active() {
-        return model.notice("an update of all machines is running");
-    }
-    if let Some(wait) = &model.lock_wait {
-        let what = match wait {
-            roll::LockWait::Reboot { .. } => "a reboot",
-            roll::LockWait::Preview { .. } => "a preview",
-            _ => "an update",
-        };
-        return model.notice(format!("{what} is starting: ask again in a moment"));
-    }
-    if model.freeze.rechecking() {
-        return model.notice(model.freeze.rechecking_notice());
-    }
-    if let Some(a) = model.action.as_ref().filter(|a| a.active()) {
-        let text = format!("{} of {} is already running", article(a.kind), a.machine);
-        return model.notice(text);
+    if let Some(why) = busy(model) {
+        return model.notice(why);
     }
     let names = model.names();
     let Some(machine) = model
@@ -494,6 +531,33 @@ pub(super) fn request(model: &mut Model, kind: ActionKind) -> Command<Effect, Ev
         },
         Ok(_) => launch(model, kind, machine),
     }
+}
+
+/// Why no action may be asked for now, whatever the machine.
+///
+/// From the `y` of an update (of one machine or of all) to its start the fleet's lock is being
+/// taken: nothing else is asked for or started meanwhile.
+pub(super) fn busy(model: &Model) -> Option<String> {
+    if model.roll_active() {
+        return Some("an update of all machines is running".to_owned());
+    }
+    if let Some(wait) = &model.lock_wait {
+        let what = match wait {
+            roll::LockWait::Reboot { .. } => "a reboot",
+            roll::LockWait::Rollback { .. } => "a rollback",
+            roll::LockWait::Preview { .. } => "a preview",
+            _ => "an update",
+        };
+        return Some(format!("{what} is starting: ask again in a moment"));
+    }
+    if model.freeze.rechecking() {
+        return Some(model.freeze.rechecking_notice().into());
+    }
+    model
+        .action
+        .as_ref()
+        .filter(|a| a.active())
+        .map(|a| format!("{} of {} is already running", article(a.kind), a.machine))
 }
 
 pub(super) fn article(kind: ActionKind) -> String {
@@ -518,7 +582,7 @@ pub(super) struct Shown {
 }
 
 /// The row of `machine`, when its name is one auspex will pass on and the inventory has it.
-fn known_row<'a>(model: &'a Model, machine: &str) -> Result<&'a super::Row, String> {
+pub(super) fn known_row<'a>(model: &'a Model, machine: &str) -> Result<&'a super::Row, String> {
     if !is_plain_name(machine) {
         return Err(format!(
             "{machine:?} is not a plain machine name; not touching it"
@@ -610,6 +674,7 @@ fn start_checks(model: &mut Model, machine: String, shown: Shown) -> Command<Eff
         })
         .then_send(move |answer| Event::PreflightAnswered { id, answer }),
     );
+    commands.extend(super::rollback::baseline(model));
     commands.push(render());
     Command::all(commands)
 }
@@ -624,7 +689,7 @@ fn probing(model: &Model, machine: &str) -> bool {
 }
 
 /// Address resolution is out in this refresh: until it answers, no collision can be ruled out.
-fn resolving(model: &Model) -> bool {
+pub(super) fn resolving(model: &Model) -> bool {
     model
         .outstanding
         .values()
@@ -644,7 +709,7 @@ fn probe_timed_out(model: &Model, machine: &str) -> bool {
 }
 
 /// Address resolution was cut off at this refresh's settle deadline.
-fn resolution_timed_out(model: &Model) -> bool {
+pub(super) fn resolution_timed_out(model: &Model) -> bool {
     model.resolution_timed_out == Some(model.generation)
 }
 
@@ -774,15 +839,7 @@ fn reboot_review(model: &Model, machine: &str) -> Preflight {
         "a reboot",
     );
     let row = model.rows.iter().find(|r| r.machine.name == machine);
-    let is_node = model.config.as_ref().zip(row).is_some_and(|(c, row)| {
-        row.machine.tags.iter().any(|tag| {
-            c.rolling
-                .rules
-                .get(tag)
-                .is_some_and(|r| r.kubernetes || r.drain || r.etcd)
-        })
-    });
-    if is_node {
+    if is_node(model, machine) {
         review.warnings.push(format!(
             "{machine} is a Kubernetes node: nothing is cordoned or drained here"
         ));
@@ -812,6 +869,19 @@ fn reboot_review(model: &Model, machine: &str) -> Preflight {
     }
     review.typed_confirmation = true;
     review
+}
+
+/// Whether a rolling rule of one of `machine`'s tags uses the cluster.
+pub(super) fn is_node(model: &Model, machine: &str) -> bool {
+    let row = model.rows.iter().find(|r| r.machine.name == machine);
+    model.config.as_ref().zip(row).is_some_and(|(c, row)| {
+        row.machine.tags.iter().any(|tag| {
+            c.rolling
+                .rules
+                .get(tag)
+                .is_some_and(|r| r.kubernetes || r.drain || r.etcd)
+        })
+    })
 }
 
 /// `X` has passed the guards shared with the other actions: opens the dialog.
@@ -897,7 +967,70 @@ pub(super) fn reboot_locked(
             model.notice(why),
         ]);
     }
-    launch_with(model, ActionKind::Reboot, machine, Some(lock))
+    launch_with(model, ActionKind::Reboot, machine, Some(lock), None)
+}
+
+/// The name was typed for a rollback: decided again, then the freeze file is read, then the
+/// fleet's lock is taken ([`rollback_locked`]).
+fn confirm_rollback(
+    model: &mut Model,
+    asked: super::rollback::Asked,
+    stage: Stage,
+) -> Command<Effect, Event> {
+    if !model.act {
+        return model.notice(ACT_MODE_OFF);
+    }
+    if model.action_active() {
+        return model.notice("another action is already running");
+    }
+    if let Err(why) = super::rollback::still(model, &asked) {
+        return model.notice(why);
+    }
+    let review = super::rollback::review(model, &asked.machine);
+    if review.warnings != asked.warnings {
+        let super::rollback::Asked { machine, plan, .. } = asked;
+        model.ask(Confirm::Rollback {
+            machine,
+            plan,
+            review,
+            typed: Some(Typed::default()),
+        });
+        return model.notice("what the checks found changed; asking again");
+    }
+    if stage == Stage::FreezesRead {
+        return roll::lock_for_rollback(model, asked);
+    }
+    super::freeze::recheck_rollback(model, asked)
+}
+
+/// [`confirm_rollback`] once the freeze file has been read again.
+pub(super) fn confirm_rollback_after_read(
+    model: &mut Model,
+    asked: super::rollback::Asked,
+) -> Command<Effect, Event> {
+    confirm_rollback(model, asked, Stage::FreezesRead)
+}
+
+/// The fleet's lock is held: the last look, then the request.
+pub(super) fn rollback_locked(
+    model: &mut Model,
+    asked: super::rollback::Asked,
+    lock: RequestId,
+) -> Command<Effect, Event> {
+    if let Err(why) = super::rollback::still(model, &asked) {
+        return Command::all([
+            Command::notify_shell(FleetUnlockRequest { id: lock }).into(),
+            model.notice(why),
+        ]);
+    }
+    let chosen = super::rollback::chosen(&asked);
+    launch_with(
+        model,
+        ActionKind::Rollback,
+        asked.machine,
+        Some(lock),
+        Some(chosen),
+    )
 }
 
 /// The checks are in: opens the dialog.
@@ -1051,13 +1184,14 @@ pub(super) fn action_request(
         preview: (kind == ActionKind::Preview)
             .then(|| super::preview::system(model, machine))
             .flatten(),
+        rollback: None,
     })
 }
 
 /// Issues the request. Called only after [`check`] and, for an update, the operator's
 /// confirmation.
 fn launch(model: &mut Model, kind: ActionKind, machine: String) -> Command<Effect, Event> {
-    launch_with(model, kind, machine, None)
+    launch_with(model, kind, machine, None, None)
 }
 
 /// [`launch`] of an update that holds the fleet's lock `lock`, which it lets go of when it ends.
@@ -1066,7 +1200,7 @@ pub(super) fn launch_locked(
     machine: String,
     lock: RequestId,
 ) -> Command<Effect, Event> {
-    launch_with(model, ActionKind::Update, machine, Some(lock))
+    launch_with(model, ActionKind::Update, machine, Some(lock), None)
 }
 
 /// The preview's lock is held: decided once more, and started.
@@ -1081,7 +1215,7 @@ pub(super) fn preview_locked(
         return Command::all([unlock, model.notice(why)]);
     }
     super::preview::started(model, machine.clone(), path);
-    launch_with(model, ActionKind::Preview, machine, Some(lock))
+    launch_with(model, ActionKind::Preview, machine, Some(lock), None)
 }
 
 fn launch_with(
@@ -1089,10 +1223,11 @@ fn launch_with(
     kind: ActionKind,
     machine: String,
     lock: Option<RequestId>,
+    rollback: Option<crate::effects::Chosen>,
 ) -> Command<Effect, Event> {
     let id = model.fresh_id();
     let request = match action_request(model, kind, &machine, id, None) {
-        Ok(r) => r,
+        Ok(r) => ActionRequest { rollback, ..r },
         Err(why) => {
             let release = lock.map(|id| Command::notify_shell(FleetUnlockRequest { id }).into());
             return Command::all(release.into_iter().chain([model.notice(why)]));
@@ -1106,10 +1241,19 @@ fn launch_with(
             Some(EvalOutcome::Success(eval)) => Some(eval.out_path.clone()),
             _ => None,
         });
-    let before = super::history::running(model, &machine);
+    let (before, baseline, stale) = super::rollback::ran_before(model, &machine);
+    // A new update or rollback of the machine: what was offered is about the one before. A
+    // reboot deploys nothing, so what was offered before it still is.
+    let replaced = if matches!(kind, ActionKind::Update | ActionKind::Rollback) {
+        super::rollback::forget(model, &machine)
+    } else {
+        Vec::new()
+    };
     model.action = Some(Action {
         confirmed,
         before,
+        baseline,
+        stale,
         id,
         kind,
         machine,
@@ -1117,10 +1261,10 @@ fn launch_with(
         quit_when_ended: false,
         lock,
     });
-    Command::all([
+    Command::all(replaced.into_iter().chain([
         Command::request_from_shell(request).then_send(move |end| Event::ActionEnded { id, end }),
         render(),
-    ])
+    ]))
 }
 
 /// The operator has confirmed the update of `machine` (a `y`, or the exact name). The world
@@ -1370,9 +1514,12 @@ pub(super) fn answer(model: &mut Model, yes: bool) -> Command<Effect, Event> {
         // A refusal has no yes.
         Confirm::Update { ref review, .. } if !review.refusals.is_empty() => render(),
         Confirm::Reboot { ref review, .. } if !review.refusals.is_empty() => render(),
+        Confirm::Rollback { ref review, .. } if !review.refusals.is_empty() => render(),
         // A typed confirmation is not answered by `y`: only the name confirms. `y` leaves it
         // open and as it was; anything else cancels.
-        confirm @ (Confirm::Update { typed: Some(_), .. } | Confirm::Reboot { .. }) => {
+        confirm @ (Confirm::Update { typed: Some(_), .. }
+        | Confirm::Reboot { .. }
+        | Confirm::Rollback { .. }) => {
             if yes {
                 model.confirm = Some(confirm);
             }
@@ -1422,6 +1569,9 @@ pub(super) fn typed_char(model: &mut Model, c: char) -> Command<Effect, Event> {
         }
         | Confirm::Reboot {
             typed: Some(typed), ..
+        }
+        | Confirm::Rollback {
+            typed: Some(typed), ..
         },
     ) = &mut model.confirm
     {
@@ -1442,6 +1592,9 @@ pub(super) fn typed_backspace(model: &mut Model) -> Command<Effect, Event> {
             typed: Some(typed), ..
         }
         | Confirm::Reboot {
+            typed: Some(typed), ..
+        }
+        | Confirm::Rollback {
             typed: Some(typed), ..
         },
     ) = &mut model.confirm
@@ -1471,6 +1624,25 @@ pub(super) fn typed_submit(model: &mut Model) -> Command<Effect, Event> {
         };
         model.confirm = None;
         return confirm_reboot(model, asked, Stage::Confirmed);
+    }
+    if let Some(Confirm::Rollback {
+        machine,
+        plan,
+        review,
+        typed: Some(typed),
+    }) = &mut model.confirm
+    {
+        if typed.text != *machine {
+            typed.mismatch = true;
+            return render();
+        }
+        let asked = super::rollback::Asked {
+            machine: machine.clone(),
+            plan: plan.clone(),
+            warnings: review.warnings.clone(),
+        };
+        model.confirm = None;
+        return confirm_rollback(model, asked, Stage::Confirmed);
     }
     let Some(Confirm::Update {
         machine,
@@ -1555,6 +1727,7 @@ pub(super) fn terminate(model: &mut Model) -> Command<Effect, Event> {
 fn finish_quit(model: &mut Model) -> Command<Effect, Event> {
     let mut commands = drop_confirm(model);
     model.view.quit = true;
+    commands.extend(super::rollback::forget_all(model));
     commands.extend(model.cancel_all());
     commands.push(render());
     Command::all(commands)
@@ -1563,6 +1736,7 @@ fn finish_quit(model: &mut Model) -> Command<Effect, Event> {
 /// An action is running: cancel everything, and quit when the action has been answered.
 fn stop_and_quit(model: &mut Model) -> Command<Effect, Event> {
     let mut commands = drop_confirm(model);
+    commands.extend(super::rollback::forget_all(model));
     commands.extend(model.cancel_all());
     if model.roll_active() {
         // The roll ends machine by machine, uncordoning what it cordoned, and sets `quit` when
@@ -1588,6 +1762,7 @@ fn stop_and_quit(model: &mut Model) -> Command<Effect, Event> {
 fn force_quit(model: &mut Model) -> Command<Effect, Event> {
     let mut commands = drop_confirm(model);
     commands.extend(roll::force(model));
+    commands.extend(super::rollback::forget_all(model));
     model.view.quit = true;
     commands.extend(model.cancel_all());
     commands.push(render());
@@ -1614,6 +1789,8 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
     };
     let (confirmed, before) = (action.confirmed.take(), action.before.take());
     let end_of_preview = end.clone();
+    let baseline = action.baseline.take();
+    let stale = action.stale;
     action.phase = Phase::Ended(end);
     let mut commands: Vec<Command<Effect, Event>> = lock
         .map(|id| Command::notify_shell(FleetUnlockRequest { id }).into())
@@ -1639,11 +1816,21 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
         && let (Some(failed), Some(confirmed)) = (failed, confirmed)
     {
         let awaited = super::history::Awaited {
-            confirmed,
-            before,
+            action: id,
+            confirmed: confirmed.clone(),
+            before: before.clone(),
             failed,
         };
-        model.deployed.insert(machine, awaited);
+        model.deployed.insert(machine.clone(), awaited);
+        let updated = super::rollback::Updated {
+            machine,
+            expect: confirmed,
+            before,
+            baseline,
+            failed,
+            stale,
+        };
+        commands.extend(super::rollback::watch(model, updated));
     }
     commands.push(render());
     Command::all(commands)
@@ -1751,6 +1938,20 @@ pub(super) fn event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         Event::PreviewClosed => super::preview::close(model),
         Event::UpdatePreviewed { machine } => super::preview::update(model, machine),
         Event::SwitchLockFree { machine, id } => super::preview::released(model, &machine, id),
+        Event::Rollback => super::rollback::press(model),
+        Event::HistoryCursor(by) => super::rollback::cursor(model, by),
+        Event::Watched { id, answer } => super::rollback::watched(model, id, answer),
+        Event::OfferGenerations { id, answer } => {
+            super::rollback::offer_generations(model, id, answer)
+        }
+        Event::BaselineAnswered { id, outcome } => {
+            super::rollback::baseline_answered(model, id, outcome)
+        }
+        Event::OfferDismiss => {
+            let mut commands = super::rollback::dismiss(model);
+            commands.push(render());
+            Command::all(commands)
+        }
         Event::UpdateAll => roll::request(model),
         Event::KubeAnswered { id, answer } => {
             roll::kube_answered(model, id, &answer).unwrap_or_else(Command::done)

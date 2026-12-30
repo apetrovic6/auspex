@@ -29,6 +29,8 @@ pub enum Action {
     Build,
     /// A reboot of one machine.
     Reboot,
+    /// A rollback of one machine to an older generation.
+    Rollback,
 }
 
 /// How it ended. There is no "cancelled" and no "refused": neither is told.
@@ -122,8 +124,9 @@ impl Message {
                 outcome,
             } => {
                 let end = match (action, outcome) {
-                    // A reboot that timed out may not even have been asked for.
-                    (Action::Reboot, Outcome::TimedOut) => ": not confirmed",
+                    // A reboot that timed out may not even have been asked for, and a
+                    // rollback whose end was not seen may well have happened.
+                    (Action::Reboot | Action::Rollback, Outcome::TimedOut) => ": not confirmed",
                     (_, Outcome::Succeeded) => " succeeded",
                     (_, Outcome::Failed) => " failed",
                     (_, Outcome::TimedOut) => " timed out",
@@ -132,6 +135,7 @@ impl Message {
                     Action::Update => "update",
                     Action::Build => "build",
                     Action::Reboot => "reboot",
+                    Action::Rollback => "rollback",
                 };
                 format!("{action} of {}{end}", name(machine))
             }

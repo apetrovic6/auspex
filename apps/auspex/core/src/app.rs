@@ -67,6 +67,7 @@ mod journal;
 mod notify;
 mod preview;
 mod roll;
+mod rollback;
 mod vars;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,7 +102,7 @@ use crate::effects::{
     Generation, GenerationsAnswer, InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer,
     LoadFreezesAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
     PrometheusRequest, RequestId, ResolveRequest, RunnersRequest, SaveFreezeAnswer, ShellEnd,
-    TimelineAnswer, VarsAnswer,
+    TimelineAnswer, VarsAnswer, WatchAnswer,
 };
 use crate::view::{FreezeView, Phase, RefreshView, SearchView, SourceStatus, ViewModel, ViewState};
 
@@ -383,6 +384,34 @@ pub enum Event {
     History,
     /// Close the history view, cancelling what it waits for.
     HistoryClose,
+    /// Move the history view's cursor over the generations: down, or up when negative.
+    HistoryCursor(i64),
+    /// The rollback key: ask about the generation under the history view's cursor, or about the
+    /// one an offer names. It never acts. See `app/rollback.rs`.
+    Rollback,
+    /// [`BaselineRequest`](crate::effects::BaselineRequest) answered. Built by the core.
+    BaselineAnswered {
+        /// Its id.
+        id: RequestId,
+        /// The probe, when there was a connection to probe over.
+        outcome: Option<ProbeOutcome>,
+    },
+    /// Drop one offer to roll back (`Esc`): the selected machine's, or the first shown.
+    OfferDismiss,
+    /// [`WatchRequest`](crate::effects::WatchRequest) said something. Built by the core.
+    Watched {
+        /// The request.
+        id: RequestId,
+        /// What it saw.
+        answer: WatchAnswer,
+    },
+    /// The generations asked for an offer. Built by the core.
+    OfferGenerations {
+        /// The request.
+        id: RequestId,
+        /// What it answered.
+        answer: GenerationsAnswer,
+    },
     /// [`TimelineRequest`](crate::effects::TimelineRequest) answered. Built by the core.
     TimelineAnswered {
         /// The request's generation.
@@ -790,6 +819,10 @@ pub struct Model {
     journal: Option<journal::Open>,
     /// The history view, while it is open (`app/history.rs`).
     history: Option<history::Open>,
+    /// Machines watched after an update, and what was found (`app/rollback.rs`).
+    offers: BTreeMap<String, rollback::Offer>,
+    /// What the machine of the last `u` question ran as its checks started.
+    baseline: Option<rollback::Baseline>,
     /// Machines whose update succeeded and have not been probed since (`app/history.rs`).
     deployed: BTreeMap<String, history::Awaited>,
     /// The vars tab, while it is open (`app/vars.rs`).
@@ -1151,6 +1184,7 @@ impl App for Auspex {
             inspector: inspect::view(model),
             access: access::view(model),
             preview: preview::view(model),
+            offers: rollback::views(model),
             quit: model.view.quit,
             mode,
             action,
@@ -1296,6 +1330,12 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
         | Event::PreviewClosed
         | Event::UpdatePreviewed { .. }
         | Event::SwitchLockFree { .. }
+        | Event::Rollback
+        | Event::HistoryCursor(_)
+        | Event::OfferDismiss
+        | Event::BaselineAnswered { .. }
+        | Event::Watched { .. }
+        | Event::OfferGenerations { .. }
         | Event::UpdateAll
         | Event::KubeAnswered { .. }
         | Event::AwaitAnswered { .. }
@@ -1790,7 +1830,9 @@ fn probe_answered(model: &mut Model, name: &str, outcome: ProbeOutcome) -> Comma
     if let Some(row) = model.row_mut(name) {
         row.probe = Some(outcome);
     }
+    let gone = Command::all(rollback::probed(model, name));
     Command::all([
+        gone,
         history::probed(model, name),
         ask_cache(model, name),
         ask_behind(model, name),
@@ -2385,6 +2427,12 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::FleetLockAnswered { .. }
         | Event::UpdateSelected
         | Event::RebootSelected
+        | Event::Rollback
+        | Event::HistoryCursor(_)
+        | Event::OfferDismiss
+        | Event::BaselineAnswered { .. }
+        | Event::Watched { .. }
+        | Event::OfferGenerations { .. }
         | Event::BuildSelected
         | Event::ShellSelected
         | Event::ConfirmAnswer(_)

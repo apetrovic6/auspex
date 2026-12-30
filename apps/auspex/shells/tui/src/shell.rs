@@ -36,13 +36,16 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use auspex_core::effects::{
-    DeployedNote, EndResult, EvalAnswer, Generation, GenerationsAnswer, GenerationsRequest,
-    JournalAnswer, JournalRequest, KubeOp, KubeReply, KubeRequest, LoadFreezesAnswer, LogOp,
-    LogRequest, RequestId, SaveFreezeAnswer, ShellEnd, ShellRequest, TimelineAnswer,
-    TimelineRequest,
+    BaselineRequest, DeployedNote, EndResult, EvalAnswer, Generation, GenerationsAnswer,
+    GenerationsRequest, JournalAnswer, JournalRequest, KubeOp, KubeReply, KubeRequest,
+    LoadFreezesAnswer, LogOp, LogRequest, ProbeRequest, RequestId, SaveFreezeAnswer, ShellEnd,
+    ShellRequest, TimelineAnswer, TimelineRequest, WatchAnswer, WatchRequest,
 };
 use auspex_core::{ActionEnd, ActionKind, ActionResult, Auspex, Core, Effect, Event, ViewModel};
+use auspex_domain::fleet::MachineClass;
 use auspex_domain::history::Timeline;
+use auspex_domain::observe::ProbeOutcome;
+use auspex_domain::rollback::{MachineState, Refusal};
 use auspex_effects::clan::{ClanRun, RunEnd};
 use auspex_effects::deploylog::{
     ActionId, ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, Made, NewAction,
@@ -53,6 +56,7 @@ use auspex_effects::fleetlock::{self, FleetLock};
 use auspex_effects::freeze::FreezeStore;
 use auspex_effects::nix::EvalItem;
 use auspex_effects::reboot::{Asked, RebootEnd};
+use auspex_effects::rollback::RollbackEnd;
 use auspex_effects::{CancellationToken, Cancelled, history};
 use crux_core::Request;
 use crux_core::capability::Operation;
@@ -183,9 +187,9 @@ pub struct Shell {
     /// Action-log rows held open for the machines of an update of all, by the core's run number:
     /// a machine's row is closed when its run ends, with how it ended (drain, update, wait).
     rows: Mutex<HashMap<u64, RowSlot>>,
-    /// The id of each machine's latest deploy row, sent once the row is finished: where what
-    /// the deploy made is written ([`Shell::record_deployed`]).
-    made: Mutex<HashMap<String, oneshot::Receiver<ActionId>>>,
+    /// The id of each deploy's row, by [`DeployedNote::action`], sent once the row is finished:
+    /// where what the deploy made is written ([`Shell::record_deployed`]).
+    made: Mutex<HashMap<RequestId, oneshot::Receiver<ActionId>>>,
     /// Held by the one ssh a view (`J`, `H`) has running: the next starts when it has been
     /// killed and reaped, so two never ask for an approval at once.
     view_ssh: Semaphore,
@@ -763,6 +767,8 @@ impl Shell {
                 });
             }
             Effect::RunAction(request) => self.run_action(request),
+            Effect::Watch(request) => self.watch(request),
+            Effect::Baseline(request) => self.baseline(request),
             Effect::OpenShell(request) => self.open_shell(request),
             Effect::SaveFreeze(request) => self.save_freeze(request),
             Effect::LoadFreezes(request) => self.load_freezes(request),
@@ -823,18 +829,19 @@ impl Shell {
     }
 
     /// `Effect::Journal`'s answer. Bounded by the request's timeout from here too, since
-    /// ssh's approval phase counts.
+    /// ssh's approval phase counts. The time starts once it is this query's turn
+    /// ([`Shell::view_ssh`]): one that waited behind another ssh has not had any yet.
     async fn journal_answer(
         self: &Arc<Self>,
         op: &JournalRequest,
         token: &CancellationToken,
     ) -> Result<JournalAnswer, Cancelled> {
+        let _turn = self.view_turn(token).await?;
         let timeout = Duration::from_secs(op.timeout_seconds);
         within(token, timeout, "journal query", |token| {
             let shell = Arc::clone(self);
             let op = op.clone();
             async move {
-                let _turn = shell.view_turn(&token).await?;
                 shell
                     .backend
                     .journal(&op, &token, &|waiting| shell.approval(waiting))
@@ -927,7 +934,7 @@ impl Shell {
     /// just ended, then, if that system is in this store, its closure size. A task of its own,
     /// like every log call: nothing waits for it, and a failure is a warning.
     fn record_deployed(self: &Arc<Self>, note: DeployedNote) {
-        let Some(row) = lock(&self.made).remove(&note.machine) else {
+        let Some(row) = lock(&self.made).remove(&note.action) else {
             return;
         };
         let shell = Arc::clone(self);
@@ -1394,37 +1401,48 @@ impl Shell {
         self: &Arc<Self>,
         op: &auspex_core::effects::ActionRequest,
     ) -> oneshot::Sender<Outcome> {
-        self.log_row(NewAction {
-            kind: match op.kind {
-                ActionKind::Update => LoggedKind::Deploy,
-                // Its row says "preview" in the detail.
-                ActionKind::Build | ActionKind::Preview => LoggedKind::Build,
-                ActionKind::Reboot => LoggedKind::Reboot,
+        self.log_row(
+            NewAction {
+                kind: match op.kind {
+                    ActionKind::Update => LoggedKind::Deploy,
+                    // A preview's row says "preview" in the detail.
+                    ActionKind::Build | ActionKind::Preview => LoggedKind::Build,
+                    ActionKind::Reboot => LoggedKind::Reboot,
+                    ActionKind::Rollback => LoggedKind::Rollback,
+                },
+                machine: op.machine.clone(),
+                fleet_commit: None,
+                fleet_dirty: None,
             },
-            machine: op.machine.clone(),
-            fleet_commit: None,
-            fleet_dirty: None,
-        })
+            (op.kind == ActionKind::Update).then(|| op.log.unwrap_or(op.id)),
+        )
     }
 
     /// The row for `new`, written beside whatever it records: see [`Shell::log_action`], whose
     /// rules every caller follows (a task of its own, a failure is a warning, never the
     /// action's result, tracked so a quit waits for it).
-    fn log_row(self: &Arc<Self>, new: NewAction) -> oneshot::Sender<Outcome> {
-        self.log_row_then(new, None)
+    ///
+    /// `deploy` is what a later [`DeployedNote`] names this row by.
+    fn log_row(
+        self: &Arc<Self>,
+        new: NewAction,
+        deploy: Option<RequestId>,
+    ) -> oneshot::Sender<Outcome> {
+        self.log_row_then(new, deploy, None)
     }
 
     /// [`Shell::log_row`], with `done` dropped when the row's task is over.
     fn log_row_then(
         self: &Arc<Self>,
         new: NewAction,
+        deploy: Option<RequestId>,
         done_with_log: Option<std::sync::mpsc::Sender<()>>,
     ) -> oneshot::Sender<Outcome> {
         let (done, outcome) = oneshot::channel();
         let shell = Arc::clone(self);
         let (written, row) = oneshot::channel();
-        if new.kind == LoggedKind::Deploy {
-            lock(&self.made).insert(new.machine.clone(), row);
+        if let Some(deploy) = deploy {
+            lock(&self.made).insert(deploy, row);
         }
         self.tasks.spawn(async move {
             let _done_with_log = done_with_log;
@@ -1503,16 +1521,19 @@ impl Shell {
         mut request: Request<auspex_core::effects::SaveFreezeRequest>,
     ) {
         let op = request.operation.clone();
-        let logged = self.log_row(NewAction {
-            kind: if op.frozen {
-                LoggedKind::Freeze
-            } else {
-                LoggedKind::Unfreeze
+        let logged = self.log_row(
+            NewAction {
+                kind: if op.frozen {
+                    LoggedKind::Freeze
+                } else {
+                    LoggedKind::Unfreeze
+                },
+                machine: op.machine.clone(),
+                fleet_commit: None,
+                fleet_dirty: None,
             },
-            machine: op.machine.clone(),
-            fleet_commit: None,
-            fleet_dirty: None,
-        });
+            None,
+        );
         let store = lock(&self.freeze_store).clone();
         let shell = Arc::clone(self);
         self.tasks.spawn(async move {
@@ -1697,7 +1718,7 @@ impl Shell {
                 fleet_dirty: None,
             };
             RowSlot {
-                sender: self.log_row_then(row, Some(done)),
+                sender: self.log_row_then(row, Some(RequestId(key)), Some(done)),
                 exit_code: None,
                 notes: Vec::new(),
                 written,
@@ -1727,6 +1748,68 @@ impl Shell {
         });
     }
 
+    /// `Effect::Baseline`: one read of a machine that is about to be updated, over the ssh
+    /// connection the checks use, if there is one.
+    fn baseline(self: &Arc<Self>, mut request: Request<BaselineRequest>) {
+        let op = request.operation.clone();
+        let token = self.open(op.id);
+        let shell = Arc::clone(self);
+        self.tasks.spawn(async move {
+            let probe = ProbeRequest {
+                id: op.id,
+                generation: Generation::default(),
+                machine: op.machine,
+                class: op.class,
+                target: op.target,
+            };
+            let outcome = match guarded(shell.backend.probe_if_connected(&probe, &token)).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(Cancelled)) => return,
+                Err(Panicked(why)) => {
+                    shell.warn(&internal_error(&why));
+                    None
+                }
+            };
+            shell.forget(op.id);
+            shell.resolve(&mut request, outcome);
+        });
+    }
+
+    /// `Effect::Watch`: [`watch_machine`] over the real probe, which never connects. Read-only.
+    fn watch(self: &Arc<Self>, mut request: Request<WatchRequest>) {
+        let op = request.operation.clone();
+        let token = self.open(op.id);
+        let shell = Arc::clone(self);
+        self.tasks.spawn(async move {
+            let probe = ProbeRequest {
+                id: op.id,
+                generation: Generation::default(),
+                machine: op.machine.clone(),
+                class: op.class,
+                target: op.target.clone(),
+            };
+            let look = || async {
+                match guarded(shell.backend.probe_if_connected(&probe, &token)).await {
+                    Ok(Ok(outcome)) => Some(outcome),
+                    Ok(Err(Cancelled)) => None,
+                    Err(Panicked(why)) => {
+                        shell.warn(&internal_error(&why));
+                        None
+                    }
+                }
+            };
+            watch_machine(&op, &token, look, |answer| {
+                shell.resolve(&mut request, answer);
+            })
+            .await;
+            if token.is_cancelled() {
+                return;
+            }
+            shell.forget(op.id);
+            shell.resolve(&mut request, WatchAnswer::Over);
+        });
+    }
+
     fn run_action(self: &Arc<Self>, mut request: Request<auspex_core::effects::ActionRequest>) {
         let op = request.operation.clone();
         // Answered on cancellation too: quitting waits for this.
@@ -1751,6 +1834,7 @@ impl Shell {
     /// Runs `op` and hands its end to `answer`: `Shell::run_action` without the core's
     /// request, so a test can ask for an update directly, as a core that is behind the file
     /// would.
+    #[expect(clippy::too_many_lines, reason = "one branch per kind")]
     pub fn start_action(
         self: &Arc<Self>,
         op: auspex_core::effects::ActionRequest,
@@ -1775,10 +1859,10 @@ impl Shell {
                 Ok(())
             } else {
                 // A panic reading the file is a refusal (nothing was done), not a lost answer.
-                let doing = if op.kind == ActionKind::Reboot {
-                    "rebooting"
-                } else {
-                    "updating"
+                let doing = match op.kind {
+                    ActionKind::Reboot => "rebooting",
+                    ActionKind::Rollback => "rolling back",
+                    ActionKind::Update | ActionKind::Build | ActionKind::Preview => "updating",
                 };
                 match guarded(shell.frozen_gate(&op.machine, doing)).await {
                     Ok(gate) => gate,
@@ -1803,6 +1887,13 @@ impl Shell {
                 let say = |stream, text: &str| shell.output.push_to(key, stream, text);
                 let ran = guarded(shell.backend.dry_run(&op, &may_hold, &token, &say)).await;
                 (logged, ran.map(Did::Preview))
+            } else if op.kind == ActionKind::Rollback {
+                let logged = Some(shell.log_action(&op));
+                let ran = guarded(shell.backend.rollback(&op, &token, &|stream, text| {
+                    shell.output.push_to(key, stream, text);
+                }))
+                .await;
+                (logged, ran.map(Did::Rollback))
             } else {
                 // A machine of an update of all has its row open already when it was drained, and
                 // closes it when its run ends (with the wait, the uncordon); a lone `u` or `b` has
@@ -1839,6 +1930,7 @@ impl Shell {
                 }
                 Ok(Did::Reboot(end)) => reboot_end(&shell.output, key, end),
                 Ok(Did::Preview(ran)) => preview_end(&shell.output, key, &op.machine, ran),
+                Ok(Did::Rollback(end)) => rollback_end(&shell.output, key, &op, end),
                 Err(why) => panicked_end(&shell.output, key, &op, gate_refused, started, &why),
             };
             if may_hold.load(Ordering::SeqCst) {
@@ -1924,7 +2016,8 @@ fn panicked_end(
     Panicked(why): &Panicked,
 ) -> ActionEnd {
     let reboot = op.kind == ActionKind::Reboot;
-    if !started && !reboot {
+    let rollback = op.kind == ActionKind::Rollback;
+    if !started && !reboot && !rollback {
         let ran = Ok(Err(internal_error(why)));
         return action_end(output, key, op, refused, started, ran);
     }
@@ -1932,6 +2025,10 @@ fn panicked_end(
     if reboot {
         end.summary
             .push("the machine may be rebooting, so check it".to_owned());
+    }
+    if rollback {
+        end.summary
+            .push("a switch may be under way on the machine, so check it".to_owned());
     }
     output.push_to(key, Stream::Note, &end.summary.join(" "));
     end
@@ -1944,6 +2041,7 @@ enum Did {
     Reboot(RebootEnd),
     /// What the dry run printed, or why there is none.
     Preview(Result<Result<Vec<String>, String>, Cancelled>),
+    Rollback(RollbackEnd),
 }
 
 /// How a preview ended. Why there is none is said in the Log tab and in the status bar.
@@ -1981,6 +2079,251 @@ fn switch_lock_until() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     auspex_domain::history::utc(i64::try_from(now + LOCK_SECONDS + 59).unwrap_or(i64::MAX))
+}
+
+/// Looks at a watched machine every `poll_seconds` for `timeout_seconds` and says what each look
+/// found. `look` answers `None` when the watch is to stop, and `Some(None)` when there was no
+/// connection to look over.
+async fn watch_machine<L, F>(
+    op: &WatchRequest,
+    token: &CancellationToken,
+    look: L,
+    mut say: impl FnMut(WatchAnswer),
+) where
+    L: Fn() -> F,
+    F: Future<Output = Option<Option<ProbeOutcome>>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(op.timeout_seconds);
+    let poll = Duration::from_secs(op.poll_seconds.max(1));
+    // Whether the machine is known to have the update: it succeeded, or was seen there.
+    let mut reached = !op.only_if_deployed;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            () = tokio::time::sleep(poll.min(left)) => {}
+        }
+        let Some(outcome) = look().await else {
+            return;
+        };
+        if let Some(seen) = watched(op, outcome.as_ref(), &mut reached) {
+            let over = seen == WatchAnswer::NotDeployed;
+            say(seen);
+            if over {
+                return;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
+/// What one look at a watched machine says; `None` when it says nothing either way.
+fn watched(
+    op: &WatchRequest,
+    outcome: Option<&ProbeOutcome>,
+    reached: &mut bool,
+) -> Option<WatchAnswer> {
+    match outcome {
+        None => Some(WatchAnswer::NotLooked),
+        Some(ProbeOutcome::Unreachable { .. }) => Some(if *reached {
+            WatchAnswer::Unreachable
+        } else {
+            WatchAnswer::Unconfirmed
+        }),
+        // It answered and the probe went wrong.
+        Some(ProbeOutcome::Failed { .. }) => None,
+        Some(ProbeOutcome::Observed(observed)) => {
+            if op.only_if_deployed && observed.current_system.as_ref() != Some(&op.expect) {
+                return Some(WatchAnswer::NotDeployed);
+            }
+            *reached = true;
+            // Darwin has no units to read, and an unreadable list is not an empty one.
+            let failed = match &observed.failed_units {
+                Some(failed) => failed,
+                None if op.class == MachineClass::Darwin => return Some(WatchAnswer::Well),
+                None => return None,
+            };
+            let units: Vec<String> = failed
+                .iter()
+                .filter(|u| op.baseline.as_ref().is_none_or(|b| !b.contains(u)))
+                .cloned()
+                .collect();
+            Some(if units.is_empty() {
+                WatchAnswer::Well
+            } else {
+                WatchAnswer::Failed { units }
+            })
+        }
+    }
+}
+
+/// What a machine that did not end up on generation `number` (`store`) is in.
+fn left_in(state: Option<&MachineState>, number: u64, store: &str) -> String {
+    let Some(state) = state else {
+        return "it does not answer: check it at the console or choose a generation in the boot \
+                menu"
+            .to_owned();
+    };
+    let profile = state.profile.map_or_else(
+        || "the profile is unknown".to_owned(),
+        |n| format!("the profile is at generation {n}"),
+    );
+    let running = match &state.current {
+        Some(current) if current.as_str() == store => format!("it runs generation {number}"),
+        Some(current) => format!("it runs {current}"),
+        None => "what it runs is unknown".to_owned(),
+    };
+    let still = if state.switching {
+        ", and a switch may still be running"
+    } else {
+        ""
+    };
+    format!("{profile} and {running}{still}")
+}
+
+/// What is to be said of the next boot when a switch to `store` did not end well: the profile
+/// is moved, and `switch-to-configuration` installs the boot loader only after its checks.
+fn next_boot(number: u64, store: &str) -> String {
+    format!(
+        "what boots next is not known: the boot loader may still start the system that ran before. \
+         To boot generation {number} anyway (as when critical components changed): \
+         {store}/bin/switch-to-configuration boot, then reboot"
+    )
+}
+
+/// How a rollback ended, in the words of the status bar, the Log tab and the action log. Every
+/// line names the generation.
+#[expect(clippy::too_many_lines, reason = "one arm and its words per ending")]
+fn rollback_end(
+    output: &Output,
+    key: Option<u64>,
+    op: &auspex_core::effects::ActionRequest,
+    end: RollbackEnd,
+) -> ActionEnd {
+    let (number, store) = op
+        .rollback
+        .as_ref()
+        .map_or_else(|| (0, String::new()), |c| (c.number, c.store.to_string()));
+    let described = |state: &Option<MachineState>| left_in(state.as_ref(), number, &store);
+    let boots = next_boot(number, &store);
+    let (result, exit_code, why) = match end {
+        RollbackEnd::Done { lost } => (
+            ActionResult::Succeeded,
+            None,
+            if lost {
+                format!(
+                    "rolled back: it runs generation {number}; the connection was lost during \
+                     the switch, and the switch ended with success"
+                )
+            } else {
+                format!("rolled back: it runs generation {number}")
+            },
+        ),
+        RollbackEnd::Refused(why) => {
+            let by_hand = if why == Refusal::Inhibited {
+                format!(
+                    ". By hand, on it: nix-env -p /nix/var/nix/profiles/system \
+                     --switch-generation {number} && {store}/bin/switch-to-configuration boot, \
+                     then reboot"
+                )
+            } else {
+                String::new()
+            };
+            (
+                ActionResult::Failed,
+                None,
+                format!("{}{by_hand}", why.words(number)),
+            )
+        }
+        RollbackEnd::ProfileFailed(why) => (
+            ActionResult::Failed,
+            None,
+            format!(
+                "nix-env could not set the profile to generation {number}: {why}; the switch was \
+                 not run"
+            ),
+        ),
+        RollbackEnd::SwitchNotStarted { why, state } => (
+            ActionResult::Failed,
+            None,
+            format!(
+                "the switch to generation {number} did not run or left no result ({why}); {}; {boots}",
+                described(&state)
+            ),
+        ),
+        RollbackEnd::SwitchFailed { status, state } => {
+            // 100: the boot loader is installed, and only a reboot can bring the system up.
+            // 4: units failed to start, after the boot loader was installed and the system
+            // activated.
+            let runs_it = state
+                .as_ref()
+                .and_then(|s| s.current.as_ref())
+                .is_some_and(|current| current.as_str() == store);
+            let next = if status == 4 && runs_it {
+                format!("the boot loader has generation {number} too; look at the failed units")
+            } else if status == 100 {
+                format!("the boot loader has generation {number}: a reboot runs it")
+            } else {
+                boots
+            };
+            (
+                ActionResult::Failed,
+                Some(status),
+                format!(
+                    "switch-to-configuration to generation {number} failed (status {status}); {}; \
+                     {next}",
+                    described(&state)
+                ),
+            )
+        }
+        RollbackEnd::NotRunning(state) => (
+            ActionResult::Failed,
+            None,
+            format!(
+                "the switch reported success, but generation {number} is not what runs: {}; {boots}",
+                described(&state)
+            ),
+        ),
+        RollbackEnd::Unknown { why, state } => (
+            ActionResult::TimedOut,
+            None,
+            format!(
+                "it is not known how the switch to generation {number} ended ({why}); {}. Look \
+                 with: journalctl -u nixos-rebuild-switch-to-configuration",
+                described(&state)
+            ),
+        ),
+        RollbackEnd::NotStarted(why) => (
+            ActionResult::Failed,
+            None,
+            format!("the rollback to generation {number} was not started: {why}"),
+        ),
+        RollbackEnd::Cancelled { sent } => (
+            ActionResult::Cancelled,
+            None,
+            if sent {
+                format!(
+                    "stopped waiting: a switch to generation {number} may go on on the machine. \
+                     Look with: journalctl -u nixos-rebuild-switch-to-configuration"
+                )
+            } else {
+                format!("cancelled: nothing was sent for generation {number}")
+            },
+        ),
+    };
+    let why = auspex_domain::text::sanitize_line(&why);
+    output.push_to(key, Stream::Note, &why);
+    ActionEnd {
+        result,
+        exit_code,
+        summary: vec![why],
+        explanation: None,
+        preview: None,
+        switch_lock: None,
+    }
 }
 
 /// How a reboot ended, in the words of the status bar, the Log tab and the action log.
@@ -2228,6 +2571,258 @@ impl Shell {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_watch_counts_only_new_units_of_the_system_it_is_for() {
+        let path = |n: u8| {
+            auspex_domain::observe::StorePath::new(format!(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxy{n}-nixos-system-luna"
+            ))
+            .unwrap()
+        };
+        let op = WatchRequest {
+            id: RequestId(1),
+            machine: "luna".to_owned(),
+            class: MachineClass::Nixos,
+            target: auspex_domain::fleet::Target::parse("root@luna").unwrap(),
+            expect: path(1),
+            only_if_deployed: false,
+            baseline: Some(vec!["old.service".to_owned()]),
+            timeout_seconds: 8,
+            poll_seconds: 2,
+        };
+        let answered = |current: u8, units: &str| {
+            auspex_domain::observe::parse_probe(
+                &format!(
+                    "auspex_probe=1\nprobe=nixos\ncurrent_system={}\nsystem_state=running\n\
+                     failed_units=[{units}]\nuptime_seconds=100\nload=0.5 0.25 0.125\n\
+                     root_disk_kb=1000 400 600\nauspex_end=1\n",
+                    path(current)
+                ),
+                "",
+                auspex_domain::observe::ProbeExit::Code(0),
+            )
+        };
+        let watched = |op: &WatchRequest, outcome: &ProbeOutcome| {
+            let mut reached = !op.only_if_deployed;
+            watched(op, Some(outcome), &mut reached)
+        };
+        let old = r#"{"unit":"old.service"}"#;
+        let both = r#"{"unit":"old.service"},{"unit":"new.service"}"#;
+        assert_eq!(watched(&op, &answered(1, old)), Some(WatchAnswer::Well));
+        assert_eq!(
+            watched(&op, &answered(1, both)),
+            Some(WatchAnswer::Failed {
+                units: vec!["new.service".to_owned()]
+            })
+        );
+        // After a failed update the machine has to run the new system to be watched.
+        let failed = WatchRequest {
+            only_if_deployed: true,
+            ..op
+        };
+        assert_eq!(
+            watched(&failed, &answered(2, both)),
+            Some(WatchAnswer::NotDeployed)
+        );
+        assert_eq!(
+            watched(
+                &failed,
+                &ProbeOutcome::Unreachable {
+                    reason: "no route".to_owned()
+                }
+            ),
+            Some(WatchAnswer::Unconfirmed),
+            "never seen on the new system"
+        );
+    }
+
+    fn watch_op(only_if_deployed: bool) -> WatchRequest {
+        WatchRequest {
+            id: RequestId(1),
+            machine: "luna".to_owned(),
+            class: MachineClass::Nixos,
+            target: auspex_domain::fleet::Target::parse("root@luna").unwrap(),
+            expect: auspex_domain::observe::StorePath::new(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxy1-nixos-system-luna",
+            )
+            .unwrap(),
+            only_if_deployed,
+            baseline: None,
+            timeout_seconds: 120,
+            poll_seconds: 30,
+        }
+    }
+
+    /// Runs a watch whose looks answer `looks` in order; the last repeats. Returns what was
+    /// said, and at which second each look came.
+    async fn run_watch(
+        op: &WatchRequest,
+        looks: Vec<Option<ProbeOutcome>>,
+        cancel_at: Option<usize>,
+    ) -> (Vec<WatchAnswer>, Vec<u64>) {
+        let start = tokio::time::Instant::now();
+        let token = CancellationToken::new();
+        let at = std::sync::Mutex::new(Vec::new());
+        let mut said = Vec::new();
+        let look = || {
+            let n = {
+                let mut at = lock(&at);
+                at.push(start.elapsed().as_secs());
+                at.len() - 1
+            };
+            if cancel_at == Some(n) {
+                token.cancel();
+            }
+            let outcome = looks.get(n).or_else(|| looks.last()).cloned().flatten();
+            std::future::ready(Some(outcome))
+        };
+        watch_machine(op, &token, look, |a| said.push(a)).await;
+        let at = lock(&at).clone();
+        (said, at)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_looks_four_times_and_says_every_answer() {
+        let gone = Some(ProbeOutcome::Unreachable {
+            reason: "no route".to_owned(),
+        });
+        let (said, at) = run_watch(&watch_op(false), vec![gone.clone()], None).await;
+        assert_eq!(at, [30, 60, 90, 120]);
+        // Repeated: the core may have cleared the line on a refresh in between.
+        assert_eq!(said, vec![WatchAnswer::Unreachable; 4]);
+
+        let (said, _) = run_watch(&watch_op(true), vec![None, gone], None).await;
+        assert_eq!(said[0], WatchAnswer::NotLooked);
+        assert_eq!(said[1..], vec![WatchAnswer::Unconfirmed; 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_watch_looks_no_more() {
+        let (said, at) = run_watch(&watch_op(false), vec![None], Some(1)).await;
+        assert_eq!(at, [30, 60]);
+        assert_eq!(said.len(), 2);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one walk through every ending")]
+    fn only_a_switch_that_is_known_to_have_worked_is_a_success() {
+        let store = auspex_domain::observe::StorePath::new(
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxy1-nixos-system-luna",
+        )
+        .unwrap();
+        let op = auspex_core::effects::ActionRequest {
+            wait_seconds: 1,
+            poll_seconds: 1,
+            id: RequestId(1),
+            kind: ActionKind::Rollback,
+            machine: "luna".to_owned(),
+            class: MachineClass::Nixos,
+            system: None,
+            flake: "/fleet".to_owned(),
+            build_host: None,
+            target: Some("root@luna".to_owned()),
+            log: None,
+            preview: None,
+            rollback: Some(auspex_core::Chosen {
+                number: 57,
+                store: store.clone(),
+                shown: store.clone(),
+                profile: 58,
+                profile_store: store.clone(),
+            }),
+        };
+        let shell = Shell::new(
+            Backend::Demo(crate::demo::Demo::default()),
+            Log::memory(),
+            Duration::from_secs(1),
+        );
+        let end = |end| rollback_end(&shell.output, None, &op, end);
+        for lost in [false, true] {
+            let done = end(RollbackEnd::Done { lost });
+            assert_eq!(done.result, ActionResult::Succeeded);
+        }
+        let unknown = end(RollbackEnd::Unknown {
+            why: "cut".to_owned(),
+            state: None,
+        });
+        assert_eq!(unknown.result, ActionResult::TimedOut);
+        assert!(unknown.summary[0].contains("journalctl -u"), "{unknown:?}");
+        let boot = format!("{store}/bin/switch-to-configuration boot");
+        for bad in [
+            end(RollbackEnd::SwitchFailed {
+                status: 1,
+                state: None,
+            }),
+            end(RollbackEnd::NotRunning(None)),
+            end(RollbackEnd::SwitchNotStarted {
+                why: "taken".to_owned(),
+                state: None,
+            }),
+        ] {
+            assert_eq!(bad.result, ActionResult::Failed, "{bad:?}");
+            assert!(
+                bad.summary[0].contains("what boots next is not known"),
+                "{bad:?}"
+            );
+            assert!(bad.summary[0].contains(&boot), "{bad:?}");
+        }
+        let init = end(RollbackEnd::SwitchFailed {
+            status: 100,
+            state: None,
+        });
+        assert!(init.summary[0].contains("a reboot runs it"), "{init:?}");
+        let inhibited = end(RollbackEnd::Refused(Refusal::Inhibited));
+        assert_eq!(inhibited.result, ActionResult::Failed);
+        assert!(inhibited.summary[0].contains("nothing was changed"));
+        assert!(inhibited.summary[0].contains(&boot), "{inhibited:?}");
+        for sent in [true, false] {
+            let cancelled = end(RollbackEnd::Cancelled { sent });
+            assert_eq!(cancelled.result, ActionResult::Cancelled);
+            assert_eq!(
+                cancelled.summary[0].contains("journalctl -u"),
+                sent,
+                "{cancelled:?}"
+            );
+        }
+        let state = |current: &str, switching| {
+            Some(MachineState {
+                current: auspex_domain::observe::StorePath::new(current).ok(),
+                profile: Some(57),
+                switching,
+                result: None,
+            })
+        };
+        let other = "/nix/store/0123456789abcdfghijklmnpqrsvwxy2-nixos-system-luna";
+        let units = end(RollbackEnd::SwitchFailed {
+            status: 4,
+            state: state(store.as_str(), false),
+        });
+        assert!(
+            units.summary[0].contains("has generation 57 too"),
+            "{units:?}"
+        );
+        assert!(!units.summary[0].contains("not known"), "{units:?}");
+        let units = end(RollbackEnd::SwitchFailed {
+            status: 4,
+            state: state(other, false),
+        });
+        assert!(units.summary[0].contains("not known"), "{units:?}");
+        for switching in [true, false] {
+            let after = end(RollbackEnd::NotRunning(state(other, switching)));
+            assert_eq!(
+                after.summary[0].contains("a switch may still be running"),
+                switching,
+                "{after:?}"
+            );
+        }
+        for refused in [
+            end(RollbackEnd::ProfileFailed("no".to_owned())),
+            end(RollbackEnd::NotStarted("no".to_owned())),
+        ] {
+            assert_eq!(refused.result, ActionResult::Failed);
+        }
+    }
+
     /// An executable `sh` script, written by another process so that no descriptor of ours is
     /// open on it when it is run.
     #[cfg(unix)]
@@ -2292,6 +2887,41 @@ mod tests {
             answer,
             Ok(Err("journal query timed out after 1s".to_owned()))
         );
+    }
+
+    /// Waiting for another view's ssh is not the query's time, and can still be cancelled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_wait_for_the_turn_is_not_the_journals_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let (shell, mut op) = journal_over(
+            dir.path(),
+            &format!(
+                r#"for a; do [ "$a" = -O ] && exit 0; done; : > '{}'; cat >/dev/null; exit 2"#,
+                ran.display()
+            ),
+        );
+        op.timeout_seconds = 5;
+        let held = shell.view_ssh.acquire().await.unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(shell.journal_answer(&op, &cancel).await, Err(Cancelled));
+        let waiting = tokio::spawn({
+            let shell = Arc::clone(&shell);
+            let op = op.clone();
+            async move { shell.journal_answer(&op, &CancellationToken::new()).await }
+        });
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(!waiting.is_finished() && !ran.exists());
+        drop(held);
+        let answer = tokio::time::timeout(Duration::from_secs(60), waiting)
+            .await
+            .expect("answered")
+            .unwrap()
+            .unwrap();
+        assert!(ran.exists(), "{answer:?}");
+        assert!(!format!("{answer:?}").contains("timed out"), "{answer:?}");
     }
 
     /// The adapter is given the request's timeout as the query's deadline.
@@ -2367,18 +2997,44 @@ mod tests {
         assert_eq!(empty.unwrap().unwrap().entries, []);
         assert!(!dir.path().join("state").exists(), "looking makes no log");
 
-        let done = shell.log_row(NewAction {
-            kind: LoggedKind::Deploy,
-            machine: "luna".to_owned(),
-            fleet_commit: None,
-            fleet_dirty: None,
-        });
+        let done = shell.log_row(
+            NewAction {
+                kind: LoggedKind::Deploy,
+                machine: "luna".to_owned(),
+                fleet_commit: None,
+                fleet_dirty: None,
+            },
+            Some(RequestId(7)),
+        );
         let _ = done.send(Outcome {
             result: LoggedResult::Succeeded,
             exit_code: Some(0),
             detail: None,
         });
+        // A note of a deploy nobody logged is dropped.
         shell.record_deployed(DeployedNote {
+            action: RequestId(8),
+            machine: "luna".to_owned(),
+            system: auspex_domain::observe::StorePath::new(MADE).unwrap(),
+            revision: None,
+        });
+        // A second deploy of the machine begins before the first one's probe has landed.
+        let second = shell.log_row(
+            NewAction {
+                kind: LoggedKind::Deploy,
+                machine: "luna".to_owned(),
+                fleet_commit: None,
+                fleet_dirty: None,
+            },
+            Some(RequestId(9)),
+        );
+        let _ = second.send(Outcome {
+            result: LoggedResult::Failed,
+            exit_code: Some(1),
+            detail: None,
+        });
+        shell.record_deployed(DeployedNote {
+            action: RequestId(7),
             machine: "luna".to_owned(),
             system: auspex_domain::observe::StorePath::new(MADE).unwrap(),
             revision: Some("abc1234-dirty".to_owned()),
@@ -2392,7 +3048,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let row = &read.entries[0];
+        // The first deploy's row (the one that succeeded) has it, the second's has not. The rows
+        // are written by tasks of their own, so their order is not told apart here.
+        assert_eq!(read.entries.len(), 2);
+        let (done, failed): (Vec<_>, Vec<_>) = read
+            .entries
+            .iter()
+            .partition(|e| e.result == Some(auspex_domain::history::Ended::Succeeded));
+        assert_eq!(failed[0].system, None);
+        let row = done[0];
         assert_eq!(
             row.system
                 .as_ref()
@@ -2436,7 +3100,7 @@ mod tests {
         };
         let whole = r#"for a; do [ "$a" = -O ] && exit 0; done
 case "$(cat)" in *auspex_generations=1*) ;; *) exit 3;; esac
-printf 'auspex_generations=1\nnow=0\ntotal=1\ng=4\t1\t\t\t\nauspex_end=1\n'"#;
+printf 'auspex_generations=1\nnow=0\ntotal=1\ng=4\t1\t\t\t\t\t\t1\nauspex_end=1\n'"#;
         let read = ask(whole).await.unwrap();
         assert_eq!(read.list[0].number, 4);
         assert!(
@@ -2478,7 +3142,7 @@ printf 'auspex_generations=1\nnow=0\ntotal=1\ng=4\t1\t\t\t\nauspex_end=1\n'"#;
 
     /// Answers the connection check, then a generations script with one generation.
     const ONE_GENERATION: &str = r"cat >/dev/null
-printf 'auspex_generations=1\nnow=0\ntotal=1\ng=4\t1\t\t\t\nauspex_end=1\n'";
+printf 'auspex_generations=1\nnow=0\ntotal=1\ng=4\t1\t\t\t\t\t\t1\nauspex_end=1\n'";
 
     #[cfg(unix)]
     #[tokio::test]
@@ -2733,6 +3397,7 @@ if [ ! -e '{first}' ]; then : > '{first}'; exec sleep 300; fi
     #[test]
     fn a_stop_before_clan_was_spawned_is_a_refusal_only_in_a_roll() {
         let request = |kind, log| auspex_core::effects::ActionRequest {
+            rollback: None,
             wait_seconds: 0,
             poll_seconds: 0,
             id: RequestId(1),

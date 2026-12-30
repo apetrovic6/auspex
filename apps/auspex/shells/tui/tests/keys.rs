@@ -20,6 +20,7 @@ use crossterm::event::KeyCode;
 const NOTHING: [String; 0] = [];
 
 const SCREEN: Screen = Screen {
+    offer: false,
     help_open: false,
     journal: None,
     history: false,
@@ -670,4 +671,17 @@ fn a_typed_confirmation_takes_text_and_only_enter_submits() {
     let _ = feed(&mut input, &km, SCREEN, &chars("5g"));
     let _ = feed(&mut input, &km, screen, &chars("x"));
     assert_eq!((input.count, input.pending.len()), (None, 0));
+}
+
+/// Where the other section starts is the last frame's, of whatever machine the view showed then.
+#[test]
+fn opening_the_history_view_forgets_where_its_sections_were() {
+    let km = Keymap::defaults();
+    let mut input = Input {
+        history_scroll: 7,
+        history_jump: 9,
+        ..Input::default()
+    };
+    feed(&mut input, &km, SCREEN, &chars("H"));
+    assert_eq!((input.history_scroll, input.history_jump), (0, 0));
 }

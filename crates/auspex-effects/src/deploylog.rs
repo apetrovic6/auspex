@@ -1202,7 +1202,8 @@ impl Inner {
         let changed = write(&conn, |tx| {
             tx.prepare(
                 "UPDATE actions SET system_path = ?1, fleet_commit = COALESCE(fleet_commit, ?2), \
-                 fleet_dirty = COALESCE(fleet_dirty, ?3), closure_bytes = ?4 \
+                 fleet_dirty = CASE WHEN fleet_commit IS NULL THEN ?3 ELSE fleet_dirty END, \
+                 closure_bytes = ?4 \
                  WHERE id = ?5 AND kind = 'deploy' AND ended_at IS NOT NULL AND pid = ?6 \
                  AND pid_start IS ?7 AND host = ?8",
             )

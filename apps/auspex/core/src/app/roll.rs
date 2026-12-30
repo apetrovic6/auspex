@@ -956,6 +956,11 @@ pub(super) enum LockWait {
         machine: String,
         path: StorePath,
     },
+    /// A rollback, confirmed.
+    Rollback {
+        id: RequestId,
+        asked: super::rollback::Asked,
+    },
     /// The lock for a `u` is held and the repository is being read once more: `id` is that
     /// request, `lock` the lock's. The update starts only if the tree is still as the dialog
     /// showed it.
@@ -978,6 +983,7 @@ impl LockWait {
             Self::Update { id, .. }
             | Self::Reboot { id, .. }
             | Self::Preview { id, .. }
+            | Self::Rollback { id, .. }
             | Self::UpdateTree { id, .. }
             | Self::Roll { id, .. } => *id,
         }
@@ -1025,6 +1031,17 @@ pub(super) fn lock_for_preview(
     Command::all([lock_command(id, what), render()])
 }
 
+/// A rollback has passed every rule and the last look at the freeze file.
+pub(super) fn lock_for_rollback(
+    model: &mut Model,
+    asked: super::rollback::Asked,
+) -> Command<Effect, Event> {
+    let id = model.fresh_id();
+    let what = format!("roll back {}", asked.machine);
+    model.lock_wait = Some(LockWait::Rollback { id, asked });
+    Command::all([lock_command(id, what), render()])
+}
+
 /// The shell's answer about the lock.
 pub(super) fn lock_answered(
     model: &mut Model,
@@ -1038,6 +1055,7 @@ pub(super) fn lock_answered(
         let doing = match wait {
             LockWait::Reboot { .. } => "rebooting",
             LockWait::Preview { .. } => "previewing",
+            LockWait::Rollback { .. } => "rolling back",
             _ => "updating",
         };
         return model.notice(format!("not {doing}: {why}"));
@@ -1049,6 +1067,7 @@ pub(super) fn lock_answered(
         return Command::all([unlock(), render()]);
     }
     match wait {
+        LockWait::Rollback { asked, .. } => super::act::rollback_locked(model, asked, id),
         LockWait::Update { machine, tree, .. } => {
             // The world may have moved while the lock was taken: decided again.
             if let Err(why) = check(model, ActionKind::Update, &machine) {
@@ -1689,6 +1708,8 @@ fn start_update(
         Ok(r) => r,
         Err(why) => return end_member(model, roll, name, Outcome::Refused(why), false, out),
     };
+    // A new update of the machine: what was offered is about the one before.
+    out.extend(super::rollback::forget(model, name));
     roll.ids.insert(id, name.to_owned());
     if let Some(e) = roll.entries.get_mut(name) {
         e.step = Step::Updating;
@@ -1739,6 +1760,7 @@ pub(super) fn action_ended(
             ActionResult::Failed | ActionResult::TimedOut => {
                 out.extend(super::act::refresh_machine(model, &name));
                 await_deployed(model, roll, &name, true);
+                watch(model, roll, &name, true, out);
                 end_member(model, roll, &name, Outcome::Failed(describe()), true, out);
             }
             ActionResult::Cancelled => {
@@ -1755,14 +1777,45 @@ fn await_deployed(model: &mut Model, roll: &Roll, name: &str, failed: bool) {
     let Some(entry) = roll.entries.get(name) else {
         return;
     };
-    if let Some(confirmed) = entry.path.as_deref().and_then(|p| StorePath::new(p).ok()) {
+    if let Some(action) = entry.log
+        && let Some(confirmed) = entry.path.as_deref().and_then(|p| StorePath::new(p).ok())
+    {
         let awaited = super::history::Awaited {
+            action,
             confirmed,
             before: entry.before.clone(),
             failed,
         };
         model.deployed.insert(name.to_owned(), awaited);
     }
+}
+
+/// A turn that ended in failure after its update ran: the machine is watched, as after a `u`,
+/// for the offer to roll it back.
+fn watch(
+    model: &mut Model,
+    roll: &Roll,
+    name: &str,
+    failed: bool,
+    out: &mut Vec<Command<Effect, Event>>,
+) {
+    let Some(entry) = roll.entries.get(name) else {
+        return;
+    };
+    let Some(expect) = entry.path.as_deref().and_then(|p| StorePath::new(p).ok()) else {
+        return;
+    };
+    out.extend(super::rollback::watch(
+        model,
+        super::rollback::Updated {
+            machine: name.to_owned(),
+            expect,
+            before: entry.before.clone(),
+            baseline: Some(entry.baseline.clone()),
+            failed,
+            stale: false,
+        },
+    ));
 }
 
 /// The update is over: wait for the machine to run the new system, have no new failed unit and
@@ -1850,14 +1903,17 @@ pub(super) fn awaited(
         match answer {
             Ok(()) => end_member(model, roll, &name, Outcome::Done, false, out),
             // The machine took the update and is not well: its node is not put back in service.
-            Err(why) => end_member(
-                model,
-                roll,
-                &name,
-                Outcome::Failed(format!("not healthy after the update: {why}")),
-                true,
-                out,
-            ),
+            Err(why) => {
+                watch(model, roll, &name, false, out);
+                end_member(
+                    model,
+                    roll,
+                    &name,
+                    Outcome::Failed(format!("not healthy after the update: {why}")),
+                    true,
+                    out,
+                );
+            }
         }
     })
 }

@@ -69,6 +69,7 @@ enum Why {
     /// again on the answer.
     Update(Asked),
     Reboot(RebootAsked),
+    Rollback(super::rollback::Asked),
     /// The operator confirmed unfreezing a machine that is frozen for this run only: whether the
     /// file holds it now decides whether lifting it is a write.
     Unfreeze(String),
@@ -338,6 +339,14 @@ pub(super) fn recheck(model: &mut Model, asked: Asked) -> Command<Effect, Event>
     read(model, Why::Update(asked))
 }
 
+/// [`recheck`] for a rollback.
+pub(super) fn recheck_rollback(
+    model: &mut Model,
+    asked: super::rollback::Asked,
+) -> Command<Effect, Event> {
+    read(model, Why::Rollback(asked))
+}
+
 /// [`recheck`] for a reboot.
 pub(super) fn recheck_reboot(model: &mut Model, asked: RebootAsked) -> Command<Effect, Event> {
     read(model, Why::Reboot(asked))
@@ -376,6 +385,10 @@ pub(super) fn loaded(
             "could not read which machines are frozen ({why}); not rebooting {}",
             asked.machine
         )),
+        (Why::Rollback(asked), Err(why)) => model.notice(format!(
+            "could not read which machines are frozen ({why}); not rolling {} back",
+            asked.machine
+        )),
         (Why::Unfreeze(machine), Err(why)) => model.notice(format!(
             "could not read which machines are frozen ({why}); {machine} is still frozen"
         )),
@@ -387,6 +400,7 @@ pub(super) fn loaded(
                 // Every rule is decided again on what the core knows now.
                 Why::Update(asked) => confirm_update_after_read(model, asked),
                 Why::Reboot(asked) => confirm_reboot_after_read(model, asked),
+                Why::Rollback(asked) => super::act::confirm_rollback_after_read(model, asked),
                 Why::Unfreeze(machine) if model.freeze.in_file(&machine) => {
                     request(model, machine, false)
                 }

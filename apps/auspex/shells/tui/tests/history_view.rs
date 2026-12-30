@@ -191,6 +191,9 @@ fn generation(number: u64, path: u64) -> SystemGeneration {
         store: Some(store(path)),
         version: None,
         revision: None,
+        kernel: None,
+        initrd: None,
+        present: true,
     }
 }
 
@@ -275,17 +278,23 @@ async fn what_runs_or_boots_but_is_not_listed_is_named() {
     for want in [
         "current: system-7 (not listed)",
         "booted: system-7 (not listed)",
-        "boot default: generation 3 (not listed)",
+        "system profile: generation 3 (not listed)",
     ] {
         assert!(text.contains(want), "{want}: {text}");
     }
     // A Mac has no boot default to name, listed or not.
     let text = said(&mut view, true, Vec::new(), g);
-    assert!(!text.contains("boot default"), "{text}");
+    assert!(
+        !text.contains("boot default") && !text.contains("system profile"),
+        "{text}"
+    );
     let g = generations(vec![generation(3, 7)], 3, 7);
     let text = said(&mut view, true, Vec::new(), g);
     assert!(text.contains("[current]"), "{text}");
-    assert!(!text.contains("boot default"), "{text}");
+    assert!(
+        !text.contains("boot default") && !text.contains("system profile"),
+        "{text}"
+    );
     assert!(!text.contains("not listed"), "{text}");
 }
 
@@ -300,7 +309,8 @@ async fn the_indentation_reaches_the_screen_and_tab_jumps_between_the_sections()
     let second = frame(&shell.view(), &mut ui, &km, 40, 24);
     assert!(second.contains("generations on the machine"), "{second}");
     // A generation's number, right-aligned.
-    assert!(second.contains("│  42  "), "{second}");
+    // The cursor is on the newest.
+    assert!(second.contains("│›  42  "), "{second}");
     type_keys(&shell, &mut ui, &km, "\t");
     assert_eq!(frame(&shell.view(), &mut ui, &km, 40, 24), top);
 }
@@ -310,4 +320,16 @@ async fn ctrl_c_over_the_view_quits() {
     let (shell, mut ui, km, _) = opened().await;
     press(&shell, &mut ui, &km, Key::ctrl('c'));
     assert!(shell.view().quit);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tab_finds_the_generations_where_the_heading_is_wrapped() {
+    let (shell, mut ui, km, view) = opened().await;
+    let top = frame(&view, &mut ui, &km, 24, 24);
+    assert!(!top.contains("generations on"), "{top}");
+    type_keys(&shell, &mut ui, &km, "\t");
+    let second = frame(&shell.view(), &mut ui, &km, 24, 24);
+    assert!(second.contains("generations on"), "{second}");
+    // To the section, not only far enough to show the cursor: what follows it is there too.
+    assert!(second.contains("older not shown"), "{second}");
 }

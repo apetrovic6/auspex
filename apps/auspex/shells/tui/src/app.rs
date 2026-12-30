@@ -144,6 +144,7 @@ pub fn core_config(settings: &Settings, flake: String) -> Config {
             .map(|(name, _)| name.clone())
             .collect(),
         preflight_timeout_seconds: settings.timeouts.diff,
+        watch_seconds: settings.timeouts.settle,
         rolling: auspex_core::RollingConfig {
             rules: settings.rolling.clone(),
             parallel: usize::try_from(settings.update.parallel).unwrap_or(usize::MAX),

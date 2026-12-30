@@ -317,7 +317,11 @@ async fn step_out(out: &mut Head, pipe: &mut Option<ChildStdout>) {
 
 /// `ssh -O exit`, for at most [`CLOSE_LIMIT`]: the master is of a boot that is ending or over. Its failure changes nothing
 /// (there may be no master), and ssh's own keepalive ends it anyway.
-async fn close_master(target: &Target, params: &ProbeParams<'_>, cancel: &CancellationToken) {
+pub(crate) async fn close_master(
+    target: &Target,
+    params: &ProbeParams<'_>,
+    cancel: &CancellationToken,
+) {
     let mut options = SshOptions::new(params.control_dir.as_str());
     options.connect_timeout = params.connect_timeout;
     options.control_persist = params.control_persist;

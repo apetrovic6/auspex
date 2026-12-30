@@ -793,6 +793,69 @@ pub async fn probe(
     if let Some(outcome) = connect(target, params, cancel).await? {
         return Ok(outcome);
     }
+    probe_over(target, class, params, &[], cancel).await
+}
+
+/// [`probe`] over a control master that is already there, and `None` when there is none: it
+/// never connects, so it never asks the agent for anything. For work nobody asked for at that
+/// moment.
+///
+/// # Errors
+///
+/// [`Cancelled`] when `cancel` fired.
+pub async fn probe_if_connected(
+    target: &Target,
+    class: MachineClass,
+    params: &ProbeParams<'_>,
+    cancel: &CancellationToken,
+) -> Result<Option<ProbeOutcome>, Cancelled> {
+    if !master_is_up(target, params, cancel).await? {
+        return Ok(None);
+    }
+    // Should the master go between the two, the `ProxyCommand` fails ssh before it can
+    // authenticate anywhere. ssh keeps the first value it sees of an option.
+    let options = ["-o", "ControlMaster=no", "-o", "ProxyCommand=false"];
+    probe_over(target, class, params, &options, cancel)
+        .await
+        .map(Some)
+}
+
+/// `ssh -O check`: asks the local master, and contacts nothing.
+async fn master_is_up(
+    target: &Target,
+    params: &ProbeParams<'_>,
+    cancel: &CancellationToken,
+) -> Result<bool, Cancelled> {
+    let mut options = SshOptions::new(params.control_dir.as_str());
+    options.control_persist = params.control_persist;
+    options.operation = auspex_domain::fleet::SshOperation::Check;
+    let (Ok(args), Ok(mut cmd)) = (ssh_args(target, &options), params.ssh_command()) else {
+        return Ok(false);
+    };
+    cmd.args(&args);
+    let limits = Limits {
+        stdout: STDOUT_CAP,
+        stderr: STDERR_CAP,
+        memory: None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(params.connect_timeout.seconds());
+    let Ok(ran) = run(cmd, None, OnExit::LeaveGroup, limits, deadline, cancel).await else {
+        return Ok(false);
+    };
+    match ran.end {
+        End::Cancelled => Err(Cancelled),
+        End::Exited(status) => Ok(status.success()),
+        _ => Ok(false),
+    }
+}
+
+async fn probe_over(
+    target: &Target,
+    class: MachineClass,
+    params: &ProbeParams<'_>,
+    first: &[&str],
+    cancel: &CancellationToken,
+) -> Result<ProbeOutcome, Cancelled> {
     let deadline = Instant::now() + params.deadline;
     let args = match probe_argv(target, params) {
         Ok(a) => a,
@@ -807,6 +870,7 @@ pub async fn probe(
             });
         }
     };
+    cmd.args(first);
     cmd.args(args.iter().map(OsString::from));
     // No prompt, anywhere: ssh runs in a session with no controlling terminal
     // (`process::spawn`), and with no askpass program it could open a window with instead.

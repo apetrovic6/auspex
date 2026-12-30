@@ -210,6 +210,15 @@ fn what_a_successful_update_made_is_what_the_machine_says_next() {
 }
 
 #[test]
+fn a_note_names_the_deploy_it_is_of() {
+    let mut shell = ready_to_deploy();
+    deploy(&mut shell, ActionResult::Succeeded);
+    let first = *shell.issued_actions.last().expect("one action");
+    shell.probe("luna", confirmed());
+    assert_eq!(shell.made[0].action, first);
+}
+
+#[test]
 fn another_system_than_the_confirmed_one_or_none_records_nothing() {
     for result in [ActionResult::Succeeded, ActionResult::Failed] {
         let mut shell = ready_to_deploy();
@@ -343,4 +352,27 @@ fn an_update_that_ends_is_told_and_what_it_made_is_recorded() {
         shell.probe("luna", confirmed());
         assert_eq!(shell.made.len(), 1, "{result:?}");
     }
+}
+
+#[test]
+fn a_late_timeline_answer_is_dropped() {
+    let mut shell = started();
+    shell.send(Event::History);
+    let mut old = shell.timelines.pop().unwrap();
+    shell.send(Event::History);
+    shell.resolve(&mut old, Err("old".to_owned()));
+    assert_eq!(history(&shell).timeline, TimelineState::Loading);
+}
+
+#[test]
+fn a_second_probe_does_not_record_the_deploy_again() {
+    let mut shell = ready_to_deploy();
+    deploy(&mut shell, ActionResult::Succeeded);
+    shell.probe("luna", confirmed());
+    assert_eq!(shell.made.len(), 1);
+    shell.send(Event::Refresh);
+    let mut list = shell.take_inventory();
+    shell.resolve(&mut list, Ok(inventory(FLEET)));
+    shell.probe("luna", confirmed());
+    assert_eq!(shell.made.len(), 1);
 }

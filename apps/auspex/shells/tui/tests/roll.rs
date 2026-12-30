@@ -1566,6 +1566,7 @@ async fn a_node_is_committed_when_clan_is_spawned_and_not_before() {
             let (tx, rx) = tokio::sync::oneshot::channel();
             w.shell.start_action(
                 ActionRequest {
+                    rollback: None,
                     id: RequestId(900),
                     kind: ActionKind::Update,
                     machine: "luna".to_owned(),

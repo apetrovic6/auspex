@@ -302,6 +302,7 @@ async fn the_gate_before_ssh_refuses_a_frozen_machine() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     w.shell.start_action(
         auspex_core::ActionRequest {
+            rollback: None,
             id: auspex_core::RequestId(900),
             kind: auspex_core::ActionKind::Reboot,
             machine: "luna".to_owned(),
@@ -379,6 +380,7 @@ async fn the_dialog_at_120_and_40_columns() {
 
 fn request(machine: &str) -> auspex_core::ActionRequest {
     auspex_core::ActionRequest {
+        rollback: None,
         id: auspex_core::RequestId(901),
         kind: auspex_core::ActionKind::Reboot,
         machine: machine.to_owned(),

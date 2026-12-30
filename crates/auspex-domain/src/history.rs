@@ -8,7 +8,7 @@
 //! **incomplete**, never a shorter list.
 
 use crate::observe::StorePath;
-use crate::text::sanitize_line;
+use crate::text::{sanitize_line, single_quote};
 
 /// How many generations are listed; older ones are counted, not shown.
 pub const MAX_GENERATIONS: usize = 100;
@@ -17,10 +17,10 @@ pub const MAX_GENERATIONS: usize = 100;
 const MAX_FIELD: usize = 64;
 
 /// Where the system profile and its generation links are.
-const PROFILES: &str = "/nix/var/nix/profiles";
+pub(crate) const PROFILES: &str = "/nix/var/nix/profiles";
 
 /// Where `current-system` and `booted-system` are.
-const RUN: &str = "/run";
+pub(crate) const RUN: &str = "/run";
 
 /// The script sent on stdin to `/bin/sh -s`.
 #[must_use]
@@ -29,15 +29,17 @@ pub fn generations_script() -> String {
 }
 
 /// [`generations_script`] over other directories: what the product passes is constant, and a
-/// test runs the same script over a temporary one. Neither may hold a `'`.
+/// test runs the same script over a temporary one.
 #[must_use]
 pub fn generations_script_at(profiles: &str, run: &str) -> String {
     format!(
         "PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:$PATH\n\
          export PATH\n\
-         dir='{profiles}'\n\
-         run='{run}'\n\
-         max={MAX_GENERATIONS}\n{BODY}"
+         dir={dir}\n\
+         run={run}\n\
+         max={MAX_GENERATIONS}\n{BODY}",
+        dir = single_quote(profiles),
+        run = single_quote(run),
     )
 }
 
@@ -92,7 +94,9 @@ printf '%s' "$numbers" | sort -rn | {
       [ -z "$revision" ] || break
     done
     case "$version$revision" in *"$tab"*) version=; revision= ;; esac
-    printf 'g=%s\t%s\t%s\t%s\t%s\n' "$n" "$(mtime "$l")" "$(link "$l")" "$version" "$revision"
+    present=0
+    if [ -d "$l" ]; then present=1; fi
+    printf 'g=%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$(mtime "$l")" "$(link "$l")" "$version" "$revision" "$(link "$l/kernel")" "$(link "$l/initrd")" "$present"
   done
 }
 printf 'auspex_end=1\n'
@@ -111,6 +115,12 @@ pub struct SystemGeneration {
     pub version: Option<String>,
     /// Its `configurationRevision`, made safe.
     pub revision: Option<String>,
+    /// What its `kernel` link names, as the probe reads the booted one.
+    pub kernel: Option<StorePath>,
+    /// What its `initrd` link names.
+    pub initrd: Option<StorePath>,
+    /// Whether the system is still there: a link may outlive what it names.
+    pub present: bool,
 }
 
 /// What the machine said about its system profile.
@@ -171,14 +181,28 @@ fn seconds(text: &str) -> Option<i64> {
 
 fn generation(value: &str) -> Result<SystemGeneration, &'static str> {
     let mut parts = value.split('\t');
-    let (Some(n), Some(made), Some(store), Some(version), Some(revision), None) = (
+    let (
+        Some(n),
+        Some(made),
+        Some(store),
+        Some(version),
+        Some(revision),
+        Some(kernel),
+        Some(initrd),
+        Some(present),
+        None,
+    ) = (
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
-    ) else {
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    )
+    else {
         return Err(UNREADABLE);
     };
     Ok(SystemGeneration {
@@ -187,6 +211,13 @@ fn generation(value: &str) -> Result<SystemGeneration, &'static str> {
         store: StorePath::new(store).ok(),
         version: field(version),
         revision: field(revision),
+        kernel: StorePath::new(kernel).ok(),
+        initrd: StorePath::new(initrd).ok(),
+        present: match present {
+            "1" => true,
+            "0" => false,
+            _ => return Err(UNREADABLE),
+        },
     })
 }
 
@@ -349,8 +380,9 @@ pub fn made_by(entry: &Entry, generations: &Generations) -> Vec<u64> {
     if let Some(system) = &entry.system {
         return numbers(&|g| g.store.as_ref() == Some(system));
     }
-    // A dirty tree's commit names many different systems.
-    if entry.dirty == Some(true) {
+    // A dirty tree's commit names many different systems, and a tree of unknown state may have
+    // been dirty.
+    if entry.dirty != Some(false) {
         return Vec::new();
     }
     numbers(&|g| entry.commit.is_some() && g.revision == entry.commit)

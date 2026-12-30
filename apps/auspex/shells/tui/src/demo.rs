@@ -48,6 +48,7 @@ use auspex_effects::access::AccessAnswer;
 use auspex_effects::clan::{ClanRun, RunEnd};
 use auspex_effects::nix::EvalItem;
 use auspex_effects::reboot::{Asked, RebootEnd};
+use auspex_effects::rollback::RollbackEnd;
 use auspex_effects::{CancellationToken, Cancelled};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -92,6 +93,7 @@ pub fn config() -> Config {
         access_check: true,
         public_machines: std::collections::BTreeSet::from([PUBLIC_MACHINE.to_owned()]),
         preflight_timeout_seconds: 5,
+        watch_seconds: 120,
         files: Some(FilesConfig { evaluate: true }),
         freeze: FreezeConfig::default(),
         rolling: auspex_core::RollingConfig::default(),
@@ -914,6 +916,9 @@ impl Demo {
             store: StorePath::new(system(&op.machine, version)).ok(),
             version: Some(format!("26.05.2026110{version}.abc1234")),
             revision: None,
+            kernel: StorePath::new(format!("{}/kernel", system(&op.machine, version))).ok(),
+            initrd: StorePath::new(format!("{}/initrd", system(&op.machine, version))).ok(),
+            present: true,
         };
         let current = StorePath::new(system(&op.machine, 1)).ok();
         Ok(Ok(Generations {
@@ -977,6 +982,38 @@ impl Demo {
 }
 
 impl Demo {
+    /// A scripted rollback, which runs nothing. With real adapters (a test with a fake `ssh`)
+    /// they are used instead.
+    pub(crate) async fn rollback(
+        &self,
+        op: &auspex_core::effects::ActionRequest,
+        cancel: &CancellationToken,
+        say: &(dyn Fn(Stream, &str) + Sync),
+    ) -> RollbackEnd {
+        if let Some(real) = &self.real_actions {
+            return real.rollback(op, cancel, say).await;
+        }
+        say(
+            Stream::Note,
+            &format!(
+                "demo: nothing is run; the rollback of {} is scripted",
+                op.machine
+            ),
+        );
+        if script(&op.machine).is_some_and(|s| matches!(s.probe, Probe::Unreachable(_))) {
+            return RollbackEnd::NotStarted(
+                "ssh: connect to host 192.168.1.20 port 22: Connection timed out".to_owned(),
+            );
+        }
+        for text in ["activating the configuration...", "done"] {
+            if after(400, cancel).await.is_err() {
+                return RollbackEnd::Cancelled { sent: true };
+            }
+            say(Stream::Stdout, text);
+        }
+        RollbackEnd::Done { lost: false }
+    }
+
     /// A scripted reboot, which runs nothing: the unreachable host is never asked. With real
     /// adapters (a test with a fake `ssh`) they are used instead.
     pub(crate) async fn reboot(
@@ -1066,9 +1103,16 @@ impl Demo {
                 .run_action(op, cancel, sink, &starting_then_panic)
                 .await;
         }
-        // [`Self::reboot`] is the reboot's, [`Self::dry_run`] the preview's.
-        if matches!(op.kind, ActionKind::Reboot | ActionKind::Preview) {
-            return Ok(Err("refused: not run this way".to_owned()));
+        // [`Self::reboot`] is the reboot's, [`Self::dry_run`] the preview's, [`Self::rollback`]
+        // the rollback's.
+        if matches!(
+            op.kind,
+            ActionKind::Reboot | ActionKind::Preview | ActionKind::Rollback
+        ) {
+            return Ok(Err(format!(
+                "refused: a {} is not run this way",
+                op.kind.label()
+            )));
         }
         if op.kind == ActionKind::Update {
             starting();
@@ -1084,7 +1128,7 @@ impl Demo {
             ),
         );
         let steps: &[(Stream, &str)] = match op.kind {
-            ActionKind::Reboot | ActionKind::Preview => &[],
+            ActionKind::Reboot | ActionKind::Preview | ActionKind::Rollback => &[],
             ActionKind::Build => &[
                 (Stream::Stderr, "these 3 derivations will be built:"),
                 (Stream::Stdout, "building the system configuration..."),
