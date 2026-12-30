@@ -209,12 +209,17 @@ impl Drop for TerminalEvents {
 /// ([`Hooks::lend`]), so from here until [`enter_terminal`] succeeds a panic writes nothing into it.
 pub fn leave_terminal(hooks: &Hooks) {
     hooks.lend();
+    give_back();
+    // After the writes: until here a Ctrl-C is auspex's, and must end one stuck in them.
+    tty::lend();
+}
+
+/// The modes and the screen as the shell had them.
+fn give_back() {
     let mut screen = Screen::default();
     let _ = execute!(screen, DisableBracketedPaste, DisableFocusChange);
     tty::restore();
     let _ = execute!(screen, Show);
-    // After the writes: until here a Ctrl-C is auspex's, and must end one stuck in them.
-    tty::lend();
 }
 
 /// Takes the terminal for the TUI again: raw mode, the alternate screen, bracketed paste, and a
@@ -230,8 +235,13 @@ pub fn leave_terminal(hooks: &Hooks) {
 ///
 /// The terminal cannot be put back. The caller says so and exits.
 pub fn enter_terminal(terminal: &mut Tui, hooks: &Hooks) -> std::io::Result<()> {
-    // The caller takes a failure for a terminal that is the shell's: not one in raw mode.
-    take(terminal, hooks).inspect_err(|_| tty::restore())
+    // The caller takes a failure for a terminal that is the shell's and exits: what `take` may
+    // have written is undone, and none of it waits long for a terminal nobody reads.
+    take(terminal, hooks).inspect_err(|_| {
+        tty::end();
+        give_back();
+        tty::restore_given_up();
+    })
 }
 
 fn take(terminal: &mut Tui, hooks: &Hooks) -> std::io::Result<()> {

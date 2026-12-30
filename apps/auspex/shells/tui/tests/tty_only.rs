@@ -35,9 +35,11 @@ fn nothing_writes_to_the_terminal_around_tty() {
         for (number, line) in text.lines().enumerate() {
             let code = line.trim_start();
             // Asking whether stdout is a terminal writes nothing.
-            if code.starts_with("//") || code.contains("io::stdout().is_terminal()") {
+            if code.starts_with("//") {
                 continue;
             }
+            // Drop only the exempt call, not the line: a write beside it must still be seen.
+            let code = code.replace("io::stdout().is_terminal()", "");
             if ROUND_IT.iter().any(|w| code.contains(w)) || code.contains("ratatui::try_") {
                 found.push(format!("{}:{}: {code}", path.display(), number + 1));
             }

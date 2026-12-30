@@ -629,6 +629,8 @@ pub async fn tui(
                         reason: "auspex is ending".to_owned(),
                     });
                     tokio::select! {
+                        // With both pending, the signal: not tokio's pick.
+                        biased;
                         signal = term.recv() => code = signal_exit(signal),
                         _ = hooks.task_panicked() => {
                             ended_by_panic = true;
