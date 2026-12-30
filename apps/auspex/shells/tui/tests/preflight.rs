@@ -708,6 +708,7 @@ async fn a_lockout_risk_is_never_dropped_for_room_and_is_red_on_a_public_machine
         text: text.to_owned(),
         lockout: true,
         alarm: true,
+        checking: false,
     };
     let mut confirm = question(ConfirmKind::UpdateTyped, true);
     confirm.access = vec![

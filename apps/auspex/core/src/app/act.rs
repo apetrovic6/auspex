@@ -66,9 +66,7 @@ use crate::effects::{
     EvalRequest, FleetUnlockRequest, PreflightAnswer, PreflightRequest, ProbeRequest, RequestId,
     ShellEnd, ShellRequest,
 };
-use crate::view::{
-    AccessLine, ActionStatus, ActionView, ConfirmKind, ConfirmView, Mode, TypedView,
-};
+use crate::view::{ActionStatus, ActionView, ConfirmKind, ConfirmView, Mode, TypedView};
 
 /// The notice of an action key pressed in observe mode.
 pub const ACT_MODE_OFF: &str = "act mode is off (A)";
@@ -292,11 +290,7 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
                 .is_some_and(|c| c.public_machines.contains(machine));
             access
                 .iter()
-                .map(|n| AccessLine {
-                    text: n.text.clone(),
-                    lockout: n.lockout,
-                    alarm: n.lockout && public,
-                })
+                .map(|n| super::access::line(n.clone(), public))
                 .collect()
         }
         _ => Vec::new(),
@@ -942,7 +936,7 @@ fn preflight_answered(
     } else {
         Vec::new()
     };
-    super::access::seen_tree(model, looked);
+    super::access::dialog_looked(model, &machine, looked);
     let review = review(model, &machine, &answer);
     let typed = (review.refusals.is_empty() && review.typed_confirmation).then(Typed::default);
     // The option diff is asked for as the dialog opens, and shown as being checked until it

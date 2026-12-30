@@ -78,7 +78,7 @@ fn nothing_changed_is_no_change_and_no_line() {
     assert_eq!(d, AccessDiff::default());
     assert!(dialog_lines(State::Compared(&d)).is_empty());
     assert_eq!(
-        view_lines(State::Compared(&d)),
+        texts(view_lines(State::Compared(&d))),
         ["no change in the compared options"]
     );
 }
@@ -181,7 +181,8 @@ fn removing_the_last_key_of_the_login_user_is_a_lockout() {
     let none = json!({});
     assert_eq!(
         lockouts(&[("users.users", none)]),
-        ["the last authorised key of root is removed"]
+        ["the last declared authorised key of root is removed \
+             (one kept on the machine is not seen)"]
     );
     // A key file that was there before, unchanged, keeps root in.
     let file = json!({"path": "/nix/store/x-keys"});
@@ -212,7 +213,10 @@ fn password_login_off_with_no_key_is_a_lockout() {
     let new = with(&[no_keys, off.clone()]);
     assert_eq!(
         diff(&old, &new).lockouts,
-        ["password login is turned off and root has no authorised key"]
+        [
+            "password login is turned off and no authorised key of root is declared: \
+             cannot tell whether one is on the machine"
+        ]
     );
     // With a key it is only shown.
     assert!(lockouts(&[off]).is_empty());
@@ -323,7 +327,8 @@ fn an_option_that_failed_is_never_no_change_and_fires_no_rule() {
         "cannot compare services.openssh.enable, users.users: evaluating or reading it failed"
     );
     assert!(
-        !view_lines(State::Compared(&d)).contains(&"no change in the compared options".to_owned())
+        !texts(view_lines(State::Compared(&d)))
+            .contains(&"no change in the compared options".to_owned())
     );
 }
 
@@ -472,7 +477,8 @@ fn a_key_file_is_told_by_its_contents_and_one_not_read_is_unreadable() {
     assert!(d.changes.is_empty());
     assert_eq!(d.unreadable, ["the key files of root"]);
     assert!(
-        !view_lines(State::Compared(&d)).contains(&"no change in the compared options".to_owned())
+        !texts(view_lines(State::Compared(&d)))
+            .contains(&"no change in the compared options".to_owned())
     );
 }
 
@@ -526,7 +532,10 @@ fn either_way_of_taking_a_password_counts() {
         keyless(json!({"PasswordAuthentication": false, "KbdInteractiveAuthentication": false}));
     assert_eq!(
         diff(&kbd, &none).lockouts,
-        ["password login is turned off and root has no authorised key"]
+        [
+            "password login is turned off and no authorised key of root is declared: \
+             cannot tell whether one is on the machine"
+        ]
     );
 }
 
@@ -625,7 +634,7 @@ fn a_digest_is_never_shown() {
         )])
     };
     let d = diff(&rules("deadbeef01"), &rules("cafebabe02"));
-    let said = view_lines(State::Compared(&d)).join("\n");
+    let said = texts(view_lines(State::Compared(&d))).join("\n");
     assert!(
         said.contains("networking.nftables.ruleset: 12 characters → changed (12 characters)"),
         "{said}"
@@ -785,4 +794,45 @@ fn an_accept_rule_for_the_login_port_is_a_way_in() {
     };
     assert_eq!(compare(&read(&old), &read(&new), login).lockouts.len(), 1);
     assert!(diff(&old, &new).lockouts.is_empty());
+}
+
+fn texts(lines: Vec<Notice>) -> Vec<String> {
+    lines.into_iter().map(|n| n.text).collect()
+}
+
+#[test]
+fn changes_past_the_cap_are_still_counted() {
+    let users: serde_json::Map<String, Value> = (0..70)
+        .map(|i| (format!("u{i:02}"), json!({"keys": [KEY]})))
+        // Root keeps its key: the count is said only where nothing is a lockout.
+        .chain([("root".to_owned(), json!({"keys": [KEY], "files": []}))])
+        .collect();
+    let d = diff(&base(), &with(&[("users.users", Value::Object(users))]));
+    let total = d.changes.len() + d.more;
+    assert_eq!((d.changes.len(), d.more > 0), (64, true));
+    let dialog = texts(dialog_lines(State::Compared(&d)));
+    let said = format!("{total} access options changed (d shows them)");
+    assert!(dialog.contains(&said), "{dialog:?}");
+    let view = texts(view_lines(State::Compared(&d)));
+    assert!(view.contains(&format!("and {} more", d.more)), "{view:?}");
+}
+
+#[test]
+fn a_key_that_may_be_on_the_machine_is_not_said_to_be_missing() {
+    let old = with(&[(
+        "services.openssh.settings",
+        json!({"PermitRootLogin": "yes"}),
+    )]);
+    let new = with(&[
+        (
+            "services.openssh.settings",
+            json!({"PermitRootLogin": "prohibit-password"}),
+        ),
+        ("users.users", json!({})),
+    ]);
+    let said = diff(&old, &new).lockouts.join("\n");
+    assert!(
+        said.contains("cannot tell whether root may still log in"),
+        "{said}"
+    );
 }

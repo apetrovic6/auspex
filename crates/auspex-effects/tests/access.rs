@@ -491,18 +491,40 @@ async fn both_sides_run_under_one_time_budget() {
     let Some(t) = tools(&["cat", "sleep"]) else {
         return;
     };
-    let f = fakes(&t, HAS_IT, "@sleep@ 4; @cat@ '@dir@/answer'");
+    let side = common::scaled(Duration::from_secs(4)).as_secs_f64();
+    let f = fakes(&t, HAS_IT, &format!("@sleep@ {side}; @cat@ '@dir@/answer'"));
     let why = ask_with(
         &f,
         "box",
         ID,
-        Duration::from_secs(6),
+        common::scaled(Duration::from_secs(6)),
         &CancellationToken::new(),
     )
     .await
     .unwrap()
     .unwrap_err();
     assert!(why.contains("pending configuration timed out"), "{why}");
+}
+
+/// The git calls share it too: each within the limit, together over it.
+#[tokio::test]
+async fn the_git_calls_count_against_the_same_budget() {
+    let Some(t) = tools(&["cat", "sleep"]) else {
+        return;
+    };
+    // Five calls sleep: the lookup and two in each look. A quarter each leaves the evaluations
+    // time, and is more than the budget together.
+    let budget = common::scaled(Duration::from_secs(8));
+    let step = (budget / 4).as_secs_f64();
+    let slow = format!("case \"$*\" in *config*) ;; *) @sleep@ {step} ;; esac; {HAS_IT}");
+    let f = fakes(&t, &slow, "@cat@ '@dir@/answer'");
+    let started = std::time::Instant::now();
+    let why = ask_with(&f, "box", ID, budget, &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(why.contains("timed out"), "{why}");
+    assert!(started.elapsed() < budget + common::slack(), "{why}");
 }
 
 /// A configuration the option names do not fit is not a configuration with no change.

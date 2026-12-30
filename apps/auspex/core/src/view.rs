@@ -434,6 +434,8 @@ pub struct AccessLine {
     pub lockout: bool,
     /// A lockout-class change on a public machine: shown in red.
     pub alarm: bool,
+    /// The comparison has not answered yet.
+    pub checking: bool,
 }
 
 /// A name the operator has to type to confirm an update.

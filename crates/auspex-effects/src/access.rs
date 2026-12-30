@@ -113,6 +113,11 @@ pub fn eval_argv(installable: &str) -> Vec<String> {
     ]
 }
 
+/// What is left of the one budget.
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 /// The flake as it was at `commit`.
 fn at_commit(flake: &FlakeRef, commit: &DeployedCommit) -> String {
     let reference = flake.shallow_safe();
@@ -168,7 +173,7 @@ pub async fn access(
     };
     let mut git = GitParams::new();
     git.program = params.git;
-    git.timeout = params.timeout;
+    git.timeout = left(deadline);
     let object = format!("{}^{{commit}}", commit.id());
     let args = ["rev-parse", "--verify", "--quiet", &object];
     match git_offline(&git, &dir, &args, 4096, cancel).await? {
@@ -181,6 +186,7 @@ pub async fn access(
         }
         Err(e) => return Ok(Err(clip(&e.into_message()))),
     }
+    git.timeout = left(deadline);
     let before = clean_head(&git, &dir, cancel).await?;
     let old = installable(&at_commit(flake, commit), machine);
     let new = installable(flake.as_str(), machine);
@@ -197,7 +203,15 @@ pub async fn access(
             return Ok(Err(format!("the {which} configuration: {why}")));
         }
     }
+    git.timeout = left(deadline);
     let after = clean_head(&git, &dir, cancel).await?;
+    // A look that ran out of time says nothing about the tree; `None` would.
+    if after.is_none() && left(deadline).is_zero() {
+        return Ok(Err(format!(
+            "looking at the fleet repository timed out after {:?}",
+            params.timeout
+        )));
+    }
     let tree = before.filter(|b| after.as_ref() == Some(b));
     Ok(Ok((old, new, tree)))
 }

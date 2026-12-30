@@ -466,8 +466,7 @@ pub fn still_alive_after_wait(pids: &[i32]) -> Vec<i32> {
 /// question for the access comparison (a `y` then only asks again).
 pub fn still_checking(view: &ViewModel) -> bool {
     view.confirm.as_ref().is_some_and(|c| {
-        c.kind == auspex_core::ConfirmKind::Checking
-            || c.access.iter().any(|l| l.text.starts_with("checking "))
+        c.kind == auspex_core::ConfirmKind::Checking || c.access.iter().any(|l| l.checking)
     })
 }
 
