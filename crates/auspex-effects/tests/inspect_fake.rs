@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use auspex_domain::fleet::MachineClass;
+use auspex_domain::inspect::files::{Found, What};
 use auspex_domain::inspect::{Answer, Segment, Value};
 use auspex_effects::inspect::{Job, Params, session};
 use auspex_effects::{CancellationToken, Cancelled};
@@ -29,6 +30,18 @@ while IFS= read -r line; do
       m=${line#'builtins.trace "'}; m=${m%%'"'*}
       printf 'trace: %s\n' "$m" >&2
       printf '\033[35;1m"%s"\033[0m\n' "$m" ;;
+    '__auspex_files null')
+      printf '%s\n' '"{\"nixpkgs\":\"/np\",\"mods\":[{\"f\":\"/f/a.nix\",\"a\":false,\"o\":false}]}"' ;;
+    '__auspex_rows "/f/ok.nix"') printf '%s\n' '"{\"n\":1,\"a\":0,\"o\":false,\"rows\":[{\"p\":[\"a\"]},{\"p\":[\"b\"],\"e\":true}]}"' ;;
+    '__auspex_rows "/f/split.nix"') echo 'error: attribute missing' >&2 ;;
+    '__auspex_counts "/f/split.nix"') printf '%s\n' '"{\"n\":1,\"a\":0,\"o\":true,\"rows\":[]}"' ;;
+    '__auspex_tops "/f/split.nix"') printf '%s\n' '"[\"good\",\"password\",\"wrong\"]"' ;;
+    '__auspex_top "/f/split.nix" "good"') printf '%s\n' '"[{\"p\":[\"good\",\"x\"]}]"' ;;
+    '__auspex_top "/f/split.nix" '*) echo 'error: cannot coerce a set to a string: { a = "HUNTER"; }' >&2 ;;
+    '__auspex_rows "/f/hang.nix"') '@sleep@' 150 & echo $! >> '@dir@/pids'; wait ;;
+    '__auspex_rows "/f/huge.nix"') while :; do printf '%s\n' xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done ;;
+    '__auspex_mark "/f/a.nix" [ "a" ]') printf '%s\n' '"{\"alias\":null,\"high\":100,\"defs\":[{\"file\":\"/f/a.nix\",\"prio\":100}],\"won\":[\"/f/a.nix\"],\"n\":0,\"names\":[]}"' ;;
+    '__auspex_mark '*) echo 'error: cannot coerce a set to a string: { a = "HUNTER"; }' >&2 ;;
     '__auspex_o = '*) asked=$line ;;
     '__auspex_'*' = '*) ;;
     '__auspex_meta '*' __auspex_o')
@@ -121,7 +134,7 @@ impl Fake {
                 class: MachineClass::Nixos,
                 path: vec![Segment::Attr(name.to_owned())],
                 reveal,
-                origin: false,
+                what: What::Node,
                 cancel: cancel.clone(),
                 reply,
             })
@@ -161,7 +174,7 @@ impl Fake {
                     .map(|n| Segment::Attr((*n).to_owned()))
                     .collect(),
                 reveal,
-                origin: true,
+                what: What::Origin,
                 cancel: cancel.clone(),
                 reply,
             })
@@ -379,7 +392,7 @@ async fn a_nix_that_cannot_be_run_is_an_error_on_the_node() {
         class: MachineClass::Nixos,
         path: Vec::new(),
         reveal: true,
-        origin: false,
+        what: What::Node,
         cancel: CancellationToken::new(),
         reply,
     })
@@ -472,6 +485,120 @@ async fn a_cancelled_panel_leaves_no_child() {
     let Some(f) = fake(PATIENT) else { return };
     let (cancel, answer) = f.panel("field_hangs", true);
     let pids = f.pids(2);
+    cancel.cancel();
+    assert_eq!(answer.await.unwrap(), Err(Cancelled));
+    assert_eq!(still_alive_within(&pids, PATIENT), [0i32; 0]);
+    f.end().await;
+}
+
+impl Fake {
+    /// Asks one question about files.
+    fn files(
+        &self,
+        what: What,
+        path: &[&str],
+        reveal: bool,
+    ) -> (
+        CancellationToken,
+        oneshot::Receiver<Result<Answer, Cancelled>>,
+    ) {
+        let cancel = CancellationToken::new();
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job {
+                flake: "github:o/r".to_owned(),
+                machine: "luna".to_owned(),
+                class: MachineClass::Nixos,
+                path: path
+                    .iter()
+                    .map(|n| Segment::Attr((*n).to_owned()))
+                    .collect(),
+                reveal,
+                what,
+                cancel: cancel.clone(),
+                reply,
+            })
+            .unwrap();
+        (cancel, answer)
+    }
+
+    async fn asked(&self, what: What, path: &[&str], reveal: bool) -> Result<Value, String> {
+        let (_cancel, answer) = self.files(what, path, reveal);
+        tokio::time::timeout(PATIENT, answer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .node
+    }
+}
+
+#[tokio::test]
+async fn files_their_rows_and_a_mark_are_answered() {
+    let Some(f) = fake(PATIENT) else { return };
+    let Ok(Value::Files(list)) = f.asked(What::Files, &[], true).await else {
+        panic!("no list");
+    };
+    assert_eq!((list.modules.len(), list.nixpkgs.as_str()), (1, "/np"));
+    let ok = What::FileRows("/f/ok.nix".to_owned());
+    let Ok(Value::FileRows(rows)) = f.asked(ok, &[], true).await else {
+        panic!("no rows");
+    };
+    assert_eq!(rows.rows.len(), 2);
+    assert_eq!(rows.rows[1].found, Found::Broken(None));
+    let mark = What::FileRow("/f/a.nix".to_owned());
+    let Ok(Value::Marked(marked)) = f.asked(mark.clone(), &["a"], true).await else {
+        panic!("no mark");
+    };
+    assert_eq!(marked.high, Some(100));
+    let why = f.asked(mark.clone(), &["b"], true).await.unwrap_err();
+    assert_eq!(why, "error: cannot coerce a set to a string: …");
+    // A secret-looking row: none of what nix said.
+    let why = f.asked(mark, &["password"], false).await.unwrap_err();
+    assert_eq!(why, auspex_domain::inspect::HIDDEN_ERROR);
+    f.end().await;
+}
+
+#[tokio::test]
+async fn a_walk_that_fails_is_done_name_by_name() {
+    let Some(f) = fake(PATIENT) else { return };
+    let split = What::FileRows("/f/split.nix".to_owned());
+    let Ok(Value::FileRows(rows)) = f.asked(split, &[], true).await else {
+        panic!("no rows");
+    };
+    assert!(rows.declares);
+    let said: Vec<(String, Option<String>)> = rows
+        .rows
+        .iter()
+        .map(|r| {
+            let why = match &r.found {
+                Found::Broken(why) => why.clone(),
+                _ => None,
+            };
+            (r.path.join("."), why)
+        })
+        .collect();
+    let cleaned = "error: cannot coerce a set to a string: …".to_owned();
+    let hidden = auspex_domain::inspect::HIDDEN_ERROR.to_owned();
+    assert_eq!(
+        said,
+        [
+            ("good.x".to_owned(), None),
+            ("password".to_owned(), Some(hidden)),
+            ("wrong".to_owned(), Some(cleaned)),
+        ]
+    );
+    f.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_that_hangs_is_huge_or_cancelled_leaves_no_child() {
+    let Some(f) = fake(PATIENT) else { return };
+    let huge = What::FileRows("/f/huge.nix".to_owned());
+    let why = f.asked(huge, &[], true).await.unwrap_err();
+    assert!(why.contains("larger than"), "{why}");
+    let (cancel, answer) = f.files(What::FileRows("/f/hang.nix".to_owned()), &[], true);
+    let pids = f.pids(3);
     cancel.cancel();
     assert_eq!(answer.await.unwrap(), Err(Cancelled));
     assert_eq!(still_alive_within(&pids, PATIENT), [0i32; 0]);

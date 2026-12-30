@@ -216,6 +216,8 @@ pub struct InspectorView {
     pub tree: auspex_domain::inspect::Rows,
     /// The panel saying where one node's value was set, when open.
     pub panel: Option<auspex_domain::inspect::PanelView>,
+    /// The files view, when open: the panel is over it when both are.
+    pub files: Option<auspex_domain::inspect::files::FilesView>,
     /// The cursor's node, as a path.
     pub selected: String,
     /// The text names are filtered by.

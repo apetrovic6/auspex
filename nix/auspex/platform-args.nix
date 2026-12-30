@@ -20,7 +20,7 @@
         nix = pkgs.writeShellScript "auspex-test-nix" ''
           export HOME="$TMPDIR/auspex-nix/home" NIX_REMOTE="local?root=$TMPDIR/auspex-nix/root"
           export NIX_CONFIG="build-users-group ="
-          mkdir -p "$HOME"
+          ${pkgs.coreutils}/bin/mkdir -p "$HOME"
           exec ${pkgs.nix}/bin/nix "$@"
         '';
       in

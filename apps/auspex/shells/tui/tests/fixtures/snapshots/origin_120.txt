@@ -35,6 +35,6 @@
 │                                              ││                                                                      │
 │                                              ││                                                                      │
 │                                              ││                                                                      │
-│enter open  p origin  v reveal  esc leave     ││↑↓ scroll  v reveal  r again  esc close                               │
+│p origin  v reveal  esc leave                 ││↑↓ scroll  v reveal  r again  f files  esc close                      │
 └──────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────┘
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

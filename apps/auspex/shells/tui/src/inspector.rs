@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use auspex_core::{Event, InspectEvent, InspectorView};
+use auspex_domain::inspect::files::{FileLine, FilesView};
 use auspex_domain::inspect::origin::Tone;
 use auspex_domain::inspect::{PanelView, Row, RowKind};
 use crossterm::event::KeyCode;
@@ -44,6 +45,8 @@ const SPLIT_COLUMNS: u16 = 100;
 pub struct Inspector {
     /// The panel saying where a value was set is open: keys are its own.
     pub panel: bool,
+    /// The files view is open: under the panel, its keys otherwise.
+    pub files: bool,
     /// The panel's first line shown.
     scroll: usize,
     /// `/` is open: printable keys are the filter's.
@@ -54,6 +57,9 @@ pub struct Inspector {
     pending: Vec<Key>,
     /// The first row shown.
     top: usize,
+    /// The same of the files view, and the view it belongs to.
+    files_top: usize,
+    files_shown: String,
     /// The rows the last frame showed, for paging.
     page: usize,
     /// What is being evaluated and since when, for the progress line.
@@ -65,6 +71,14 @@ fn send(event: InspectEvent) -> Vec<Event> {
 }
 
 impl Inspector {
+    /// What the core says is open, before a key is taken: each layer has a filter of its own.
+    pub fn follow(&mut self, view: &InspectorView) {
+        self.files = view.files.is_some();
+        let filter = view.files.as_ref().map_or(&view.filter, |f| &f.filter);
+        // Also while typing: a layer can have been left since.
+        filter.clone_into(&mut self.filter);
+    }
+
     /// One key while the view is open.
     pub fn key(&mut self, key: Key, keymap: &Keymap) -> Vec<Event> {
         // Half a two-key binding lasts one key, whatever takes that key.
@@ -105,11 +119,17 @@ impl Inspector {
         }
         match key.code {
             KeyCode::Enter | KeyCode::Right => return send(InspectEvent::Expand),
+            KeyCode::Left if self.files => return send(InspectEvent::Back),
             KeyCode::Left => return send(InspectEvent::Collapse),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter.clear();
                 return send(InspectEvent::Filter(String::new()));
             }
+            KeyCode::Esc if self.files => return send(InspectEvent::Back),
+            KeyCode::Char('q' | 'h') if self.files && !key.ctrl => {
+                return send(InspectEvent::Back);
+            }
+            KeyCode::Char('a') if self.files && !key.ctrl => return send(InspectEvent::Nixpkgs),
             KeyCode::Esc => return send(InspectEvent::Close),
             KeyCode::Char('v') if !key.ctrl => return send(InspectEvent::Reveal),
             KeyCode::Char('p') if !key.ctrl => {
@@ -120,6 +140,9 @@ impl Inspector {
                 return send(InspectEvent::GiveUp);
             }
             _ => {}
+        }
+        if key == Key::plain(KeyCode::Char('f')) {
+            return send(InspectEvent::Files);
         }
         let mut keys = pending;
         keys.push(key);
@@ -173,6 +196,7 @@ impl Inspector {
             KeyCode::End => self.scroll = usize::MAX,
             KeyCode::Esc | KeyCode::Left => return send(InspectEvent::CloseOrigin),
             KeyCode::Char('p') if !key.ctrl => return send(InspectEvent::CloseOrigin),
+            KeyCode::Char('f') if !key.ctrl => return send(InspectEvent::Files),
             KeyCode::Char('v') if !key.ctrl => return send(InspectEvent::Reveal),
             KeyCode::Char('x') if !key.ctrl && self.slow(Instant::now()) => {
                 return send(InspectEvent::GiveUp);
@@ -230,7 +254,10 @@ impl Inspector {
         let progress = |this: &mut Self, width| this.progress(view, theme, ticks, now, width);
         let Some(panel) = &view.panel else {
             self.scroll = 0;
-            self.draw_tree(frame, area, view, theme, progress);
+            match &view.files {
+                Some(files) => self.draw_files(frame, area, view, files, theme, progress),
+                None => self.draw_tree(frame, area, view, theme, progress),
+            }
             return;
         };
         if area.width < SPLIT_COLUMNS {
@@ -246,8 +273,13 @@ impl Inspector {
             width: area.width - left.width,
             ..area
         };
-        // The progress is the panel's: the tree is not to be moved.
-        self.draw_tree(frame, left, view, theme, |_, _| Line::default());
+        // The progress is the panel's: what is under it is not to be moved.
+        match &view.files {
+            Some(files) => {
+                self.draw_files(frame, left, view, files, theme, |_, _| Line::default());
+            }
+            None => self.draw_tree(frame, left, view, theme, |_, _| Line::default()),
+        }
         self.draw_panel(frame, right, panel, theme, progress);
     }
 
@@ -274,12 +306,7 @@ impl Inspector {
             .lines
             .iter()
             .flat_map(|line| {
-                let style = theme.style(match line.tone {
-                    Tone::Head => Role::Title,
-                    Tone::Text => Role::Text,
-                    Tone::Dim => Role::Dim,
-                    Tone::Error => Role::Error,
-                });
+                let style = theme.style(tone_role(line.tone));
                 wrap_hanging(&line.text, width.max(1))
                     .into_iter()
                     .map(move |l| Line::from(Span::styled(l, style)))
@@ -291,9 +318,9 @@ impl Inspector {
         shown.resize(rows, Line::default());
         shown.push(progress(self, width));
         let keys = if more {
-            "↓ more  v reveal  r again  esc close"
+            "↓ more  v reveal  r again  f files  esc close"
         } else {
-            "↑↓ scroll  v reveal  r again  esc close"
+            "↑↓ scroll  v reveal  r again  f files  esc close"
         };
         shown.push(Line::from(Span::styled(
             cut(keys, width),
@@ -403,6 +430,117 @@ impl Inspector {
         frame.render_widget(Paragraph::new(lines), inner);
     }
 
+    fn draw_files(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        view: &InspectorView,
+        files: &FilesView,
+        theme: &Theme,
+        progress: impl FnOnce(&mut Self, usize) -> Line<'static>,
+    ) {
+        let width = usize::from(area.width.saturating_sub(2));
+        let title = cut(&format!(" {} · {} ", view.machine, files.title), width);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(title, theme.style(Role::Title)))
+            .border_style(theme.style(Role::Dim))
+            .style(theme.base());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let width = usize::from(inner.width);
+        let height = usize::from(inner.height);
+        let dim = |text: &str| Line::from(Span::styled(cut(text, width), theme.style(Role::Dim)));
+
+        // Where we are, what is said of the file, the rows, a divider, the row under the
+        // cursor in full, the progress and the keys.
+        let short = height <= SHORT_ROWS;
+        let detail_rows = if short {
+            0
+        } else {
+            DETAIL_ROWS.min(height / 4)
+        };
+        let divider = usize::from(!short);
+        let mut lines = vec![dim(&format!("{}: {}", view.attribute, files.count))];
+        for note in files.head.iter().take(if short { 0 } else { 3 }) {
+            lines.extend(wrap_hanging(note, width.max(1)).iter().map(|l| dim(l)));
+        }
+        let above = lines.len();
+        self.page = height
+            .saturating_sub(above + detail_rows + divider + 2)
+            .max(1);
+        if self.files_shown != files.title {
+            files.title.clone_into(&mut self.files_shown);
+            self.files_top = 0;
+        }
+        self.files_top = self
+            .files_top
+            .min(files.lines.len().saturating_sub(self.page))
+            .min(files.cursor);
+        if files.cursor >= self.files_top + self.page {
+            self.files_top = files.cursor + 1 - self.page;
+        }
+        if let Some((tone, why)) = &files.empty {
+            let style = theme.style(tone_role(*tone));
+            lines.extend(
+                why.split('\n')
+                    .flat_map(|l| wrap_indented(l, width.max(1)))
+                    .take(self.page)
+                    .map(|l| Line::from(Span::styled(l, style))),
+            );
+        }
+        for (i, line) in files
+            .lines
+            .iter()
+            .enumerate()
+            .skip(self.files_top)
+            .take(self.page)
+        {
+            lines.push(file_line(line, i == files.cursor, width, theme));
+        }
+        lines.resize(above + self.page, Line::default());
+        if !short {
+            lines.push(dim(&"─".repeat(width)));
+        }
+        let mut detail: Vec<Line> = files
+            .lines
+            .get(files.cursor)
+            .map(|line| {
+                let style = theme.style(tone_role(line.tone));
+                [&line.label, &line.note]
+                    .into_iter()
+                    .filter(|t| !t.is_empty())
+                    .flat_map(|t| wrap_hanging(t, width.max(1)))
+                    .map(|l| Line::from(Span::styled(l, style)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if detail.len() > detail_rows && detail_rows > 0 {
+            detail.truncate(detail_rows - 1);
+            detail.push(dim("…"));
+        }
+        detail.resize(detail_rows, Line::default());
+        lines.extend(detail);
+        lines.push(progress(self, width));
+        let keys = if self.typing {
+            format!("filter: {}_  (enter keep, esc clear)", self.filter)
+        } else {
+            let keys = if files.rows {
+                "enter tree  p origin  / filter  r again  esc back"
+            } else {
+                "enter open  a nixpkgs  / filter  r again  esc back"
+            };
+            if files.filter.is_empty() {
+                keys.to_owned()
+            } else {
+                format!("[{}] {keys}", files.filter)
+            }
+        };
+        lines.push(dim(&keys));
+        keep_last(&mut lines, height);
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn progress(
         &mut self,
         view: &InspectorView,
@@ -462,6 +600,9 @@ fn title(view: &InspectorView, width: usize) -> String {
     }
 }
 
+/// Keys of this rank or more are not dropped from a narrow footer.
+const KEPT: u8 = 5;
+
 /// The keys, as many as fit: `v` and `esc` are kept longest.
 fn footer(filter: &str, width: usize) -> String {
     // Each with when it is dropped: the lowest first.
@@ -471,6 +612,7 @@ fn footer(filter: &str, width: usize) -> String {
         ("/ filter", 1),
         ("r again", 0),
         ("p origin", 4),
+        ("f files", 3),
         ("v reveal", 5),
         ("esc leave", 6),
     ];
@@ -485,7 +627,7 @@ fn footer(filter: &str, width: usize) -> String {
         if text.width() <= width {
             return text;
         }
-        let Some(lowest) = keys.iter().map(|(_, p)| *p).min().filter(|p| *p < 5) else {
+        let Some(lowest) = keys.iter().map(|(_, p)| *p).min().filter(|p| *p < KEPT) else {
             if filtered.is_empty() {
                 return cut(&text, width);
             }
@@ -527,6 +669,34 @@ fn wrap_indented(line: &str, width: usize) -> Vec<String> {
         .into_iter()
         .map(|l| format!("{:indent$}{l}", ""))
         .collect()
+}
+
+const fn tone_role(tone: Tone) -> Role {
+    match tone {
+        Tone::Head => Role::Title,
+        Tone::Text => Role::Text,
+        Tone::Dim => Role::Dim,
+        Tone::Error => Role::Error,
+    }
+}
+
+/// A line of the files view: the name, then what is said of it, the name giving way first.
+fn file_line(line: &FileLine, selected: bool, width: usize, theme: &Theme) -> Line<'static> {
+    let cursor = if selected { ">" } else { " " };
+    // Half the line is the note's, more where the name is short.
+    let room = width.saturating_sub(line.note.width() + 3).max(width / 2);
+    let head = format!("{cursor} {}  ", cut(&line.label, room));
+    let head = cut(&head, width);
+    let rest = cut(&line.note, width.saturating_sub(head.width()));
+    let out = Line::from(vec![
+        Span::styled(head, theme.style(Role::Text)),
+        Span::styled(rest, theme.style(tone_role(line.tone))),
+    ]);
+    if selected {
+        out.style(theme.style(Role::Selected))
+    } else {
+        out
+    }
 }
 
 fn row_line(row: &Row, selected: bool, width: usize, theme: &Theme) -> Line<'static> {
@@ -639,6 +809,7 @@ mod tests {
             selected: String::new(),
             filter: String::new(),
             panel: None,
+            files: None,
             evaluating: None,
             notice: None,
             loading: false,

@@ -4,6 +4,7 @@ mod support;
 
 use auspex_core::effects::{InspectOp, InspectRequest};
 use auspex_core::{Event, InspectEvent};
+use auspex_domain::inspect::files::{FileList, FileRows, Found, Module, RowFound, What};
 use auspex_domain::inspect::{Answer, Value};
 use crux_core::Request;
 use support::*;
@@ -105,4 +106,72 @@ fn r_in_the_panel_asks_the_panel_again() {
     send(&mut shell, InspectEvent::Again);
     let again = take(&mut shell);
     assert!(matches!(again.operation.op, InspectOp::Origin { .. }));
+}
+
+#[test]
+fn the_files_view_asks_one_thing_at_a_time_and_leaving_it_cancels_a_walk() {
+    let (mut shell, mut child) = opened();
+    send(&mut shell, InspectEvent::Files);
+    assert_eq!(shell.inspects.len(), 0, "one request at a time");
+    let answer = Answer {
+        source: None,
+        node: Ok(Value::Scalar("1".to_owned())),
+        loaded: None,
+    };
+    shell.resolve(&mut child, answer);
+    let asked = take(&mut shell);
+    let InspectOp::Files { what, .. } = &asked.operation.op else {
+        panic!("not a question about files");
+    };
+    assert_eq!(*what, What::Files);
+    send(&mut shell, InspectEvent::Back);
+    assert_eq!(shell.cancels, [asked.operation.id]);
+    let next = take(&mut shell);
+    assert!(matches!(next.operation.op, InspectOp::Eval { .. }));
+}
+
+#[test]
+fn a_secret_rows_mark_is_asked_with_errors_hidden() {
+    let (mut shell, mut child) = opened();
+    send(&mut shell, InspectEvent::Files);
+    let scalar = Answer {
+        source: None,
+        node: Ok(Value::Scalar("1".to_owned())),
+        loaded: None,
+    };
+    shell.resolve(&mut child, scalar);
+    let mut list = take(&mut shell);
+    let files = FileList {
+        modules: vec![Module {
+            file: "/f/a.nix".to_owned(),
+            inline: false,
+            declares: false,
+        }],
+        ..FileList::default()
+    };
+    let answer = |node| Answer {
+        source: None,
+        node: Ok(node),
+        loaded: None,
+    };
+    shell.resolve(&mut list, answer(Value::Files(Box::new(files))));
+    // The tree goes on behind the list until a file is chosen.
+    let mut node = take(&mut shell);
+    shell.resolve(&mut node, answer(Value::Scalar("2".to_owned())));
+    send(&mut shell, InspectEvent::Expand);
+    let mut rows = take(&mut shell);
+    let found = FileRows {
+        modules: 1,
+        rows: vec![RowFound {
+            path: vec!["password".to_owned()],
+            found: Found::Option,
+        }],
+        ..FileRows::default()
+    };
+    shell.resolve(&mut rows, answer(Value::FileRows(Box::new(found))));
+    let mark = take(&mut shell);
+    let InspectOp::Files { reveal, .. } = &mark.operation.op else {
+        panic!("not a question about files");
+    };
+    assert!(!reveal);
 }

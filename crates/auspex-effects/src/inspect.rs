@@ -30,6 +30,7 @@
 //! module, and a node with a secret-looking name that was not asked to be shown gets none of it.
 
 pub mod clean;
+mod files;
 mod origin;
 
 use std::ffi::OsString;
@@ -37,6 +38,7 @@ use std::hash::{BuildHasher as _, Hasher as _};
 use std::time::Duration;
 
 use auspex_domain::fleet::MachineClass;
+use auspex_domain::inspect::files::What;
 use auspex_domain::inspect::{
     Answer, HIDDEN_ERROR, Loaded, NAMES_SHOWN, Path, STRING_BYTES, Segment, Value, parse_answer,
     secret_path,
@@ -77,8 +79,8 @@ pub struct Job {
     pub path: Path,
     /// Whether a leaf's value may be sent.
     pub reveal: bool,
-    /// Not the node's value but where it was set.
-    pub origin: bool,
+    /// The node's value, or something else about it or about the files.
+    pub what: What,
     /// Cancelling it ends the repl.
     pub cancel: CancellationToken,
     pub reply: oneshot::Sender<Result<Answer, Cancelled>>,
@@ -413,10 +415,11 @@ impl Repl {
         );
         let lines = format!(
             "__auspex_f = builtins.getFlake {}\n__auspex_m = {system}\n\
-             __auspex_c = __auspex_m.config\n{}\n{}",
+             __auspex_c = __auspex_m.config\n{}\n{}\n{}",
             nix_string(flake.as_str()),
             describe_line(),
-            origin::DEFINITIONS
+            origin::DEFINITIONS,
+            files::DEFINITIONS
         );
         self.ask(&lines, deadline, cancel).await?;
         let said = self.ask(SOURCE_EXPR, deadline, cancel).await?;
@@ -474,11 +477,15 @@ async fn run(
     let Some(repl) = slot.as_mut() else {
         return Err(Broken::Failed("no nix repl".to_owned()));
     };
-    let (node, dead) = if job.origin {
-        let (found, dead) = origin::look(repl, job, deadline, cancel).await?;
-        (Ok(Value::Origin(Box::new(found))), dead)
-    } else {
-        (repl.look(job, deadline, cancel).await?, false)
+    let (node, dead) = match job.what {
+        What::Node => (repl.look(job, deadline, cancel).await?, false),
+        What::Origin => {
+            let (found, dead) = origin::look(repl, job, deadline, cancel).await?;
+            (Ok(Value::Origin(Box::new(found))), dead)
+        }
+        What::Files | What::FileRows(_) | What::FileRow(_) => {
+            (files::look(repl, job, deadline, cancel).await?, false)
+        }
     };
     let answer = Answer {
         source: repl.source.clone(),

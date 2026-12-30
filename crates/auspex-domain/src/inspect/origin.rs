@@ -301,6 +301,24 @@ impl fmt::Debug for PanelLine {
     }
 }
 
+/// A file as it is shown: relative to the fleet or to an input where its path says which.
+pub(super) fn shown_file(roots: &[(String, String)], file: &str) -> String {
+    for (name, root) in roots {
+        if let Some(rest) = file
+            .strip_prefix(root.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+            .filter(|_| !root.is_empty())
+        {
+            return one_line(&if name.is_empty() {
+                format!("./{rest}")
+            } else {
+                format!("{name}: {rest}")
+            });
+        }
+    }
+    one_line(file)
+}
+
 /// A value on one line, so nothing in it can pass for a line of the panel's own.
 fn one_line(value: &str) -> String {
     value.replace('\n', "⏎")
@@ -431,22 +449,39 @@ impl Origin {
         hide(&mut self.entry, error);
     }
 
-    /// A file as it is shown: relative to the fleet or to an input where its path says which.
     fn file(&self, file: &str) -> String {
-        for (name, root) in &self.roots {
-            if let Some(rest) = file
-                .strip_prefix(root.as_str())
-                .and_then(|r| r.strip_prefix('/'))
-                .filter(|_| !root.is_empty())
-            {
-                return one_line(&if name.is_empty() {
-                    format!("./{rest}")
-                } else {
-                    format!("{name}: {rest}")
-                });
+        shown_file(&self.roots, file)
+    }
+
+    /// The files of the definitions, each once: what `f` in the panel chooses among.
+    #[must_use]
+    pub fn files(&self) -> Vec<String> {
+        let all = match &self.all {
+            Some(Ok(all)) => all.as_slice(),
+            _ => &[],
+        };
+        let entry = match &self.entry {
+            Some(Ok(Some(entry))) => entry.as_slice(),
+            _ => &[],
+        };
+        let winners = match &self.winners {
+            Some(Ok(files)) => files.as_slice(),
+            _ => &[],
+        };
+        // Nix lists an option's own default under its declaration: no file defines that.
+        let by_default = self.priority().is_some_and(|p| p >= OPTION_DEFAULT);
+        let mut out: Vec<String> = Vec::new();
+        for file in winners
+            .iter()
+            .filter(|f| !by_default || all.iter().any(|d| d.file == **f))
+            .chain(all.iter().map(|d| &d.file))
+            .chain(entry.iter().map(|d| &d.file))
+        {
+            if !out.contains(file) {
+                out.push(file.clone());
             }
         }
-        one_line(file)
+        out
     }
 
     /// The panel's lines for the node at `path`.
@@ -469,6 +504,11 @@ impl Origin {
             }
             None => return out.0,
         };
+        // Nix walked further than the node is deep: nothing said of it can be trusted.
+        if meta.used > path.len() {
+            out.error(0, "the option could not be found", &not_understood());
+            return out.0;
+        }
         let name: Vec<String> = meta.loc.iter().map(|n| shown_name(n)).collect();
         out.add(Tone::Head, 0, &name.join("."));
         let below = path.get(meta.used..).unwrap_or_default();
@@ -814,6 +854,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_walk_deeper_than_the_node_is_not_understood() {
+        let found = Origin {
+            meta: Some(Ok(Some(meta()))),
+            ..Origin::default()
+        };
+        let lines = found.lines(&[Segment::Attr("a".to_owned())]);
+        assert!(lines.iter().any(|l| l.text.contains("not understood")));
+        assert!(!lines.iter().any(|l| l.text.starts_with("type:")));
+    }
+
     fn definition(file: &str, priority: i64) -> Definition {
         Definition {
             file: file.to_owned(),
@@ -1059,7 +1110,7 @@ mod tests {
         o.meta = Some(Ok(Some(m)));
         o.winners = Some(Ok(vec![forged.to_owned()]));
         o.all = Some(Ok(vec![definition(forged, 50)]));
-        let shown = text(&o, 1);
+        let shown = text(&o, 2);
         assert_eq!(
             shown.lines().filter(|l| *l == "overridden: none").count(),
             1,
@@ -1114,5 +1165,15 @@ mod tests {
         assert_eq!(parse_values(b"3\n1\n22\nab").unwrap(), ["1\n2", "ab"]);
         assert!(parse_values(b"9\nab").is_err());
         assert!(parse_values(b"x\nab").is_err());
+    }
+
+    #[test]
+    fn a_defaults_declaring_file_defines_nothing() {
+        let found = Origin {
+            state: Some(Ok((OPTION_DEFAULT, true))),
+            winners: Some(Ok(vec!["/declares.nix".to_owned()])),
+            ..Origin::default()
+        };
+        assert_eq!(found.files(), Vec::<String>::new());
     }
 }

@@ -1,0 +1,24 @@
+┌ alfrost · files that take part ──────────────────────────────────────────────┐
+│nixosConfigurations.alfrost.config: 3 of 5, 2 of nixpkgs hidden               │
+│> ./machines/alfrost/configuration.nix                                        │
+│  ./modules/base.nix                                                          │
+│  ./modules/options.nix                                                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│──────────────────────────────────────────────────────────────────────────────│
+│./machines/alfrost/configuration.nix                                          │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│enter open  a nixpkgs  / filter  r again  esc back                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

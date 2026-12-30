@@ -16,7 +16,7 @@
 │ ✓⚠   terra                in s│J             failed unit's journal (again: next)     │                               │
 │ ✓    titan                in s│H             timeline and generations (q closes)     │eus)                           │
 │ ✗    triton               unre│v             vars tab (r there: ask again)           │ee (prometheus)                │
-│ !    vulcan               eval│i             its config as a tree (p: where set)     │                               │
+│ !    vulcan               eval│i             config tree (p: set where, f: files)    │                               │
 │                               │A             toggle act mode (asks first)            │                               │
 │                               │u             update the machine (act; Tab: restarts) │                               │
 │                               │U             update all that are pending (act mode)  │                               │

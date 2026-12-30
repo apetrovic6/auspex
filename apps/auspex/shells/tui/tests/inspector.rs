@@ -205,7 +205,7 @@ async fn lists_filter_close_and_leave() {
     assert!(!v.frame().contains("systemPackages  ["));
 
     // Keys of the list behind do nothing.
-    v.keys("AufX").await;
+    v.keys("AuX").await;
     assert_eq!(v.shell.view().selected, selected);
     assert!(v.shell.view().confirm.is_none());
     v.key(KeyCode::Esc).await;
@@ -288,6 +288,85 @@ async fn the_panel_keeps_a_secret_until_v() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_files_one_of_them_and_a_row_of_it() {
+    let mut v = View::open().await;
+    v.keys("f").await;
+    let list = v.frame();
+    assert!(list.contains("./modules/base.nix"), "{list}");
+    assert!(list.contains("of nixpkgs hidden"), "{list}");
+    assert!(!list.contains("sshd.nix"), "{list}");
+    expect_file("snapshots", "files_80.txt", &list);
+    v.keys("a").await;
+    assert!(v.frame().contains("sshd.nix"));
+    v.keys("a").await;
+
+    // The filter is the list's own: the tree keeps none.
+    v.keys("/base\n").await;
+    v.key(KeyCode::Enter).await;
+    let rows = v.frame();
+    assert!(rows.contains("overridden: mkDefault (1000)"), "{rows}");
+    assert!(rows.contains("counts: plain (100)"), "{rows}");
+    expect_file("snapshots", "file_rows_80.txt", &rows);
+    let wide = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 120, 40);
+    expect_file("snapshots", "file_rows_120.txt", &wide);
+
+    // `p` on a row: the panel over the rows, and Esc back to them.
+    v.key(KeyCode::End).await;
+    v.keys("p").await;
+    assert!(v.inspector().panel.is_some());
+    let split = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 120, 40);
+    assert!(split.contains("set where:"), "{split}");
+    assert!(split.contains("set by ./modules/base.nix"), "{split}");
+    v.key(KeyCode::Esc).await;
+    assert!(v.inspector().panel.is_none() && v.inspector().files.is_some());
+
+    // Back to the list with its filter, then the filter cleared, then out to the tree.
+    v.key(KeyCode::Esc).await;
+    assert_eq!(
+        v.inspector().files.map(|f| f.filter),
+        Some("base".to_owned())
+    );
+    v.key(KeyCode::Esc).await;
+    assert_eq!(v.inspector().files.map(|f| f.filter), Some(String::new()));
+    v.key(KeyCode::Esc).await;
+    assert!(v.inspector().files.is_none());
+    v.key(KeyCode::Esc).await;
+    assert_eq!(v.shell.view().inspector, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_sets_nothing_says_so() {
+    let mut v = View::open().await;
+    v.keys("f/options\n").await;
+    v.key(KeyCode::Enter).await;
+    let empty = v.frame();
+    assert!(empty.contains("it sets no option"), "{empty}");
+    assert!(empty.contains("also declares options"), "{empty}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn from_the_panel_to_the_file_and_enter_to_the_tree() {
+    let mut v = View::open().await;
+    v.go("config.networking").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.networking.hostName").await;
+    v.keys("p").await;
+    v.keys("f").await;
+    let choice = v.frame();
+    assert!(choice.contains("files that define it"), "{choice}");
+    assert!(choice.contains("2 of 2"), "{choice}");
+    // The second is `base.nix`, whose first row is the firewall's ports.
+    v.key(KeyCode::Down).await;
+    v.key(KeyCode::Enter).await;
+    v.key(KeyCode::Enter).await;
+    assert!(v.inspector().files.is_none() && v.inspector().panel.is_none());
+    assert_eq!(
+        v.inspector().selected,
+        "config.networking.firewall.allowedTCPPorts"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_short_pane_still_says_how_to_leave() {
     let mut v = View::open().await;
     for rows in 4..=10 {
@@ -298,6 +377,11 @@ async fn a_short_pane_still_says_how_to_leave() {
     for rows in 4..=10 {
         let frame = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 80, rows);
         assert!(frame.contains("esc close"), "{rows} rows:\n{frame}");
+    }
+    v.keys("qf").await;
+    for rows in 4..=10 {
+        let frame = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 80, rows);
+        assert!(frame.contains("esc back"), "{rows} rows:\n{frame}");
     }
 }
 
