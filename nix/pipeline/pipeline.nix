@@ -60,6 +60,10 @@
   releaseOverrides ? { },
   # Executables needed by ci-test, not by build, check or release stages.
   testInputs ? [ ],
+  # The least number of tests ci-test runs at a time, for a suite that mostly waits (child
+  # processes, timeouts). `null` keeps nextest's default, one per CPU, which suits CPU-bound
+  # tests. A minimum and not a fixed number: a machine with more CPUs keeps using them all.
+  minTestThreads ? null,
   # Product/template-added stages that reuse the dependency layers. Each entry is a
   # function `{ hostArgs, layerArgs, depsL0, depsL1, wasmArtifacts, commonArgs, src, srcSet,
   # discovery } -> drv`, or `{ drv = fn; pure ? true; group ? "check"; }`. Pure stages join
@@ -2682,7 +2686,12 @@ let
           # Chained after ciBuild: reuse the workspace's lib/bin units, so nextest only compiles
           # the test harnesses. Falls back to depsL1 when the build stage is disabled.
           cargoArtifacts = if ciBuild != null then ciBuild else cargoArtifacts;
-          cargoNextestExtraArgs = "--no-tests=warn";
+          # The shell expands this in the build, where `nproc` counts the CPUs it may use.
+          cargoNextestExtraArgs =
+            "--no-tests=warn"
+            +
+              optionalString (minTestThreads != null)
+                " --test-threads $(n=$(nproc); echo $((n > ${toString minTestThreads} ? n : ${toString minTestThreads})))";
           nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.cargo-deny ];
           # `git`, for the one test whose SUBJECT is git: `tools/cli` asks `git rev-parse
           # --is-inside-work-tree` whether a directory is inside a checkout, and that answer is
