@@ -25,9 +25,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Cancelled;
 use crate::cache::{GitFailure, GitParams, git_offline};
+use crate::inspect::clean;
 use crate::nix::{FlakeRef, STDERR_CAP};
 use crate::preflight::tree_state;
-use crate::process::{End, Limits, OnExit, command, describe_status, run, spawn_error};
+use crate::process::{
+    End, Limits, OnExit, address_space_limit, command, describe_status, run, spawn_error,
+};
 use crate::text::lossy;
 
 /// The most one side may print.
@@ -65,24 +68,13 @@ fn clip(text: &str) -> String {
     cut
 }
 
-/// What `nix` said went wrong: its `error:` lines alone. The lines around them quote the source,
-/// which can hold a secret, and so can a value quoted in the message.
-fn error_lines(stderr: &str) -> Option<String> {
-    let said: Vec<String> = stderr
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix("error:"))
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            l.split('"')
-                .enumerate()
-                .map(|(i, part)| if i % 2 == 1 { "…" } else { part })
-                .collect::<Vec<_>>()
-                .join("\"")
-        })
-        .collect();
-    let last = said.get(said.len().saturating_sub(2)..)?;
-    (!last.is_empty()).then(|| last.join("; "))
+/// What `nix` said went wrong: the message of its final error, with no value in it. The
+/// inspector's cleaning ([`clean::error_text`]) does that; the lines it adds are source
+/// positions, which the dialog has no room for. `died` is when nix ended before it answered.
+fn reason(stderr: &[u8], died: bool) -> String {
+    let text = clean::error_text(stderr, died);
+    let first = text.lines().next().unwrap_or_default();
+    first.strip_prefix("error: ").unwrap_or(first).to_owned()
 }
 
 /// Whether `nix` failed for wanting something from the network.
@@ -141,17 +133,6 @@ async fn clean_head(
         .ok()
         .filter(|t| t.changed_files == 0)
         .and_then(|t| t.head))
-}
-
-/// The address space one evaluation may have, or this process's own hard limit when that is
-/// lower (it cannot be raised). `None` where no limit can be set.
-fn memory_limit(mib: u32) -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let wanted = u64::from(mib.max(1)) << 20;
-    let hard = rustix::process::getrlimit(rustix::process::Resource::As).maximum;
-    Some(hard.map_or(wanted, |hard| wanted.min(hard)))
 }
 
 fn installable(reference: &str, machine: &str) -> String {
@@ -243,7 +224,7 @@ async fn side(
     let limits = Limits {
         stdout: STDOUT_CAP,
         stderr: STDERR_CAP,
-        memory: memory_limit(params.max_memory_mib),
+        memory: address_space_limit(params.max_memory_mib),
     };
     let ran = match run(cmd, None, OnExit::KillGroup, limits, deadline, cancel).await {
         Ok(r) => r,
@@ -257,10 +238,10 @@ async fn side(
                  and auspex does not fetch"
             ));
         }
-        Err(clip(&error_lines(&stderr).map_or_else(
-            || format!("{what} {how}"),
-            |r| format!("{what} {how}: {r}"),
-        )))
+        // Killed by a signal, a trace line may be where it stopped and not an error.
+        let died = matches!(&ran.end, End::Exited(s) if s.code().is_none());
+        let why = reason(&ran.stderr, died);
+        Err(clip(&format!("{what} {how}: {why}")))
     };
     Ok(match ran.end {
         End::Cancelled => return Err(Cancelled),

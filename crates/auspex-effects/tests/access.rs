@@ -407,19 +407,32 @@ async fn nix_runs_with_no_way_to_the_network_and_under_the_memory_limit() {
 
 /// `nix` quotes the source around an error, and values inside its message.
 #[tokio::test]
-async fn a_reason_is_the_error_lines_alone() {
+async fn a_reason_is_the_message_with_no_value_in_it() {
     let Some(t) = tools(&["cat"]) else { return };
-    let f = fakes(
-        &t,
-        HAS_IT,
-        "@cat@ >&2 <<'EOF'\nerror:\n       … while evaluating\n            1| key = \"SOURCE-SECRET\";\n       error: expected a set but found a string: \"VALUE-SECRET\"\n            2| SOURCE-SECRET\nEOF\nexit 1",
-    );
-    let why = ask(&f, ID).await.unwrap_err();
-    assert!(!why.contains("SECRET"), "{why}");
-    assert!(
-        why.ends_with("expected a set but found a string: \"…\""),
-        "{why}"
-    );
+    let said = async |message: &str| {
+        let body = format!(
+            "@cat@ >&2 <<'EOF'\nerror:\n       … while evaluating\n            \
+             1| key = \"SOURCE-SECRET\";\n       error: {message}\n            \
+             2| SOURCE-SECRET\nEOF\nexit 1"
+        );
+        let why = ask(&fakes(&t, HAS_IT, &body), ID).await.unwrap_err();
+        assert!(!why.contains("SECRET"), "{message}: {why}");
+        assert!(!why.contains('\n'), "{why}");
+        why
+    };
+    // Quoted every way, unpaired, and bare after the words nix writes before a value.
+    for message in [
+        "expected a set but found a string: \"VALUE-SECRET\"",
+        "string 'VALUE-SECRET' is not an integer",
+        "cannot use `VALUE-SECRET' here",
+        "bad input \"VALUE-SECRET",
+        "a \"quoted \"VALUE-SECRET\" value\"",
+        "cannot coerce a set: { key = VALUE-SECRET; }",
+    ] {
+        said(message).await;
+    }
+    let why = said("attribute 'openssh' missing").await;
+    assert!(why.ends_with(": attribute 'openssh' missing"), "{why}");
 }
 
 #[tokio::test]

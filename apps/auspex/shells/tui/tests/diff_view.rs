@@ -217,10 +217,7 @@ async fn the_help_lists_the_key_and_the_key_can_be_rebound() {
     let (mut ui, km) = (Ui::default(), Keymap::defaults());
     type_keys(&shell, &mut ui, &km, "?");
     let frame = render(&shell.view(), &mut ui, &km, &[], 120, 36);
-    assert!(
-        frame.contains("packages, access diff (q closes)"),
-        "{frame}"
-    );
+    assert!(frame.contains("update diff (q closes)"), "{frame}");
     type_keys(&shell, &mut ui, &km, "?");
     assert!(!shell.view().help_open);
 

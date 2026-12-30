@@ -11,7 +11,7 @@
 │N          previous match               X             reboot (act mode)       │
 │enter tab  machine detail (narrow)      f             freeze or unfreeze      │
 │L          log tab (Tab: notes)         r             scan again              │
-│d          package diff (q closes)      :             command (:q, :refresh)  │
+│d          update diff (q closes)       :             command (:q, :refresh)  │
 │R          CI runners tab               ?             this help               │
 │J          failed unit's journal        q esc ctrl-c  quit                    │
 │⠋ checking                ⠋ evaluating              ✓ in sync                 │

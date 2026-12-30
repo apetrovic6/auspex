@@ -160,7 +160,7 @@ impl Action {
     pub const fn brief(self) -> &'static str {
         match self {
             Self::Log => "log tab (Tab: notes)",
-            Self::Diff => "package diff",
+            Self::Diff => "update diff",
             Self::Runners => "CI runners tab",
             Self::Journal => "failed unit's journal",
             Self::History => "timeline, generations",
@@ -195,7 +195,7 @@ impl Action {
             Self::Command => "command (:q, :refresh)",
             Self::Detail => "machine detail (narrow)",
             Self::Log => "log tab: action output (Tab: notes)",
-            Self::Diff => "packages, access diff (q closes)",
+            Self::Diff => "update diff (q closes)",
             Self::Runners => "CI runners tab (q closes)",
             Self::Journal => "failed unit's journal (again: next)",
             Self::History => "timeline and generations (q closes)",
