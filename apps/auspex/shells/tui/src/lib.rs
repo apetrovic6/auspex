@@ -41,5 +41,6 @@ pub mod panics;
 pub mod runners;
 pub mod shell;
 pub mod theme;
+pub mod tty;
 pub mod ui;
 pub mod vars;

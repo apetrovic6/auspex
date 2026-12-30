@@ -106,6 +106,8 @@ struct RowSlot {
     exit_code: Option<i32>,
     /// What happened to the machine before its row closes: the drain, the update's summary.
     notes: Vec<String>,
+    /// Disconnects when the row's task is done with the log ([`Shell::record_left`]).
+    written: std::sync::mpsc::Receiver<()>,
 }
 
 /// How long [`Shell::terminate`] waits for the core to stop what runs (and uncordon what it can)
@@ -505,16 +507,17 @@ impl Shell {
         // ends after a cancel says "may still be cordoned" about a node the uncordon below is about
         // to give back. (A drain still running meanwhile is killed a moment later, below, and it
         // does not cordon again.)
+        let mut report = Vec::new();
         if !self.gave_back.swap(true, Ordering::SeqCst) {
             let cordons = Arc::clone(&self.cordons);
             let bound = *lock(&self.last_resort_bound);
-            let report = tokio::task::spawn_blocking(move || cordons.last_resort(bound))
+            report = tokio::task::spawn_blocking(move || cordons.last_resort(bound))
                 .await
                 .unwrap_or_default();
             for line in &report {
                 self.log.line(line);
             }
-            lock(&self.exit_report).extend(report);
+            lock(&self.exit_report).extend(report.iter().cloned());
         }
         // A row held open for a machine whose run never ended (auspex is leaving) is closed now,
         // saying so, so it does not stay "running" in the log.
@@ -528,6 +531,9 @@ impl Shell {
                     "nodes still cordoned by auspex: {}",
                     nodes.join(", ")
                 ));
+                // With the commands, last: a detail too long keeps its end. The terminal may
+                // never show them (AUS-55).
+                detail.extend(report.iter().cloned());
             }
             let _ = slot.sender.send(Outcome {
                 result: LoggedResult::Interrupted,
@@ -1403,6 +1409,15 @@ impl Shell {
     /// rules every caller follows (a task of its own, a failure is a warning, never the
     /// action's result, tracked so a quit waits for it).
     fn log_row(self: &Arc<Self>, new: NewAction) -> oneshot::Sender<Outcome> {
+        self.log_row_then(new, None)
+    }
+
+    /// [`Shell::log_row`], with `done` dropped when the row's task is over.
+    fn log_row_then(
+        self: &Arc<Self>,
+        new: NewAction,
+        done_with_log: Option<std::sync::mpsc::Sender<()>>,
+    ) -> oneshot::Sender<Outcome> {
         let (done, outcome) = oneshot::channel();
         let shell = Arc::clone(self);
         let (written, row) = oneshot::channel();
@@ -1410,6 +1425,7 @@ impl Shell {
             lock(&self.made).insert(new.machine.clone(), row);
         }
         self.tasks.spawn(async move {
+            let _done_with_log = done_with_log;
             let Some(log) = shell.action_log().await else {
                 return;
             };
@@ -1434,6 +1450,38 @@ impl Shell {
             }
         });
         done
+    }
+
+    /// The loop thread panicked and auspex is going, with no way out that closes rows: closes the
+    /// open ones now, naming what is still cordoned with the commands (`lines`), and waits for them
+    /// to be written, at most [`REAP_GRACE`]. Called from the panic hook, so it takes no lock it
+    /// would wait for.
+    pub fn record_left(&self, lines: &[String]) {
+        let mut rows = match self.rows.try_lock() {
+            Ok(rows) => rows,
+            Err(std::sync::TryLockError::Poisoned(rows)) => rows.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let held = std::mem::take(&mut *rows);
+        drop(rows);
+        let written: Vec<_> = held
+            .into_values()
+            .map(|slot| {
+                let mut detail = slot.notes;
+                detail.push("auspex panicked before this was over".to_owned());
+                detail.extend(lines.iter().cloned());
+                let _ = slot.sender.send(Outcome {
+                    result: LoggedResult::Interrupted,
+                    exit_code: slot.exit_code,
+                    detail: Some(detail.join(" | ")),
+                });
+                slot.written
+            })
+            .collect();
+        let until = std::time::Instant::now() + REAP_GRACE;
+        for row in written {
+            let _ = row.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+        }
     }
 
     /// Where `f` keeps freezes: call before the first one. Without it a freeze lasts for the run
@@ -1638,15 +1686,20 @@ impl Shell {
     /// whichever comes first), keyed by the core's run number, and adds `note` to what it will say.
     fn open_row(self: &Arc<Self>, key: u64, machine: &str, note: Option<&str>) {
         let mut held = lock(&self.rows);
-        let slot = held.entry(key).or_insert_with(|| RowSlot {
-            sender: self.log_row(NewAction {
+        let slot = held.entry(key).or_insert_with(|| {
+            let (done, written) = std::sync::mpsc::channel();
+            let row = NewAction {
                 kind: LoggedKind::Deploy,
                 machine: machine.to_owned(),
                 fleet_commit: None,
                 fleet_dirty: None,
-            }),
-            exit_code: None,
-            notes: Vec::new(),
+            };
+            RowSlot {
+                sender: self.log_row_then(row, Some(done)),
+                exit_code: None,
+                notes: Vec::new(),
+                written,
+            }
         });
         if let Some(note) = note {
             slot.notes.push(note.to_owned());

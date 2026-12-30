@@ -13,21 +13,22 @@
 //!
 //! # The terminal
 //!
-//! Every exit path calls `ratatui::restore` itself. The panic hook is ours ([`crate::panics`]),
+//! Every write to it goes through [`crate::tty`], so that a terminal nobody reads cannot keep
+//! auspex from ending. Every exit path calls [`crate::tty::restore`] itself. The panic hook is ours ([`crate::panics`]),
 //! not the one `ratatui::try_init` installs: that one restores the terminal on whatever thread
 //! panicked, and a panic in a task does not end the loop that is drawing on it. A panic on the loop
 //! thread restores the terminal and uncordons; a panic in a task ends the run in order, through
 //! the same path as a signal.
 
 use std::future::Future;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use auspex_core::{
     AlertmanagerConfig, Config, DiffConfig, Event, FilesConfig, ForgeConfig, FreezeConfig,
-    PrometheusConfig, RunnerForge, RunnersSetup, SavedFreezes, SourceStatus,
+    PrometheusConfig, RunnerForge, RunnersSetup, SavedFreezes, ShellEnd, SourceStatus,
 };
 use auspex_domain::runners::RunnersConfig;
 use auspex_effects::Termination;
@@ -41,7 +42,6 @@ use crate::cli::{Args, Mode};
 use crate::config::{self, FlakeSource, Settings};
 use crate::demo::{self, Demo};
 use crate::handoff::{self, TerminalEvents};
-use crate::headless;
 use crate::keymap::{Key, Keymap};
 use crate::log::{Log, say};
 use crate::notify::Sink;
@@ -49,6 +49,7 @@ use crate::panics::{self, Hooks};
 use crate::shell::Shell;
 use crate::theme::{self, Theme};
 use crate::ui::{Context, Ui};
+use crate::{headless, tty};
 
 /// The TUI's frame rate. The frame timer repaints whether or not anything changed, so
 /// answers arriving on other tasks never touch the terminal themselves.
@@ -221,6 +222,7 @@ const fn signal_exit(name: &str) -> u8 {
 
 /// `main`.
 pub fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(panics::print));
     let args = match Args::try_parse() {
         Ok(a) => a,
         Err(e) => {
@@ -321,7 +323,7 @@ impl Run {
     async fn run(self) -> ExitCode {
         // Before anything can spawn a child: from here on the four termination signals are
         // ours to act on, and none is lost between two polls.
-        let mut term = match Termination::new() {
+        let mut term = match Termination::new().and_then(|t| tty::watch_signals().map(|()| t)) {
             Ok(t) => t,
             Err(e) => {
                 say(&format!("cannot handle termination signals: {e}"));
@@ -395,7 +397,9 @@ impl Run {
         }
         match mode {
             Mode::Plain | Mode::Json => headless(&shell, config, mode, &mut term, settle).await,
-            Mode::Tui => tui(&shell, config, &self.keymap, &self.theme, &shown, &mut term).await,
+            Mode::Tui => ExitCode::from(
+                tui(&shell, config, &self.keymap, &self.theme, &shown, &mut term).await,
+            ),
         }
     }
 }
@@ -465,11 +469,13 @@ async fn headless(
         Mode::Json => headless::json(&view.report),
         _ => headless::plain(&view, std::io::stdout().is_terminal(), settle),
     };
-    let mut stdout = std::io::stdout().lock();
-    if let Err(e) = stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-    {
+    let written = tty::write_stdout(text.as_bytes());
+    // Given up on a terminal that was not read: only a signal does that here, and the run ends
+    // with it, not with the status of a report nobody got.
+    if tty::gave_up() {
+        return ExitCode::from(signal_exit(term.recv().await));
+    }
+    if let Err(e) = written {
         // A closed pipe (`| head`) is not worth a message on a broken stream; still 2, as
         // the report was not delivered.
         if e.kind() != std::io::ErrorKind::BrokenPipe {
@@ -484,27 +490,29 @@ async fn headless(
     clippy::too_many_lines,
     reason = "the whole interactive run, in the order it happens: setup, the loop, the way out"
 )]
-async fn tui(
+/// The whole interactive run, and its exit code.
+///
+/// Public for `tests/stuck.rs`, which runs it on a pty over a fake `clan`: the built binary only
+/// runs the `clan` the fleet's lock builds in the nix store, which a test cannot fake.
+#[doc(hidden)]
+pub async fn tui(
     shell: &Arc<Shell>,
     config: Config,
     keymap: &Keymap,
     theme: &Theme,
     flake: &str,
     term: &mut Termination,
-) -> ExitCode {
-    // ratatui's own panic hook restores the terminal on whatever thread panicked, which under a
-    // loop that goes on drawing leaves cooked mode and bracketed paste off. It is not kept: ours
+) -> u8 {
+    // Not `ratatui::try_init`: its panic hook restores the terminal on whatever thread panicked,
+    // which under a loop that goes on drawing leaves cooked mode and bracketed paste off. Ours
     // (below) does it for the loop thread only.
-    let original_hook = std::panic::take_hook();
-    let init = ratatui::try_init();
-    std::panic::set_hook(original_hook);
-    let mut terminal = match init {
+    let mut terminal = match tty::init() {
         Ok(t) => t,
         Err(e) => {
             say(&format!(
                 "cannot use the terminal ({e}); try --plain or --json"
             ));
-            return ExitCode::from(USAGE);
+            return USAGE;
         }
     };
     // A panic on this thread ends auspex: the terminal is given back and what was cordoned for an
@@ -513,6 +521,11 @@ async fn tui(
     let loop_thread = std::thread::current().id();
     shell.set_loop_thread(loop_thread);
     let hooks = Hooks::install(loop_thread, shell.cordons(), Arc::new(panics::Real));
+    // A panic here leaves no way out that closes the action log's rows: the hook does it.
+    hooks.on_left({
+        let shell = Arc::clone(shell);
+        move |lines| shell.record_left(lines)
+    });
     enter_bracketed_paste();
     // Where `s` asks for the terminal; before the first key, so a request always has an answer.
     let (handoff_tx, mut handoff_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -608,6 +621,21 @@ async fn tui(
                 // The reader is stopped before ssh starts, or it would take ssh's keys.
                 events.stop();
                 handoff::leave_terminal(&hooks);
+                // A terminal given up on while leaving it: auspex is ending, and ssh would be
+                // started on it, with auspex alive and no longer waiting for it afterwards.
+                if tty::gave_up() {
+                    let _ = request.reply.send(ShellEnd::NotStarted {
+                        reason: "auspex is ending".to_owned(),
+                    });
+                    tokio::select! {
+                        signal = term.recv() => code = signal_exit(signal),
+                        _ = hooks.task_panicked() => {
+                            ended_by_panic = true;
+                            code = USAGE;
+                        }
+                    }
+                    break;
+                }
                 // Nothing reports the focus until the terminal is taken back.
                 shell.set_focus(None);
                 let session = handoff::run(&request.program, &request.args, term).await;
@@ -638,6 +666,8 @@ async fn tui(
             _ = hooks.task_panicked() => {}
         }
     }
+    // Leaving, whatever the reason: from here no write waits long for the terminal.
+    tty::end();
     // Cancel and reap first, then give the terminal back. A second signal ends the wait for the
     // roll to stop, but not the uncordon after it.
     let (code, lines) = wind_down(
@@ -657,7 +687,7 @@ async fn tui(
     for line in lines {
         say(&line);
     }
-    ExitCode::from(code)
+    code
 }
 
 /// Why and how the loop is leaving.
@@ -719,8 +749,9 @@ pub async fn wind_down(
 /// update. See [`Ui::paste`] for what a paste may do. Undone at exit, and by a panic on the loop
 /// thread (see [`panics`]), which would otherwise leave the operator's shell with bracketed paste on.
 fn enter_bracketed_paste() {
+    let mut screen = tty::Screen::default();
     let _ = crossterm::execute!(
-        std::io::stdout(),
+        screen,
         crossterm::event::EnableBracketedPaste,
         crossterm::event::EnableFocusChange
     );

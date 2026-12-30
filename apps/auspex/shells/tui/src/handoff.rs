@@ -56,7 +56,6 @@
 //!   ends because auspex was told to terminate, the terminal is never taken back, so the hook
 //!   stays lent to the end: the terminal is already the shell's.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,8 +70,8 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode};
+use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::{DefaultTerminal, Terminal};
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, WaitOptions, kill_process, waitid, waitpid,
 };
@@ -81,6 +80,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 
 use crate::panics::Hooks;
+use crate::tty::{self, Screen, Tui};
 
 /// How long after ssh ends auspex waits for the terminal's signals to reach it, before it forgets
 /// the ones meant for ssh.
@@ -209,10 +209,12 @@ impl Drop for TerminalEvents {
 /// ([`Hooks::lend`]), so from here until [`enter_terminal`] succeeds a panic writes nothing into it.
 pub fn leave_terminal(hooks: &Hooks) {
     hooks.lend();
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
-    ratatui::restore();
-    let _ = execute!(std::io::stdout(), Show);
-    let _ = std::io::stdout().flush();
+    let mut screen = Screen::default();
+    let _ = execute!(screen, DisableBracketedPaste, DisableFocusChange);
+    tty::restore();
+    let _ = execute!(screen, Show);
+    // After the writes: until here a Ctrl-C is auspex's, and must end one stuck in them.
+    tty::lend();
 }
 
 /// Takes the terminal for the TUI again: raw mode, the alternate screen, bracketed paste, and a
@@ -227,10 +229,18 @@ pub fn leave_terminal(hooks: &Hooks) {
 /// # Errors
 ///
 /// The terminal cannot be put back. The caller says so and exits.
-pub fn enter_terminal(terminal: &mut DefaultTerminal, hooks: &Hooks) -> std::io::Result<()> {
+pub fn enter_terminal(terminal: &mut Tui, hooks: &Hooks) -> std::io::Result<()> {
+    // The caller takes a failure for a terminal that is the shell's: not one in raw mode.
+    take(terminal, hooks).inspect_err(|_| tty::restore())
+}
+
+fn take(terminal: &mut Tui, hooks: &Hooks) -> std::io::Result<()> {
+    // ssh is gone: Ctrl-C is auspex's again, before anything here can wait for the terminal.
+    tty::take_back();
     enable_raw_mode()?;
+    let mut screen = Screen::default();
     execute!(
-        std::io::stdout(),
+        screen,
         EnterAlternateScreen,
         EnableBracketedPaste,
         EnableFocusChange,
@@ -238,7 +248,7 @@ pub fn enter_terminal(terminal: &mut DefaultTerminal, hooks: &Hooks) -> std::io:
     )?;
     // Whatever was typed while ssh had the terminal and ssh did not read is not for auspex.
     let _ = tcflush(rustix::stdio::stdin(), QueueSelector::IFlush);
-    *terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    *terminal = Terminal::new(CrosstermBackend::new(Screen::default()))?;
     hooks.take_back();
     Ok(())
 }

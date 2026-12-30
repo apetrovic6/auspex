@@ -438,7 +438,7 @@ an update that had not started**, one at a time, each bounded at 15 s, with a pl
 runs after the 20 s and before auspex cancels what is still in flight, so the core's own uncordon
 of the same node may be running beside it: two uncordons of one node do no harm, and a node the
 core's one gave back is not reported as still cordoned. The action-log rows still open are closed
-after that, naming only the nodes really left cordoned. What a panic does depends on the thread it
+after that, naming only the nodes really left cordoned, with the command that uncordons each. **A terminal nobody reads** (Ctrl-S, a frozen multiplexer) does not hold any of this up: once auspex is ending, a terminal that takes nothing for 2 s is given up on, and what auspex would have printed on leaving may be lost. The nodes still cordoned are in the action log; the other lines (why a panic or a draw failure ended the run) are nowhere else, and the exit code is what is left. What a panic does depends on the thread it
 happens on. **On the loop thread** (the one that runs the interface) auspex is gone: the panic hook
 gives the terminal back (bracketed paste off, raw mode off, the main screen), the message is
 printed, and the hook runs the same last-resort uncordon, each node bounded at 10 s, with no wait
