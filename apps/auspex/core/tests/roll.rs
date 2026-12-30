@@ -2350,3 +2350,32 @@ fn a_machine_of_a_roll_is_not_reported_lost_by_the_refresh_it_started_in() {
     let unreachable_message = |m: &Message| matches!(m, Message::Unreachable { .. });
     assert!(!told(&s).iter().any(unreachable_message), "{:?}", told(&s));
 }
+
+// ---------------------------------------------------------------------------------------
+// What a turn made (`H`)
+// ---------------------------------------------------------------------------------------
+
+/// A turn's update is written down like `u`'s: only when the machine then shows the system the
+/// turn was to deploy, after a failure too.
+#[test]
+fn a_turn_records_what_the_machine_runs_next_when_it_is_what_was_to_be_deployed() {
+    for (result, runs_new, recorded) in [
+        (ActionResult::Succeeded, true, 1),
+        (ActionResult::Succeeded, false, 0),
+        (ActionResult::Failed, true, 1),
+        (ActionResult::Cancelled, true, 0),
+    ] {
+        let mut s = settled(config_with(k8s(), 1));
+        start(&mut s, healthy_cluster());
+        pass_checks(&mut s, "alfrost");
+        let mut a = take_action(&mut s, "alfrost");
+        s.resolve(&mut a, ended(result));
+        let runs = if runs_new {
+            new("alfrost")
+        } else {
+            old("alfrost")
+        };
+        s.probe("alfrost", observed(&runs, ""));
+        assert_eq!(s.made.len(), recorded, "{result:?} {runs_new}");
+    }
+}

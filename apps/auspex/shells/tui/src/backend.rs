@@ -12,15 +12,16 @@ use std::time::{Duration, SystemTime};
 use auspex_core::effects::{
     ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest, BehindRequest,
     CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest, FilesRequest,
-    ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, InventoryAnswer,
-    InventoryRequest, JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest,
-    PendingClosureRequest, PreflightAnswer, PreflightRequest, ProbeRequest, PrometheusAnswer,
-    PrometheusRequest, ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
+    ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, GenerationsAnswer,
+    GenerationsRequest, InventoryAnswer, InventoryRequest, JournalAnswer, JournalRequest,
+    KubeAnswer, KubeOp, KubeReply, KubeRequest, PendingClosureRequest, PreflightAnswer,
+    PreflightRequest, ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
+    RunnersRequest, ShellRequest, TreeRequest,
 };
 use auspex_domain::behind::{BehindAnswer, BehindUnknown};
 use auspex_domain::files::{FilesAnswer, FilesUnknown};
 use auspex_domain::fleet::{ConnectTimeout, Target, is_plain_name};
-use auspex_domain::observe::ProbeOutcome;
+use auspex_domain::observe::{ProbeOutcome, StorePath};
 use auspex_domain::preflight::TreeState;
 use auspex_domain::runners::{ForgeAnswer, Scope};
 use auspex_domain::status::NarCache;
@@ -35,14 +36,17 @@ use auspex_effects::nix::{self, EvalItem, EvalMachine, EvalParams, FlakeRef};
 use auspex_effects::reboot::{self, RebootEnd, RebootWait};
 use auspex_effects::ssh::{self, ControlDir, ProbeParams};
 use auspex_effects::{
-    CancellationToken, Cancelled, act, alertmanager, behind, dns, journal, narinfo, preflight,
-    prometheus, runners as forge_runners,
+    CancellationToken, Cancelled, act, alertmanager, behind, dns, history, journal, narinfo,
+    preflight, prometheus, runners as forge_runners,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::config::{FlakeSource, Settings};
 use crate::demo::Demo;
 use crate::output::Stream;
+
+/// How long the local closure size of a finished deploy may take.
+const CLOSURE_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The Prometheus `instance` label a machine has when the config names none.
 #[must_use]
@@ -100,6 +104,15 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// How long an ssh approval may take, as configured; the demo asks for none.
+    #[must_use]
+    pub const fn approval_deadline(&self) -> Duration {
+        match self {
+            Self::Real(r) => r.approval_deadline,
+            Self::Demo(_) => Duration::ZERO,
+        }
+    }
+
     /// `Effect::Inventory`.
     ///
     /// # Errors
@@ -339,6 +352,33 @@ impl Backend {
         match self {
             Self::Real(r) => r.journal(op, cancel, on_approval).await,
             Self::Demo(d) => d.journal(op, cancel).await,
+        }
+    }
+
+    /// `Effect::Generations`: the machine's system generations.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn generations(
+        &self,
+        op: &GenerationsRequest,
+        cancel: &CancellationToken,
+        on_approval: &(dyn Fn(bool) + Sync),
+    ) -> Result<GenerationsAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.generations(op, cancel, on_approval).await,
+            Self::Demo(d) => d.generations(op, cancel).await,
+        }
+    }
+
+    /// The closure size of a system that is in this store, or `None`. The demo runs nothing.
+    pub async fn closure_bytes(&self, path: &StorePath, cancel: &CancellationToken) -> Option<u64> {
+        match self {
+            Self::Real(r) => {
+                history::local_closure_bytes(&r.nix, path, CLOSURE_SIZE_TIMEOUT, cancel).await
+            }
+            Self::Demo(_) => None,
         }
     }
 
@@ -1149,6 +1189,27 @@ impl Real {
         params.on_approval = Some(on_approval);
         params.deadline = Duration::from_secs(op.timeout_seconds);
         journal::unit_journal(&op.target, &op.unit, &params, cancel).await
+    }
+
+    async fn generations(
+        &self,
+        op: &GenerationsRequest,
+        cancel: &CancellationToken,
+        on_approval: &(dyn Fn(bool) + Sync),
+    ) -> Result<GenerationsAnswer, Cancelled> {
+        let control_dir = match &self.control_dir {
+            Ok(d) => d,
+            Err(why) => return Ok(Err(format!("cannot read the generations: {why}"))),
+        };
+        // As for the journal: the probe's ssh, so a warm master is reused.
+        let mut params = ProbeParams::new(control_dir);
+        params.ssh_program = &self.ssh;
+        params.connect_timeout = self.connect_timeout;
+        params.control_persist = self.control_persist;
+        params.approval_deadline = self.approval_deadline;
+        params.on_approval = Some(on_approval);
+        params.deadline = Duration::from_secs(op.timeout_seconds);
+        history::generations(&op.target, &params, cancel).await
     }
 
     async fn pending_closure(

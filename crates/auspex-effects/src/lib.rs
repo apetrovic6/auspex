@@ -133,6 +133,7 @@ pub mod files;
 pub mod fleetlock;
 pub mod forge;
 pub mod freeze;
+pub mod history;
 pub mod http;
 pub mod journal;
 pub mod kube;

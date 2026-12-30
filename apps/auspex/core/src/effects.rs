@@ -34,6 +34,7 @@ use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::EvalOutcome;
 pub use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::{Machine, MachineClass, Target};
+use auspex_domain::history::{Generations, Timeline};
 use auspex_domain::journal::{Journal, UnitName};
 use auspex_domain::observe::{ProbeOutcome, PromSample, StorePath};
 use auspex_domain::preflight::TreeState;
@@ -434,6 +435,66 @@ pub type JournalAnswer = Result<Journal, String>;
 
 impl Operation for JournalRequest {
     type Output = JournalAnswer;
+}
+
+/// The newest rows of this computer's action log for a machine. Asked only when the operator
+/// opens the history view (`H`), and cancelled with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The refresh it belongs to.
+    pub generation: Generation,
+    /// The machine.
+    pub machine: String,
+    /// The bound on the whole request.
+    pub timeout_seconds: u64,
+}
+
+/// The rows, or why the log could not be read.
+pub type TimelineAnswer = Result<Timeline, String>;
+
+impl Operation for TimelineRequest {
+    type Output = TimelineAnswer;
+}
+
+/// The machine's system generations, read over ssh ([`auspex_domain::history`]). Asked and
+/// cancelled with [`TimelineRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationsRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The refresh it belongs to.
+    pub generation: Generation,
+    /// The machine, for logging.
+    pub machine: String,
+    /// The resolved, already-validated target the probe used.
+    pub target: Target,
+    /// The bound on the whole request, approval phase included.
+    pub timeout_seconds: u64,
+}
+
+/// The generations, or why they could not be read.
+pub type GenerationsAnswer = Result<Generations, String>;
+
+impl Operation for GenerationsRequest {
+    type Output = GenerationsAnswer;
+}
+
+/// What a machine said it runs, at its first probe after a successful update: to be written on
+/// that deploy's row. No answer is expected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployedNote {
+    /// The machine.
+    pub machine: String,
+    /// Its `/run/current-system`.
+    pub system: StorePath,
+    /// Its `configurationRevision`, as it printed it.
+    pub revision: Option<String>,
+}
+
+impl Operation for DeployedNote {
+    type Output = ();
 }
 
 /// Resolve hostname targets to addresses, for the shared-IP lint. Targets that are already
@@ -1039,6 +1100,12 @@ pub enum Effect {
     PendingClosure(PendingClosureRequest),
     /// [`JournalRequest`]: a failed unit's journal.
     Journal(JournalRequest),
+    /// [`TimelineRequest`]: a machine's rows of the action log.
+    Timeline(TimelineRequest),
+    /// [`GenerationsRequest`]: a machine's system generations.
+    Generations(GenerationsRequest),
+    /// [`DeployedNote`]: what a deploy made.
+    Deployed(DeployedNote),
     /// [`PreflightRequest`]: the checks before an update.
     Preflight(PreflightRequest),
     /// [`CancelRequest`].

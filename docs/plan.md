@@ -402,7 +402,8 @@ Design-level; refine after step 3.
 - **Option-level diff** between deployed and pending.
 - **Generations:** a generations list, and rollback to one. After a deploy, if the machine
   stops answering or units fail within a few minutes, offer a one-key rollback.
-- **A per-machine timeline** (deploys, reboots, failures), and closure size per deploy.
+- **A per-machine timeline** (deploys, reboots, failures), and closure size per deploy. Built
+  with the generations list (`H`, AUS-23 part 1, read-only); rollback is part 2.
 
 ### Step 6: Config inspector
 

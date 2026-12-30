@@ -57,6 +57,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 use auspex_domain::notify::Counts;
+use auspex_domain::observe::StorePath;
 use auspex_domain::preflight::TreeState;
 use auspex_domain::roll::{self, Candidate, ClusterId, EtcdPod, Group, Member, Node};
 use auspex_domain::text::shell_quote;
@@ -154,6 +155,8 @@ struct Entry {
     path: Option<String>,
     /// The failed units it had when its turn began.
     baseline: Vec<String>,
+    /// What it ran when its turn began.
+    before: Option<StorePath>,
     /// auspex cordoned its node (the drain starts with a cordon) and has not uncordoned it.
     cordoned: bool,
     /// Its node was drained: said in its log and its action-log row.
@@ -1097,6 +1100,7 @@ fn start(model: &mut Model, planned: &Planned, lock: RequestId) -> Command<Effec
         log: None,
         step: Step::Queued,
         path: None,
+        before: None,
         baseline: Vec::new(),
         cordoned: false,
         drained: false,
@@ -1473,6 +1477,9 @@ pub(super) fn probed(
         }
         if let Some(e) = roll.entries.get_mut(&name) {
             e.baseline = baseline;
+            if let auspex_domain::observe::ProbeOutcome::Observed(observed) = outcome {
+                e.before.clone_from(&observed.current_system);
+            }
         }
         if roll
             .entries
@@ -1632,6 +1639,7 @@ pub(super) fn action_ended(
                 // What the update changed: probe and evaluate the machine again, whatever the
                 // wait below finds.
                 out.extend(super::act::refresh_machine(model, &name));
+                await_deployed(model, roll, &name, false);
                 start_wait(model, roll, &name, out);
             }
             // Nothing was started, so a drained node is given back.
@@ -1643,6 +1651,7 @@ pub(super) fn action_ended(
             // drained node stays cordoned.
             ActionResult::Failed | ActionResult::TimedOut => {
                 out.extend(super::act::refresh_machine(model, &name));
+                await_deployed(model, roll, &name, true);
                 end_member(model, roll, &name, Outcome::Failed(describe()), true, out);
             }
             ActionResult::Cancelled => {
@@ -1651,6 +1660,22 @@ pub(super) fn action_ended(
             }
         }
     })
+}
+
+/// After the refresh, which forgets an earlier one: the next probe of `name` says whether it
+/// runs what its turn was to deploy.
+fn await_deployed(model: &mut Model, roll: &Roll, name: &str, failed: bool) {
+    let Some(entry) = roll.entries.get(name) else {
+        return;
+    };
+    if let Some(confirmed) = entry.path.as_deref().and_then(|p| StorePath::new(p).ok()) {
+        let awaited = super::history::Awaited {
+            confirmed,
+            before: entry.before.clone(),
+            failed,
+        };
+        model.deployed.insert(name.to_owned(), awaited);
+    }
 }
 
 /// The update is over: wait for the machine to run the new system, have no new failed unit and
@@ -1668,10 +1693,7 @@ fn start_wait(
     let node = entry.member.kubernetes.then(|| name.to_owned());
     let etcd = entry.member.etcd;
     let baseline = entry.baseline.clone();
-    let expect = entry
-        .path
-        .as_deref()
-        .and_then(|p| auspex_domain::observe::StorePath::new(p).ok());
+    let expect = entry.path.as_deref().and_then(|p| StorePath::new(p).ok());
     let machine = model.rows.iter().find(|r| r.machine.name == name);
     let target = machine
         .and_then(|r| r.target.as_ref().ok())

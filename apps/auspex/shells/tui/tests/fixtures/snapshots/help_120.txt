@@ -14,9 +14,10 @@
 │ ✓    phobos               in s│d             package diff (q closes)                 │                               │
 │ ↑◆   sol                  upda│R             CI runners tab (q closes)               │sed, 128.3 GiB free            │
 │ ✓⚠   terra                in s│J             failed unit's journal (again: next)     │                               │
-│ ✓    titan                in s│A             toggle act mode (asks first)            │eus)                           │
-│ ✗    triton               unre│u             update the machine (act mode)           │ee (prometheus)                │
-│ !    vulcan               eval│U             update all that are pending (act mode)  │                               │
+│ ✓    titan                in s│H             timeline and generations (q closes)     │eus)                           │
+│ ✗    triton               unre│A             toggle act mode (asks first)            │ee (prometheus)                │
+│ !    vulcan               eval│u             update the machine (act mode)           │                               │
+│                               │U             update all that are pending (act mode)  │                               │
 │                               │b             build its pending system here           │                               │
 │                               │s             ssh to the machine (act mode)           │                               │
 │                               │X             reboot it (act mode, type name)         │                               │
@@ -25,8 +26,7 @@
 │                               │:             command (:q, :refresh)                  │                               │
 │                               │?             this help                               │                               │
 │                               │q esc ctrl-c  quit                                    │                               │
-│                               │:q            quit                                    │                               │
-│                               │:refresh      scan again                              │                               │
+│                               │:q :refresh   quit, scan again                        │                               │
 │                               │⠋ checking                ⠋ evaluating                │                               │
 │                               │✓ in sync                 ↑ update pending            │                               │
 │                               │◆ cached                  ⚠ failed units / alerts     │                               │

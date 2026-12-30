@@ -27,6 +27,7 @@ pub mod cordon;
 pub mod demo;
 pub mod handoff;
 pub mod headless;
+pub mod history;
 pub mod input;
 pub mod journal;
 pub mod keymap;

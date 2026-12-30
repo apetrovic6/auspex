@@ -21,8 +21,9 @@ use std::time::Duration;
 
 use auspex_core::effects::{
     AlertsAnswer, BehindRequest, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest,
-    FilesRequest, InventoryAnswer, JournalAnswer, JournalRequest, PendingClosureRequest,
-    PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
+    FilesRequest, GenerationsAnswer, GenerationsRequest, InventoryAnswer, JournalAnswer,
+    JournalRequest, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
+    PrometheusRequest, ResolveRequest, TimelineAnswer,
 };
 use auspex_core::{
     AlertmanagerConfig, Config, DiffConfig, FilesConfig, FreezeConfig, PrometheusConfig,
@@ -33,6 +34,7 @@ use auspex_domain::closure::ClosurePaths;
 use auspex_domain::eval::{EvalFailure, EvalOutcome, EvalSuccess};
 use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::parse_inventory;
+use auspex_domain::history::{Ended, Entry, Generations, Kind, SystemGeneration, Timeline};
 use auspex_domain::journal::{Journal, parse_journal};
 use auspex_domain::observe::{
     DiskUsage, Load, Memory, ProbeExit, ProbeOutcome, PromSample, StorePath, parse_probe,
@@ -746,6 +748,73 @@ impl Demo {
             _ => return Ok(Ok(Journal::Empty)),
         };
         Ok(parse_journal(&lines.join("\n"), "", false))
+    }
+
+    /// A scripted log: one row of most kinds, on every machine. Nothing is read.
+    pub(crate) async fn timeline(
+        &self,
+        machine: &str,
+        cancel: &CancellationToken,
+    ) -> Result<TimelineAnswer, Cancelled> {
+        after(150, cancel).await?;
+        let row = |kind, started, lasted: i64, result| Entry {
+            kind,
+            started,
+            finished: Some(started + lasted),
+            result: Some(result),
+            who: "demo".to_owned(),
+            host: "laptop".to_owned(),
+            commit: None,
+            dirty: None,
+            system: None,
+            closure_bytes: None,
+        };
+        Ok(Ok(Timeline {
+            entries: vec![
+                Entry {
+                    commit: Some(REVISION[..9].to_owned()),
+                    dirty: Some(false),
+                    system: StorePath::new(system(machine, 1)).ok(),
+                    closure_bytes: Some(2_684_354_560),
+                    ..row(Kind::Deploy, 1_793_600_000, 252, Ended::Succeeded)
+                },
+                row(Kind::Reboot, 1_793_500_000, 95, Ended::Succeeded),
+                row(Kind::Deploy, 1_793_400_000, 61, Ended::Failed),
+                row(Kind::Build, 1_793_300_000, 1800, Ended::TimedOut),
+                row(Kind::Freeze, 1_793_200_000, 0, Ended::Succeeded),
+                row(Kind::Deploy, 1_793_100_000, 12, Ended::Interrupted),
+            ],
+            older: false,
+        }))
+    }
+
+    /// Scripted generations: the newest is the one the scripted deploy made.
+    pub(crate) async fn generations(
+        &self,
+        op: &GenerationsRequest,
+        cancel: &CancellationToken,
+    ) -> Result<GenerationsAnswer, Cancelled> {
+        after(250, cancel).await?;
+        let generation = |number, made, version: u8| SystemGeneration {
+            number,
+            made: Some(made),
+            store: StorePath::new(system(&op.machine, version)).ok(),
+            version: Some(format!("26.05.2026110{version}.abc1234")),
+            revision: None,
+        };
+        let current = StorePath::new(system(&op.machine, 1)).ok();
+        Ok(Ok(Generations {
+            list: vec![
+                generation(42, 1_793_600_200, 1),
+                generation(41, 1_793_000_000, 0),
+            ],
+            older: 3,
+            profile: Some(42),
+            current,
+            booted: StorePath::new(system(&op.machine, 0)).ok(),
+            now: None,
+            clock_ahead: None,
+        }))
     }
 
     pub(crate) async fn pending_closure(

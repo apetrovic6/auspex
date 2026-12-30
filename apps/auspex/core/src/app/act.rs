@@ -61,9 +61,9 @@ use crux_core::render::render;
 use super::roll::{self, Draft, Planned};
 use super::{Event, Model, Pending};
 use crate::effects::{
-    ActionEnd, ActionKind, ActionRequest, CancelRequest, Effect, EvalMachine, EvalRequest,
-    FleetUnlockRequest, PreflightAnswer, PreflightRequest, ProbeRequest, RequestId, ShellEnd,
-    ShellRequest,
+    ActionEnd, ActionKind, ActionRequest, ActionResult, CancelRequest, Effect, EvalMachine,
+    EvalRequest, FleetUnlockRequest, PreflightAnswer, PreflightRequest, ProbeRequest, RequestId,
+    ShellEnd, ShellRequest,
 };
 use crate::view::{ActionStatus, ActionView, ConfirmKind, ConfirmView, Mode, TypedView};
 
@@ -155,6 +155,9 @@ pub(super) struct Action {
     quit_when_ended: bool,
     /// The fleet lock this action holds (a `u`), let go when it ends.
     lock: Option<RequestId>,
+    /// For a `u`: the system it was confirmed for, and what the machine ran then.
+    confirmed: Option<StorePath>,
+    before: Option<StorePath>,
 }
 
 impl Action {
@@ -960,7 +963,18 @@ fn launch_with(
             return Command::all(release.into_iter().chain([model.notice(why)]));
         }
     };
+    let confirmed = model
+        .rows
+        .iter()
+        .find(|r| r.machine.name == machine)
+        .and_then(|r| match &r.eval {
+            Some(EvalOutcome::Success(eval)) => Some(eval.out_path.clone()),
+            _ => None,
+        });
+    let before = super::history::running(model, &machine);
     model.action = Some(Action {
+        confirmed,
+        before,
         id,
         kind,
         machine,
@@ -1420,6 +1434,14 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
     let (kind, machine, quitting) = (action.kind, action.machine.clone(), action.quit_when_ended);
     let lock = action.lock.take();
     let result = end.result;
+    // Whether it failed, for an update that may have switched the machine. A refused or
+    // cancelled one is not looked at.
+    let failed = match result {
+        ActionResult::Succeeded => Some(false),
+        ActionResult::Failed | ActionResult::TimedOut => Some(true),
+        ActionResult::Refused | ActionResult::Cancelled => None,
+    };
+    let (confirmed, before) = (action.confirmed.take(), action.before.take());
     action.phase = Phase::Ended(end);
     let mut commands: Vec<Command<Effect, Event>> = lock
         .map(|id| Command::notify_shell(FleetUnlockRequest { id }).into())
@@ -1435,6 +1457,17 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
     // A build changes nothing on the machine; an update or a reboot may have, however it ended.
     if kind != ActionKind::Build {
         commands.extend(refresh_machine(model, &machine));
+    }
+    // After the refresh, which forgets an earlier one: its probe says what this made.
+    if kind == ActionKind::Update
+        && let (Some(failed), Some(confirmed)) = (failed, confirmed)
+    {
+        let awaited = super::history::Awaited {
+            confirmed,
+            before,
+            failed,
+        };
+        model.deployed.insert(machine, awaited);
     }
     commands.push(render());
     Command::all(commands)
@@ -1461,6 +1494,8 @@ pub(super) fn refresh_machine(model: &mut Model, name: &str) -> Vec<Command<Effe
     });
     // As for the diff below: the failed units it was chosen from are about to be read again.
     commands.extend(super::journal::close_for(model, name));
+    commands.extend(super::history::close_for(model, name));
+    model.deployed.remove(name);
     let fleet_eval_out = model.outstanding.values().any(|p| *p == Pending::Eval);
     let Some(row) = model.row_mut(name) else {
         return commands;

@@ -64,6 +64,7 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s` and `X` onl
 | `f` | Freezes the machine: `u` refuses it from then on (`luna is frozen; f to unfreeze`) and a later `U` will skip it. Shows `❄` in the list and `frozen` in the detail panel. **Needs no act mode**, because it only prevents changes. On a frozen machine `f` asks `unfreeze luna? updates to it will be possible again. y/N` (answered like every question: only once it could be read). A freeze is kept across restarts, per fleet, in `$XDG_STATE_HOME/auspex/state.toml` (see *Freezing* below), and every freeze and unfreeze is a row in the action log. |
 | `L` | The Log tab: the streamed output of the current and last action, standard error in its own colour, the last 10 000 lines of each, following the tail until you scroll up (`k`, `Ctrl-u`, `gg`; `G` follows again). `Tab` switches to the adapters' notes. |
 | `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
+| `H` | The machine's history (see *A machine's history* below): timeline and generations. Read-only, no act mode. |
 | `R` | The Runners tab (see *CI runners* below): every runner the configured forges list, with its machine's unit, memory against its cap and badges, and what each forge's queue holds. Read-only; `q` or `Esc` closes it. |
 
 **`s` is your own ssh, not auspex's.** It runs `ssh -o ControlMaster=no -o ControlPath=<runtime dir>/auspex/%C [-p port] -- user@host` for the machine's target (the same user, host and port the probes use), with the terminal. auspex's own `-o` options come first, so your `ControlPath` and `ControlMaster` never apply, with a live master or without one. Your agent, your `SSH_ASKPASS` and your prompts (host keys, passwords, passphrases) work, because none of auspex's probe guards (`BatchMode`, no tty, askpass removed) apply to it. **Which connection it uses depends on whether auspex holds a live control master for that host.** If it does, the session is a channel on *that* connection: no second agent approval, but the connection is auspex's, so its settings decide the transport, not your `~/.ssh/config`: a keepalive of 5 s (a network drop of about 15 s ends the session: 5 s times `ServerAliveCountMax`, which is 3 unless the machine's options set it, 1 to 5, so 5 to 25 s; a direct ssh under your own keepalive settings might have survived it), and its `Compression`, `TCPKeepAlive` and `IPQoS`. What is per session still follows your config (`ForwardAgent`, `RemoteCommand`, `SendEnv`, the tty). If there is no live master, ssh connects directly under your `~/.ssh/config` entirely, and leaves no master behind (a socket left by a dead master makes ssh print `Control socket connect(...): Connection refused` first). While ssh runs auspex draws nothing and reads no key (its probes and an update's output carry on, and the Log tab has them when you are back), and Ctrl-C, Ctrl-\ and Ctrl-Z go to ssh: Ctrl-Z does not suspend it (auspex has no job control to bring it back, so a stopped ssh is continued at once). Signals: ssh is in auspex's process group, so the terminal's own signals reach auspex as well as ssh and auspex ignores them: that includes a `kill -INT` or `kill -QUIT` aimed at auspex from another terminal while ssh runs (SIGTERM and SIGHUP are obeyed, below). After ssh ends auspex waits 100 ms for a late copy of such a signal and discards it, which is a timing heuristic: on a very loaded machine one that is noticed later still quits auspex. The SIGTSTP handler, installed the first time you press `s`, stays for the rest of the run, so a `kill -TSTP` aimed at auspex itself no longer stops it. ssh may leave your terminal in raw mode (it cannot restore it when it is killed): auspex saves the terminal's modes before ssh and puts them back as soon as it ends, on every path. A panic in auspex while ssh runs writes only its message, as plain text with no escape sequences, to the terminal ssh is using; it does not touch the terminal's modes or screen. **To get back, leave ssh the way you would anywhere: `exit`, Ctrl-D, or `~.` on a new line.** Whatever its exit code, or if it was killed, the TUI redraws and says how it ended; keys typed to a dead ssh are discarded. If auspex is sent `SIGTERM` or `SIGHUP` while ssh runs, it ends ssh (`SIGTERM`, then `SIGKILL` after 3 s), leaves your terminal as it is (normal screen, cursor shown) and exits with 128 plus the signal. `s` is refused with a reason in observe mode ("act mode is off (A)"), for a machine whose target did not parse, and in `--demo` (nothing real to ssh to); `--plain` and `--json` never have it.
@@ -898,6 +899,48 @@ units could not be read; not probed yet; unreachable; the probe failed; a Mac (n
 nothing is asked); this login may not read the journal (journalctl opened no file for lack of
 permission, or printed only its "not seeing messages from other users" hint: log in as root or
 join `systemd-journal`); or what else failed.
+
+## A machine's history: `H`
+
+`H` (action `history`, remappable) opens two sections for the selected machine; pressed again it
+reads both again. `q` or `Esc` closes it, the scroll keys move it, `Tab` (the `detail` key,
+named in the footer) jumps between the two sections, and every other key does nothing until it is
+closed. It is read-only, needs no act mode, and nothing on it rolls anything
+back. Neither a refresh nor `--json` asks for any of it.
+
+**Timeline (from this computer's log).** The newest 100 rows of the action log for the machine:
+deploys, builds, reboots, freezes and unfreezes, with when (UTC), the result, how long, who and
+from which host, and the fleet commit. `✗` marks the failed, timed-out and interrupted ones.
+Actions taken from other computers are in their logs, not here. A deploy row also names the
+generation it made and its closure size, when known:
+
+- **What a deploy made** is recorded only when the first probe after the update shows the system
+  the update was confirmed for (`u` and `U` alike; there is no extra ssh). A failed or timed-out
+  update is recorded too when the machine ran something else before it, and its row says
+  `failed, but the machine runs the new system`; a refused or cancelled one is not looked at. If
+  the probe shows another system or does not answer, or a refresh or another action came first,
+  the row has no generation and no commit.
+- A generation is named when its store path is the row's; a path several generations hold names
+  them all. A row without a path is matched by `configurationRevision` against its commit, when
+  the tree was clean. Never by time.
+- **Closure size** is asked only of this computer's store (`nix path-info`, bounded to 10 s,
+  after the deploy). A system built on the target is often not here: `closure size unknown`.
+
+**Generations on the machine.** The newest 100 of `/nix/var/nix/profiles/system-*-link` (the rest
+are counted as `older not shown`): number, the link's date by the machine's clock (said when that
+clock is more than two minutes off), the NixOS or darwin version or else the store name, and
+`[current]` (`/run/current-system`), `[booted]` (`/run/booted-system`, NixOS) and
+`[boot default]` (the generation the system profile points at, which the boot loader was last
+installed from; a choice made by hand in the boot menu or with `bootctl` is not seen; NixOS).
+When several generations share the running store path, only the one the profile link names is
+marked, if it is one of them. A current, booted or boot-default generation that is not in the
+list is named below it (`not listed`).
+The query is one constant script on the probe's ssh, using shell builtins, `readlink`, `stat`,
+`date` and `sort`; no `nix-env`, no root. It is bounded (256 KiB, 60 s after `timeouts.ssh_approval`
+for the connection), and an answer that was cut off is an error, not a shorter list. Only one of
+this view's and `J`'s ssh runs at a time: the next waits until the cancelled one has ended. A machine with no answered probe is not asked. Closing
+the view, moving to another machine, a refresh, or the machine being probed again after an
+update cancels it.
 
 ## Commits behind
 

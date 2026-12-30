@@ -4,7 +4,7 @@ auspex's adapters: everything that touches the outside world. The ssh probe, the
 list (`nix eval`), the evaluation (`nix-eval-jobs`), the eval cache, which `clan` binary
 the fleet pins (`clan`: built from its lock, never taken from `PATH`) and running it, the two actions
 (`act`: `clan machines update` for one validated machine, and a local `nix build`, both streamed),
-a failed unit's journal over ssh (`journal`), a reboot over ssh, asked for once, and the wait for a new boot id (`reboot`), Prometheus, the alerts Alertmanager says are firing (`alertmanager`), the forge's combined commit status (the CI badge: `forge`) and its runners and queue (`runners`), the narinfo
+a failed unit's journal over ssh (`journal`), a machine's system generations over ssh with the log's timeline and a local closure size (`history`), a reboot over ssh, asked for once, and the wait for a new boot id (`reboot`), Prometheus, the alerts Alertmanager says are firing (`alertmanager`), the forge's combined commit status (the CI badge: `forge`) and its runners and queue (`runners`), the narinfo
 "cached" badge, DNS, an ntfy message (`ntfy`) and a `notify-send` (`desktop`), and the local action log (`deploylog`, a SQLite database whose schema is a
 documented contract: see "The action log" below). This crate is the only one in auspex with tokio.
 
@@ -156,8 +156,10 @@ open fails and says so, rather than show history that may be stale or torn.
 created at 1. auspex refuses (and does not touch) a file with a higher version, and a file with
 tables but version 0. The rule for changes: a **new nullable column** is additive and keeps
 version 1 (a reader must name the columns it wants, never `SELECT *` by position; auspex adds a
-column a file lacks with `ALTER TABLE ... ADD COLUMN` under the write lock when it opens it,
-and a read-only open of such a file is refused); **anything
+column a file lacks with `ALTER TABLE ... ADD COLUMN` under the write lock when it opens it.
+Where it cannot (read-only, locked, or a hand-edited row that breaks a `CHECK`), the file is
+still read, a missing column as NULL, and written where its columns suffice; the next write
+tries again); **anything
 else** (renaming, removing or retyping a column, changing a value set, a new `NOT NULL`
 column) bumps the version, and ships with a migration that runs on open. Rows are never
 deleted by auspex. **A migration bumps `user_version` in the same transaction that changes the
@@ -186,6 +188,8 @@ while the columns it reads exist, and says the same when a read fails on a newer
 | `detail` | text | A short summary of the outcome, sanitised line by line (control characters removed, empty lines dropped), at most 4096 bytes. **If it was longer, its end was kept** and it starts with `…`: the cause of a failure is last. **Never clan's output**: the caller passes a summary, because output can hold whatever a machine prints. |
 | `auspex_version` | text, not null | The auspex that wrote the row, sanitised, at most 255 bytes. |
 | `pid`, `pid_start`, `machine_id`, `pid_ns` | integer, text, text, text | The writing process, for auspex's own interrupted-row check: its pid (as `/proc` names it); `<boot id>/<start time>`; `/etc/machine-id` (the host name on macOS); the pid-namespace link (`pid:[<inode>]`). **Ignore them**: not part of the contract's meaning. |
+| `system_path` | text or null | For a `deploy` that `clan` reported done: the system the machine said it ran at the next probe. Null when unknown (no probe answered, or a row of an older auspex). The same moment fills `fleet_commit` and `fleet_dirty` from the machine's `configurationRevision`, when it has one. |
+| `closure_bytes` | integer or null | The size of that system's closure, only when it was already in this computer's store (`nix path-info`, after the deploy). Null when unknown. |
 
 **An unfinished row.** `result IS NULL` means *running*, or *auspex died before it
 finished*. auspex's own queries tell the two apart (a row whose writing process is gone is
