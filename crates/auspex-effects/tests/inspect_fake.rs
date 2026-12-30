@@ -47,6 +47,8 @@ while IFS= read -r line; do
         *'"field_crashes"'*) echo 'error: stack overflow' >&2; exit 3 ;;
         *) printf '%s\n' '"[{\"file\":\"/f/a.nix\",\"prio\":100},{\"file\":\"/f/b.nix\",\"prio\":1000}]"' ;;
       esac ;;
+    'builtins.toJSON (if __auspex_e == null'*) printf '%s\n' '"[{\"file\":\"/f/a.nix\",\"prios\":[100,100]}]"' ;;
+    '__auspex_pack (map (d: d.value) __auspex_e)') printf '%s\n' '"6\n\"HUNT\""' ;;
     '__auspex_pack (map (d: d.value) __auspex_o'*) printf '%s\n' '"6\n\"HUNT\""' ;;
     '__auspex_pack (map (d: d.value) (builtins.filter'*) printf '%s\n' '"5\n\"low\""' ;;
     '__auspex_pack [ __auspex_o.opt.default ]') printf '%s\n' '"4\n\"d\"\n"' ;;
@@ -136,6 +138,17 @@ impl Fake {
         CancellationToken,
         oneshot::Receiver<Result<Answer, Cancelled>>,
     ) {
+        self.panel_at(&[name], reveal)
+    }
+
+    fn panel_at(
+        &self,
+        names: &[&str],
+        reveal: bool,
+    ) -> (
+        CancellationToken,
+        oneshot::Receiver<Result<Answer, Cancelled>>,
+    ) {
         let cancel = CancellationToken::new();
         let (reply, answer) = oneshot::channel();
         self.jobs
@@ -143,7 +156,10 @@ impl Fake {
                 flake: "github:o/r".to_owned(),
                 machine: "luna".to_owned(),
                 class: MachineClass::Nixos,
-                path: vec![Segment::Attr(name.to_owned())],
+                path: names
+                    .iter()
+                    .map(|n| Segment::Attr((*n).to_owned()))
+                    .collect(),
                 reveal,
                 origin: true,
                 cancel: cancel.clone(),
@@ -404,6 +420,19 @@ async fn a_panel_is_answered_field_by_field() {
         .is_some_and(|after| after.contains("__auspex_pack"));
     assert!(!asked_for_values, "a secret's values are not asked for");
     assert_eq!(f.pids(1).len(), 1);
+    f.end().await;
+}
+
+#[tokio::test]
+async fn a_secret_entry_keeps_its_values_unasked() {
+    const VALUES: &str = "__auspex_pack (map (d: d.value) __auspex_e)";
+    let Some(f) = fake(PATIENT) else { return };
+    for (reveal, asked) in [(false, false), (true, true)] {
+        let (_cancel, answer) = f.panel_at(&["a", "password"], reveal);
+        let answer = tokio::time::timeout(PATIENT, answer).await;
+        assert!(answer.unwrap().unwrap().is_ok());
+        assert_eq!(f.read("lines").contains(VALUES), asked);
+    }
     f.end().await;
 }
 

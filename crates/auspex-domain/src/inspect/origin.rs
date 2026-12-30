@@ -478,16 +478,18 @@ impl Origin {
                 "the node is not an option: this is the nearest one above it",
             );
         }
+        // An alias has an `apply` of its own, and nothing said of it is about the target.
+        if let Some(Ok(description)) = &self.description
+            && let Some(target) = alias_of(description)
+        {
+            out.text(0, &format!("an alias of {}: look there", one_line(target)));
+            return out.0;
+        }
         if meta.has_apply {
             out.text(
                 0,
                 "the option changes its value (`apply`): the tree shows the result",
             );
-        }
-        if let Some(Ok(description)) = &self.description
-            && let Some(target) = alias_of(description)
-        {
-            out.text(0, &format!("an alias of {}: look there", one_line(target)));
         }
         match &meta.type_name {
             Some(name) if self.hidden && !plain_type(name) => {
@@ -564,11 +566,9 @@ impl Origin {
             .iter()
             .enumerate()
             .partition(|(_, d)| d.priorities == *best);
-        // A freeform entry's priorities begin below the option, where nix says nothing.
-        let free = all.iter().any(|d| d.priorities.len() == below.len());
-        let agrees = won.iter().all(|(_, d)| {
-            winners.contains(&d.file) && (free || d.priorities.first() == Some(&priority))
-        });
+        let agrees = won
+            .iter()
+            .all(|(_, d)| winners.contains(&d.file) && d.priorities.first() == Some(&priority));
         if !agrees || self.overridden(meta, Some(priority)).is_err() {
             return About::Above;
         }
@@ -969,6 +969,8 @@ mod tests {
             Some(Err("error: boom".to_owned())),
             // A winner nix does not count for the option.
             Some(Ok(Some(vec![entry("/f/elsewhere.nix", &[50, 100])]))),
+            // One that did not have the option's priority.
+            Some(Ok(Some(vec![entry("/f/a.nix", &[100, 100])]))),
         ] {
             let mut o = origin();
             o.all = Some(Ok(vec![definition("/f/a.nix", 50)]));
@@ -981,6 +983,30 @@ mod tests {
             );
             assert!(!shown.contains("overridden: none"), "{shown}");
         }
+    }
+
+    #[test]
+    fn no_entry_is_told_when_the_options_list_is_not_known() {
+        let mut o = origin();
+        o.entry = Some(Ok(Some(vec![entry("/f/a.nix", &[50, 100])])));
+        assert!(text(&o, 3).contains("about the entry c"));
+        o.all = Some(Err("error: boom".to_owned()));
+        assert!(!text(&o, 3).contains("about the entry c"));
+    }
+
+    #[test]
+    fn an_entry_says_what_the_set_was_given_and_its_values_can_be_withheld() {
+        let mut o = origin();
+        o.entry = Some(Ok(Some(vec![entry("/f/a.nix", &[50, 100])])));
+        o.entry_values = Some(Ok(vec!["\"HUNTER\"".to_owned()]));
+        let shown = text(&o, 3);
+        assert!(
+            shown.contains("priority: plain (100), under a set given mkForce (50)"),
+            "{shown}"
+        );
+        o.withhold("kept");
+        assert!(o.entry_values.is_none());
+        assert!(!text(&o, 3).contains("HUNTER"));
     }
 
     #[test]
@@ -1074,11 +1100,13 @@ mod tests {
         o.meta = Some(Ok(Some(m)));
         o.description = Some(Ok("Alias of {option}`new.name`.".to_owned()));
         let shown = text(&o, 2);
-        assert!(shown.contains("changes its value (`apply`)"), "{shown}");
         assert!(
-            shown.contains("an alias of new.name: look there"),
+            shown.ends_with("an alias of new.name: look there"),
             "{shown}"
         );
+        o.description = None;
+        let shown = text(&o, 2);
+        assert!(shown.contains("changes its value (`apply`)"), "{shown}");
     }
 
     #[test]

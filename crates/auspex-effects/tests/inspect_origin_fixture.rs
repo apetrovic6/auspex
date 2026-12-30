@@ -114,6 +114,12 @@ in
     { _file = "/first.nix"; rev = [ { v = "1"; } { v = "2"; } ]; }
     { _file = "/second.nix"; new = "6"; grp.inner = "x"; }
     { _file = "/first.nix"; secretEnum = "HUNTER-ENUM"; }
+    { _file = "/first.nix"; forced.k = "plain"; settings.Foo = "plain"; }
+    { _file = "/second.nix"; forced = mkForce { k = "forced"; }; settings = mkForce { Foo = "forced"; grp.x = "y"; }; }
+    { _file = "/second.nix"; defaulted.k = "set"; plain.k = "set"; maybe.k = "set"; }
+    { _file = "/first.nix"; maybe.k = mkDefault "low"; custom.k = "x"; }
+    { _file = "/first.nix"; moduled = { config.k = "plain"; }; }
+    { _file = "/second.nix"; moduled = mkForce { k = "forced"; }; }
     { config._module.args.handed = "handed"; }
     ({ who, ... }: { special = who; })
     ({ handed, ... }: { argued = handed; })
@@ -141,6 +147,28 @@ in
     new = mkOption { type = str; };
     grp.inner = mkOption { type = str; };
     secretEnum = mkOption { type = types.enum [ "HUNTER-ENUM" ]; };
+    forced = mkOption {
+      type = types.submodule { freeformType = types.attrsOf str; };
+    };
+    settings = mkOption {
+      type = types.submodule {
+        freeformType = types.attrsOf types.anything;
+        options.declared = mkOption { type = str; default = "d"; };
+        options.grp.x = mkOption { type = str; };
+      };
+    };
+    moduled = mkOption {
+      type = types.submodule { freeformType = types.attrsOf str; };
+    };
+    defaulted = mkOption {
+      type = types.submodule { freeformType = types.attrsOf str; };
+      default = { k = "dflt"; };
+    };
+    plain = mkOption { type = types.attrsOf str; default = { k = "dflt"; }; };
+    maybe = mkOption { type = types.nullOr (types.attrsOf str); };
+    custom = mkOption {
+      type = types.attrsOf str // { merge = loc: defs: (types.attrsOf str).merge loc defs; };
+    };
     "nl\noverridden: none" = mkOption { type = str; default = "d"; };
   };
 }
@@ -431,6 +459,35 @@ async fn where_values_were_set_with_a_real_nix_repl() {
         );
         assert!(text.contains("that count:\n  /second.nix"), "{text}");
     }
+    // What the whole set was given, and its default, count against an entry.
+    let under = "priority: plain (100), under a set given mkForce (50)";
+    for (path, lost) in [
+        (["forced", "k"], "/first.nix  (plain (100))\n    \"plain\""),
+        (
+            ["settings", "Foo"],
+            "/first.nix  (plain (100))\n    \"plain\"",
+        ),
+    ] {
+        let (_, text) = ask(&path, true).await;
+        assert!(text.contains(under) && text.contains(lost), "{text}");
+    }
+    for name in ["defaulted", "plain"] {
+        let (_, text) = ask(&[name, "k"], true).await;
+        assert!(
+            text.contains("option's default (1500))\n    \"dflt\""),
+            "{text}"
+        );
+        assert!(!text.contains("overridden: none"), "{text}");
+    }
+    let (_, maybe) = ask(&["maybe", "k"], true).await;
+    assert!(maybe.contains("about the entry k"), "{maybe}");
+    assert!(maybe.contains("/first.nix  (mkDefault (1000))"), "{maybe}");
+    // A group a freeform type declares, and a type with a `merge` of its own.
+    for path in [["settings", "grp"], ["custom", "k"], ["moduled", "k"]] {
+        let (_, text) = ask(&path, true).await;
+        assert!(text.contains("priority (of the whole option)"), "{text}");
+        assert!(!text.contains("overridden: none"), "{text}");
+    }
     let (_, bob) = ask(&["users", "bob"], true).await;
     assert!(bob.contains("about the entry bob below it:"), "{bob}");
     // An `apply`: nothing is gone into by name or index, and nothing sure is said below it.
@@ -451,7 +508,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
         "{reversed}"
     );
     let (_, old) = ask(&["old"], true).await;
-    assert!(old.contains("an alias of new: look there"), "{old}");
+    assert!(old.ends_with("an alias of new: look there"), "{old}");
     let (_, group) = ask(&["grp"], true).await;
     assert!(group.contains("a group of options"), "{group}");
     let (_, kind) = ask(&["secretEnum"], false).await;
