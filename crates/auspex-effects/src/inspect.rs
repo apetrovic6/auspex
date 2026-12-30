@@ -24,8 +24,9 @@
 //!
 //! Nothing an answer holds is logged here: not values, not error texts.
 //!
-//! A repl that answers for a comparison of machines ([`What::Compare`]) neither fetches nor
-//! builds (`offline.rs`).
+//! A repl that answers for a comparison ([`What::Compare`], [`What::Source`]) neither fetches
+//! nor builds (`offline.rs`). With [`Job::at`] it is of the flake at that commit of the local
+//! checkout.
 //!
 //! # Error texts
 //!
@@ -41,7 +42,9 @@ use std::ffi::OsString;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::time::Duration;
 
+use auspex_domain::behind::DeployedCommit;
 use auspex_domain::fleet::MachineClass;
+use auspex_domain::inspect::compare::Compared;
 use auspex_domain::inspect::files::What;
 use auspex_domain::inspect::{
     Answer, HIDDEN_ERROR, Loaded, NAMES_SHOWN, Path, STRING_BYTES, Segment, Value, parse_answer,
@@ -56,7 +59,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::nix::FlakeRef;
 use crate::process::{OnExit, PIPE_GRACE, Spawned, command, spawn};
-use crate::{Cancelled, offline};
+use crate::{Cancelled, deployed, offline};
 
 /// The most one request may print on stdout.
 pub const ANSWER_CAP: usize = 1024 * 1024;
@@ -68,6 +71,8 @@ const STDERR_KEPT: usize = 64 * 1024;
 pub struct Params {
     /// The `nix` program.
     pub program: OsString,
+    /// The `git` program, which says whether a deployed commit is in the checkout.
+    pub git: OsString,
     /// The bound on one request, the flake's loading included.
     pub timeout: Duration,
     /// The evaluator's largest heap, MiB.
@@ -85,6 +90,9 @@ pub struct Job {
     pub reveal: bool,
     /// The node's value, or something else about it or about the files.
     pub what: What,
+    /// The deployed commit: with [`What::Compare`] the flake is read as it was there, with
+    /// [`What::Source`] it is only looked for.
+    pub at: Option<DeployedCommit>,
     /// Cancelling it ends the repl.
     pub cancel: CancellationToken,
     pub reply: oneshot::Sender<Result<Answer, Cancelled>>,
@@ -182,7 +190,8 @@ const SOURCE_EXPR: &str = "builtins.toJSON { rev = __auspex_f.sourceInfo.shortRe
                            dirty = __auspex_f.sourceInfo.dirtyShortRev or null; \
                            full = __auspex_f.sourceInfo.rev or null; \
                            hash = __auspex_f.sourceInfo.narHash or null; \
-                           modified = __auspex_f.sourceInfo.lastModified or null; }";
+                           modified = __auspex_f.sourceInfo.lastModified or null; \
+                           out = __auspex_f.sourceInfo.outPath or null; }";
 
 /// What tells one state of the flake from another: the locked revision, or for a dirty tree the
 /// hash of its files (failing that, when it was last modified).
@@ -194,6 +203,16 @@ fn fingerprint(json: &[u8]) -> Option<String> {
             .filter(|v| !v.is_null())
             .map(|v| format!("{k} {v}"))
     })
+}
+
+/// The flake's own source in the store.
+fn source_root(json: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(json).unwrap_or_default();
+    value
+        .get("out")
+        .and_then(serde_json::Value::as_str)
+        .filter(|p| p.starts_with('/') && p.len() > "/nix/store/".len())
+        .map(str::to_owned)
 }
 
 fn shown_source(json: &[u8]) -> String {
@@ -260,6 +279,8 @@ struct Repl {
     stdout: ChildStdout,
     stderr: ChildStderr,
     source: Option<String>,
+    /// Where the flake's own source is.
+    root: Option<String>,
     loaded_as: Loaded,
     /// What this repl was loaded with.
     loaded: (String, String, MachineClass),
@@ -284,7 +305,7 @@ fn line_with(buf: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 impl Repl {
-    fn start(params: &Params, job: &Job, number: u32) -> Result<Self, String> {
+    fn start(params: &Params, job: &Job, flake: &str, number: u32) -> Result<Self, String> {
         let mut cmd = command(&params.program)
             .map_err(|e| format!("cannot run {}: {e}", params.program.to_string_lossy()))?;
         cmd.args([
@@ -304,7 +325,7 @@ impl Repl {
             "GC_MAXIMUM_HEAP_SIZE",
             (u64::from(params.max_memory_mib.max(1)) << 20).to_string(),
         );
-        let no_hg = if job.what == What::Compare {
+        let no_hg = if matches!(job.what, What::Compare | What::Source) {
             cmd.args(offline::ARGS);
             Some(offline::env(&mut cmd).map_err(|e| format!("nix was not started: {e}"))?)
         } else {
@@ -326,11 +347,12 @@ impl Repl {
             stdout,
             stderr,
             source: None,
+            root: None,
             loaded_as: Loaded {
                 repl: number,
                 fingerprint: None,
             },
-            loaded: (job.flake.clone(), job.machine.clone(), job.class),
+            loaded: (flake.to_owned(), job.machine.clone(), job.class),
         })
     }
 
@@ -420,7 +442,7 @@ impl Repl {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<(), Broken> {
-        let flake = FlakeRef::new(&job.flake).map_err(|e| Broken::Failed(e.0))?;
+        let flake = FlakeRef::new(&self.loaded.0).map_err(|e| Broken::Failed(e.0))?;
         let system = format!(
             "__auspex_f.{}.{}",
             job.class.flake_output(),
@@ -442,6 +464,7 @@ impl Repl {
             return Err(Broken::Failed(clean::error_text(&said.err, false)));
         };
         self.source = Some(shown_source(&json));
+        self.root = source_root(&json);
         self.loaded_as.fingerprint = fingerprint(&json);
         Ok(())
     }
@@ -468,6 +491,70 @@ impl Repl {
     }
 }
 
+/// The flake `job` is about: the configured one, or for a deployed side the one at its
+/// commit. The inner error is why the deployed source cannot be read.
+async fn reference(
+    params: &Params,
+    job: &Job,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Result<String, String>, Cancelled> {
+    let Some(commit) = &job.at else {
+        return Ok(Ok(job.flake.clone()));
+    };
+    let flake = match FlakeRef::new(&job.flake) {
+        Ok(flake) => flake,
+        Err(e) => return Ok(Err(e.0)),
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    let found = deployed::find(&params.git, left, &flake, commit, cancel).await?;
+    Ok(found
+        .map(|d| d.reference)
+        .map_err(|why| sanitize_line(&why)))
+}
+
+/// The first and the last step of `D`: with a commit, that it can be read; then which state the
+/// checkout is in. A checkout that does not load has no state, and its own side says why.
+async fn source(
+    repl: &mut Option<Repl>,
+    params: &Params,
+    job: &Job,
+    started: &mut u32,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Answer, Broken> {
+    if let Err(why) = reference(params, job, deadline, cancel)
+        .await
+        .map_err(|Cancelled| Broken::Cancelled)?
+    {
+        return Ok(Answer::failed(why));
+    }
+    *started += 1;
+    let mut new = Repl::start(params, job, &job.flake, *started).map_err(Broken::Failed)?;
+    let loaded = match new.load(job, deadline, cancel).await {
+        Ok(()) => new.loaded_as.clone(),
+        Err(Broken::Failed(_)) => Loaded {
+            repl: *started,
+            fingerprint: None,
+        },
+        Err(cancelled) => {
+            new.child.kill_and_reap().await;
+            return Err(cancelled);
+        }
+    };
+    let source = new.source.clone();
+    // Never asked anything else.
+    new.child.kill_and_reap().await;
+    if let Some(mut old) = repl.take() {
+        old.child.kill_and_reap().await;
+    }
+    Ok(Answer {
+        source,
+        node: Ok(Value::Compared(Box::new(Compared::Looked))),
+        loaded: Some(loaded),
+    })
+}
+
 /// Answers `job` with `repl`, starting one if needed. `Err` when the repl must be ended.
 async fn run(
     repl: &mut Option<Repl>,
@@ -477,7 +564,17 @@ async fn run(
     cancel: &CancellationToken,
 ) -> Result<Answer, Broken> {
     let deadline = Instant::now() + params.timeout;
-    let wanted = (job.flake.clone(), job.machine.clone(), job.class);
+    if job.what == What::Source {
+        return source(repl, params, job, started, deadline, cancel).await;
+    }
+    let flake = match reference(params, job, deadline, cancel)
+        .await
+        .map_err(|Cancelled| Broken::Cancelled)?
+    {
+        Ok(flake) => flake,
+        Err(why) => return Ok(Answer::failed(why)),
+    };
+    let wanted = (flake.clone(), job.machine.clone(), job.class);
     if repl.as_ref().is_some_and(|r| r.loaded != wanted)
         && let Some(mut old) = repl.take()
     {
@@ -485,7 +582,7 @@ async fn run(
     }
     if repl.is_none() {
         *started += 1;
-        let new = repl.insert(Repl::start(params, job, *started).map_err(Broken::Failed)?);
+        let new = repl.insert(Repl::start(params, job, &flake, *started).map_err(Broken::Failed)?);
         new.load(job, deadline, cancel).await?;
     }
     let slot = repl;
@@ -502,6 +599,7 @@ async fn run(
             (files::look(repl, job, deadline, cancel).await?, false)
         }
         What::Compare => (compare::look(repl, job, deadline, cancel).await?, false),
+        What::Source => return Ok(Answer::failed("the evaluator was asked twice")),
     };
     let answer = Answer {
         source: repl.source.clone(),
@@ -553,7 +651,7 @@ pub async fn session(
         };
         // Said of a comparison, what nix wanted and was not given is what the operator needs.
         let answer = answer.map(|mut a| {
-            if job.what == What::Compare
+            if matches!(job.what, What::Compare | What::Source)
                 && let Err(why) = &mut a.node
             {
                 compare::explain(why);
@@ -562,7 +660,9 @@ pub async fn session(
         });
         // A node with a secret-looking name that is not to be shown: none of what was said.
         let answer = answer.map(|mut a| {
-            if a.node.is_err() && !job.reveal && secret_path(&job.path) {
+            // (What `D`'s first look says is auspex's own or about loading, not about the node.)
+            if a.node.is_err() && !job.reveal && job.what != What::Source && secret_path(&job.path)
+            {
                 a.node = Err(HIDDEN_ERROR.to_owned());
             }
             a

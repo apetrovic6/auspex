@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use auspex_core::effects::{InspectAnswer, InspectOp, InspectRequest};
+use auspex_domain::behind::DeployedCommit;
 use auspex_domain::fleet::MachineClass;
 use auspex_domain::inspect::Path;
 use auspex_domain::inspect::files::What;
@@ -50,8 +51,11 @@ impl Shell {
                 class,
                 path,
                 reveal,
+                at,
+                look,
             } => {
-                self.compare(request, (flake, machine, class, path, reveal));
+                let what = if look { What::Source } else { What::Compare };
+                self.compare(request, (flake, machine, class, path, reveal), what, at);
                 return;
             }
             InspectOp::Close => {
@@ -86,6 +90,7 @@ impl Shell {
             path,
             reveal,
             what,
+            at: None,
             cancel: cancel.clone(),
             reply,
         });
@@ -104,6 +109,8 @@ impl Shell {
         self: &Arc<Self>,
         request: Request<InspectRequest>,
         (flake, machine, class, path, reveal): (String, String, MachineClass, Path, bool),
+        what: What,
+        at: Option<DeployedCommit>,
     ) {
         let id = request.operation.id;
         let (jobs, incoming) = unbounded_channel();
@@ -120,7 +127,8 @@ impl Shell {
             class,
             path,
             reveal,
-            what: What::Compare,
+            what,
+            at,
             cancel: cancel.clone(),
             reply,
         });

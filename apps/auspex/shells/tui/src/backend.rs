@@ -1120,6 +1120,7 @@ impl Real {
     ) {
         let params = auspex_effects::inspect::Params {
             program: self.nix.clone(),
+            git: self.git.clone(),
             timeout: self.eval_timeout,
             max_memory_mib: self.max_memory_mib,
         };

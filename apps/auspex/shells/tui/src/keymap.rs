@@ -207,7 +207,7 @@ impl Action {
             Self::Journal => "failed unit's journal (again: next)",
             Self::History => "timeline and generations (q closes)",
             Self::Vars => "vars tab (r there: ask again)",
-            Self::Inspect => "config tree (where, files, compare)",
+            Self::Inspect => "config tree (where, files, compare, D)",
             Self::Act => "toggle act mode (asks first)",
             Self::Update => "update the machine (act; Tab: restarts)",
             Self::UpdateAll => "update all that are pending (act mode)",

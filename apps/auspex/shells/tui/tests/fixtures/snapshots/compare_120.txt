@@ -35,6 +35,6 @@
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
-│↑↓ move  v reveal  r again  x skip  esc back                                                                          │
+│↑↓ move  v reveal  r again  x skip  D deployed  esc back                                                              │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

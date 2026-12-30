@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use auspex_domain::behind::DeployedCommit;
 use auspex_domain::fleet::MachineClass;
 use auspex_domain::inspect::compare::Compared;
 use auspex_domain::inspect::files::{Found, What};
@@ -112,6 +113,7 @@ fn fake(timeout: Duration) -> Option<Fake> {
     let cancel = CancellationToken::new();
     let params = Params {
         program,
+        git: "git".into(),
         timeout,
         max_memory_mib: 256,
     };
@@ -153,6 +155,7 @@ impl Fake {
                 path: vec![Segment::Attr(name.to_owned())],
                 reveal,
                 what: What::Node,
+                at: None,
                 cancel: cancel.clone(),
                 reply,
             })
@@ -193,6 +196,7 @@ impl Fake {
                     .collect(),
                 reveal,
                 what: What::Origin,
+                at: None,
                 cancel: cancel.clone(),
                 reply,
             })
@@ -399,6 +403,7 @@ async fn a_nix_that_cannot_be_run_is_an_error_on_the_node() {
     let (jobs, incoming) = mpsc::unbounded_channel();
     let params = Params {
         program: "/nonexistent/nix".into(),
+        git: "git".into(),
         timeout: PATIENT,
         max_memory_mib: 256,
     };
@@ -411,6 +416,7 @@ async fn a_nix_that_cannot_be_run_is_an_error_on_the_node() {
         path: Vec::new(),
         reveal: true,
         what: What::Node,
+        at: None,
         cancel: CancellationToken::new(),
         reply,
     })
@@ -533,6 +539,7 @@ impl Fake {
                     .collect(),
                 reveal,
                 what,
+                at: None,
                 cancel: cancel.clone(),
                 reply,
             })
@@ -642,6 +649,7 @@ impl Fake {
                 path: vec![Segment::Attr(name.to_owned())],
                 reveal,
                 what: What::Compare,
+                at: None,
                 cancel: cancel.clone(),
                 reply,
             })
@@ -671,6 +679,7 @@ async fn a_comparison_runs_nix_with_no_network_and_no_builds() {
     let text = |text: &str, secret| {
         compared(Compared::Value {
             text: text.to_owned(),
+            rootless: None,
             secret,
         })
     };
@@ -744,5 +753,124 @@ async fn a_comparison_that_hangs_or_is_cancelled_leaves_no_child() {
     cancel.cancel();
     assert_eq!(answer.await.unwrap(), Err(Cancelled));
     assert_eq!(still_alive_within(&pids, PATIENT), [0i32; 0]);
+    f.end().await;
+}
+
+/// A local git repository with one commit, and that commit.
+fn repo() -> (tempfile::TempDir, String) {
+    let dir = tempdir();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=auspex", "-c", "user.email=auspex@invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join("flake.nix"), "{ }").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "f"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    (dir, head)
+}
+
+impl Fake {
+    async fn at(&self, flake: &str, what: What, commit: Option<&str>, path: &str) -> Answer {
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job {
+                flake: flake.to_owned(),
+                machine: "luna".to_owned(),
+                class: MachineClass::Nixos,
+                path: vec![Segment::Attr(path.to_owned())],
+                reveal: false,
+                what,
+                at: commit.map(|c| DeployedCommit::parse(c).expect("a commit")),
+                cancel: CancellationToken::new(),
+                reply,
+            })
+            .unwrap();
+        tokio::time::timeout(PATIENT, answer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_deployed_side_is_the_flake_at_the_commit_and_offline() {
+    if tools(&["git"]).is_none() {
+        return;
+    }
+    let Some(f) = fake(PATIENT) else { return };
+    let (repo, head) = repo();
+    let flake = repo.path().to_str().unwrap();
+
+    // Every refusal comes before nix is started, also for a path that looks secret.
+    let zeros = "0".repeat(40);
+    let dirty = format!("{head}-dirty");
+    for (flake, commit, words) in [
+        (
+            flake,
+            zeros.as_str(),
+            "the deployed commit 00000000 is not in the local fleet checkout",
+        ),
+        (
+            flake,
+            dirty.as_str(),
+            "it was deployed from a tree with uncommitted changes",
+        ),
+        (
+            "github:o/r",
+            head.as_str(),
+            "the fleet is not a local git repository, so the deployed commit cannot be read",
+        ),
+    ] {
+        for what in [What::Source, What::Compare] {
+            let answer = f.at(flake, what, Some(commit), "password").await;
+            let why = answer.node.unwrap_err();
+            // (A comparison of a secret path says nothing of why.)
+            assert!(
+                why == words || why == auspex_domain::inspect::HIDDEN_ERROR,
+                "{why}"
+            );
+        }
+        let why = f
+            .at(flake, What::Source, Some(commit), "password")
+            .await
+            .node;
+        assert_eq!(why, Err(words.to_owned()));
+    }
+    assert!(!f.dir.path().join("pids").exists(), "nix was started");
+
+    // The first look loads the checkout itself and says which state it is in.
+    let look = f.at(flake, What::Source, Some(&head), "one").await;
+    assert_eq!(look.node, compared(Compared::Looked));
+    assert_eq!(
+        look.loaded.unwrap().fingerprint.as_deref(),
+        Some("full \"abcdef\"")
+    );
+    assert!(!f.read("lines").contains("rev="), "{}", f.read("lines"));
+
+    let side = f.at(flake, What::Compare, Some(&head), "one").await;
+    assert!(side.node.is_ok(), "{side:?}");
+    let lines = f.read("lines");
+    assert!(
+        lines.contains(&format!("?shallow=1&rev={head}\"")),
+        "{lines}"
+    );
+    assert!(
+        f.read("env")
+            .lines()
+            .all(|l| l == "http://127.0.0.1:1 file"),
+        "{}",
+        f.read("env")
+    );
     f.end().await;
 }

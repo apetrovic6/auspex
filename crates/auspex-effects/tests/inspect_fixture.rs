@@ -86,6 +86,7 @@ async fn the_fixture_with_a_real_nix_repl() {
     let (jobs, incoming) = mpsc::unbounded_channel();
     let params = Params {
         program: nix,
+        git: "git".into(),
         timeout: Duration::from_secs(600),
         max_memory_mib: 2048,
     };
@@ -103,6 +104,7 @@ async fn the_fixture_with_a_real_nix_repl() {
                 .collect(),
             reveal,
             what: What::Node,
+            at: None,
             cancel: CancellationToken::new(),
             reply,
         })

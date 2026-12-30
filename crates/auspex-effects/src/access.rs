@@ -18,7 +18,8 @@ use auspex_domain::text::sanitize_line;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::{GitFailure, GitParams, git_offline};
+use crate::cache::GitParams;
+use crate::deployed::{self, Deployed};
 use crate::inspect::clean;
 use crate::nix::{FlakeRef, STDERR_CAP};
 use crate::preflight::tree_state;
@@ -98,13 +99,6 @@ fn left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-/// The flake as it was at `commit`.
-fn at_commit(flake: &FlakeRef, commit: &DeployedCommit) -> String {
-    let reference = flake.shallow_safe();
-    let joiner = if reference.contains('?') { '&' } else { '?' };
-    format!("{reference}{joiner}rev={}", commit.id())
-}
-
 /// `HEAD`'s commit when no tracked file has changes: then the worktree, which the pending side
 /// is evaluated from, is that commit. Judged by the same look as the update dialog's
 /// ([`tree_state`]), so the two cannot disagree about what counts as a change.
@@ -138,35 +132,16 @@ pub async fn access(
     if machine.contains(['"', '\\', '$']) || machine.chars().any(char::is_control) {
         return Ok(Err("the machine's name cannot be named to nix".to_owned()));
     }
-    if commit.dirty() {
-        return Ok(Err(
-            "it was deployed from a tree with uncommitted changes".to_owned()
-        ));
-    }
-    let (true, Some(dir)) = (flake.is_git(), flake.local_dir()) else {
-        return Ok(Err(
-            "the fleet is not a local git repository, so the deployed commit cannot be read"
-                .to_owned(),
-        ));
+    let found = deployed::find(params.git, left(deadline), flake, commit, cancel).await?;
+    let Deployed { reference, dir } = match found {
+        Ok(found) => found,
+        Err(why) => return Ok(Err(clip(&why))),
     };
     let mut git = GitParams::new();
     git.program = params.git;
     git.timeout = left(deadline);
-    let object = format!("{}^{{commit}}", commit.id());
-    let args = ["rev-parse", "--verify", "--quiet", &object];
-    match git_offline(&git, &dir, &args, 4096, cancel).await? {
-        Ok(out) if out.strip_suffix(b"\n") == Some(commit.id().as_bytes()) => {}
-        Ok(_) | Err(GitFailure::Exited { code: Some(1), .. }) => {
-            return Ok(Err(format!(
-                "the deployed commit {} is not in the local fleet checkout",
-                commit.id().get(..8).unwrap_or_default()
-            )));
-        }
-        Err(e) => return Ok(Err(clip(&e.into_message()))),
-    }
-    git.timeout = left(deadline);
     let before = clean_head(&git, &dir, cancel).await?.ok().flatten();
-    let old = installable(&at_commit(flake, commit), machine);
+    let old = installable(&reference, machine);
     let new = installable(flake.as_str(), machine);
     let old = match side(params, "deployed", &old, deadline, cancel).await? {
         Ok(c) => c,

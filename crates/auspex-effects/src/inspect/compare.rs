@@ -189,6 +189,13 @@ async fn settled(
     })
 }
 
+/// The text with the flake's own source taken out, when it names it. The mark is a control
+/// character, which the JSON text never holds raw.
+fn rootless(text: &str, root: Option<&str>) -> Option<String> {
+    let root = root?;
+    text.contains(root).then(|| text.replace(root, "\u{1}"))
+}
+
 /// Answers for one machine.
 pub(super) async fn look(
     repl: &mut Repl,
@@ -207,7 +214,11 @@ pub(super) async fn look(
                         "it holds a number that cannot be written (infinity or NaN)".to_owned(),
                     ));
                 }
-                Ok(Ok(text)) if text.len() <= TEXT_CAP => Compared::Value { text, secret },
+                Ok(Ok(text)) if text.len() <= TEXT_CAP => Compared::Value {
+                    rootless: rootless(&text, repl.root.as_deref()),
+                    text,
+                    secret,
+                },
                 Ok(Ok(_)) => return Ok(Err("it is too large to compare".to_owned())),
                 Ok(Err(_)) => return Ok(Err("it holds text that is not UTF-8".to_owned())),
                 Err(why) => return Ok(Err(why)),

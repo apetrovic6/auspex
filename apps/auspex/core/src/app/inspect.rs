@@ -7,13 +7,14 @@
 //! `J`, `H` and `v`: at most one is open, and what drops one (a refresh, another machine, an
 //! update of its machine ending, quit) drops it.
 
+use auspex_domain::fleet::MachineClass;
 use auspex_domain::inspect::compare::Compare;
 use auspex_domain::inspect::files::What;
 use auspex_domain::inspect::{Answer, Tree};
 use crux_core::Command;
 use crux_core::render::render;
 
-use super::{Event, Model};
+use super::{Event, Model, access};
 use crate::effects::{CancelRequest, Effect, InspectOp, InspectRequest, RequestId};
 use crate::view::InspectorView;
 
@@ -51,6 +52,9 @@ pub enum InspectEvent {
     /// `c`: the option under the cursor across the machines of the list, this one the
     /// reference. While that is shown the moves, `r`, `v`, `x` and Back are its own.
     Compare,
+    /// `D` in the comparison: the machine under the cursor as deployed beside the checkout, and
+    /// again to go back.
+    Deployed,
     /// `/`: the text to filter names by.
     Filter(String),
     /// Stops waiting for the node being evaluated.
@@ -77,8 +81,21 @@ pub(super) struct Open {
     pending: Option<RequestId>,
     /// The comparison, over the rest of the view while it is open.
     compare: Option<Box<Compare>>,
-    /// Its request out. The tree asks nothing while it is open.
+    /// `D`, over the comparison while it is open.
+    deployed: Option<Box<Compare>>,
+    /// The request out of whichever of the two is on top. The tree asks nothing while it is open.
     comparing: Option<RequestId>,
+}
+
+impl Open {
+    /// The comparison on screen.
+    fn shown(&self) -> Option<&Compare> {
+        self.deployed.as_deref().or(self.compare.as_deref())
+    }
+
+    fn shown_mut(&mut self) -> Option<&mut Compare> {
+        self.deployed.as_deref_mut().or(self.compare.as_deref_mut())
+    }
 }
 
 /// Closes the view when it shows `machine`, which is about to be probed again.
@@ -119,7 +136,7 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
         {
             if let Some(open) = model.inspect.as_mut() {
                 open.comparing = None;
-                if let Some(compare) = &mut open.compare {
+                if let Some(compare) = open.shown_mut() {
                     compare.answered(answer.node, answer.loaded.as_ref());
                 }
             }
@@ -135,10 +152,16 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
             }
             open.tree.receive(answer);
         }
+        InspectEvent::Deployed => deployed(model),
+        InspectEvent::Back if model.inspect.as_ref().is_some_and(|o| o.deployed.is_some()) => {
+            deployed(model);
+        }
         other if model.inspect.as_ref().is_some_and(|o| o.compare.is_some()) => {
-            if let Some(open) = &mut model.inspect
-                && let Some(compare) = &mut open.compare
-            {
+            if let Some(open) = &mut model.inspect {
+                let close = other == InspectEvent::Back;
+                let Some(compare) = open.shown_mut() else {
+                    return Command::done();
+                };
                 match other {
                     InspectEvent::Move(by) => compare.move_by(by),
                     InspectEvent::First => compare.move_by(isize::MIN),
@@ -146,8 +169,10 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
                     InspectEvent::Again => compare.again(),
                     InspectEvent::Reveal => compare.toggle_reveal(),
                     InspectEvent::GiveUp => compare.skip(),
-                    InspectEvent::Back => open.compare = None,
                     _ => {}
+                }
+                if close {
+                    open.compare = None;
                 }
             }
         }
@@ -177,6 +202,7 @@ pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, E
                     InspectEvent::Open
                     | InspectEvent::Close
                     | InspectEvent::Compare
+                    | InspectEvent::Deployed
                     | InspectEvent::Answered { .. } => {}
                 }
             }
@@ -215,6 +241,7 @@ fn open(model: &mut Model) -> Vec<Command<Effect, Event>> {
         tree: Tree::new("config"),
         pending: None,
         compare: None,
+        deployed: None,
         comparing: None,
     });
     commands
@@ -240,12 +267,38 @@ fn compare(model: &mut Model) {
     open.compare = Some(Box::new(Compare::new(path, machines)));
 }
 
+/// `D`: from the comparison to the machine under its cursor, deployed against pending, and back.
+/// What was being asked for the view left is cancelled ([`left`]), and asked again on return.
+fn deployed(model: &mut Model) {
+    let Some(open) = model.inspect.as_mut() else {
+        return;
+    };
+    if open.deployed.take().is_none() {
+        let Some(compare) = &mut open.compare else {
+            return;
+        };
+        let Some((machine, class)) = compare.cursor_machine() else {
+            return;
+        };
+        let (machine, path) = (machine.to_owned(), compare.path().clone());
+        compare.pause();
+        let commit = match model.rows.iter().find(|r| r.machine.name == machine) {
+            _ if class == MachineClass::Darwin => {
+                Err("nix-darwin machines are not supported".to_owned())
+            }
+            Some(row) => access::deployed_commit(row.probe.as_ref()),
+            None => Err("the machine is not in the inventory".to_owned()),
+        };
+        open.deployed = Some(Box::new(Compare::deployed(path, machine, class, commit)));
+    }
+}
+
 /// The comparison's request for an answer it no longer waits for is cancelled.
 fn left(model: &mut Model) -> Option<Command<Effect, Event>> {
     let open = model
         .inspect
         .as_mut()
-        .filter(|o| !o.compare.as_ref().is_some_and(|c| c.busy()))?;
+        .filter(|o| !o.shown().is_some_and(Compare::busy))?;
     let id = open.comparing.take()?;
     Some(Command::notify_shell(CancelRequest { id }).into())
 }
@@ -253,7 +306,7 @@ fn left(model: &mut Model) -> Option<Command<Effect, Event>> {
 /// Asks for the next node the tree wants, when none is out.
 fn ask(model: &mut Model) -> Option<Command<Effect, Event>> {
     let open = model.inspect.as_mut()?;
-    if let Some(compare) = &mut open.compare {
+    if let Some(compare) = open.shown_mut() {
         let asked = compare.next_request()?;
         let id = RequestId(model.next_id);
         model.next_id += 1;
@@ -267,6 +320,8 @@ fn ask(model: &mut Model) -> Option<Command<Effect, Event>> {
                 class: asked.class,
                 path: asked.path,
                 reveal: asked.reveal,
+                at: asked.at,
+                look: asked.look,
             },
         };
         return Some(
@@ -355,7 +410,7 @@ pub(super) fn view(model: &Model) -> Option<InspectorView> {
         tree: open.tree.rows(),
         panel: open.tree.panel(),
         files: open.tree.files(),
-        compare: open.compare.as_ref().map(|c| c.view()),
+        compare: open.shown().map(Compare::view),
         selected: open.tree.selected(),
         filter: open.tree.filter().to_owned(),
         evaluating: open.tree.evaluating(),

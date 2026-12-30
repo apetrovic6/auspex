@@ -293,8 +293,14 @@ fn mark(file: &str, path: &[Segment]) -> Marked {
 }
 
 /// What a demo machine has at a path, for `c`: most have what the first has, `luna` another
-/// value, `io` has no such option and `mars` cannot be evaluated.
-fn compared(machine: &str, path: &[Segment], reveal: bool) -> Result<Compared, String> {
+/// value, `io` has no such option and `mars` cannot be evaluated. A deployed side (`D`) has
+/// booleans that were off.
+fn compared(
+    machine: &str,
+    path: &[Segment],
+    reveal: bool,
+    deployed: bool,
+) -> Result<Compared, String> {
     match machine {
         "io" => return Ok(Compared::NoOption),
         "mars" => return Err("error: the demo's machine cannot be evaluated".to_owned()),
@@ -318,7 +324,7 @@ fn compared(machine: &str, path: &[Segment], reveal: bool) -> Result<Compared, S
             format!(r#"{{"l":[{}]}}"#, items.join(","))
         }
         Value::Str { text, .. } => serde_json::Value::String(text).to_string(),
-        Value::Scalar(s) if machine == "luna" && s == "true" => "false".to_owned(),
+        Value::Scalar(s) if (deployed || machine == "luna") && s == "true" => "false".to_owned(),
         Value::Scalar(s) => s,
         Value::Path(p) => format!(r#"{{"p":{}}}"#, serde_json::Value::String(p)),
         Value::Derivation(name) => {
@@ -326,7 +332,11 @@ fn compared(machine: &str, path: &[Segment], reveal: bool) -> Result<Compared, S
         }
         _ => return Err("error: it is a function".to_owned()),
     };
-    Ok(Compared::Value { text, secret })
+    Ok(Compared::Value {
+        text,
+        rootless: None,
+        secret,
+    })
 }
 
 async fn after(wait: Duration, cancel: &CancellationToken) -> Result<(), Cancelled> {
@@ -359,10 +369,12 @@ pub async fn session(mut jobs: UnboundedReceiver<Job>, cancel: CancellationToken
                 What::Files => Ok(Value::Files(Box::new(files(&job.machine)))),
                 What::FileRows(file) => Ok(Value::FileRows(Box::new(file_rows(file)))),
                 What::FileRow(file) => Ok(Value::Marked(Box::new(mark(file, &job.path)))),
-                What::Compare => compared(&job.machine, &job.path, job.reveal)
+                // The deployed side of `D` is told apart by the other demo values.
+                What::Compare => compared(&job.machine, &job.path, job.reveal, job.at.is_some())
                     .map(|c| Value::Compared(Box::new(c))),
+                What::Source => Ok(Value::Compared(Box::new(Compared::Looked))),
             },
-            loaded: (job.what == What::Compare).then(|| Loaded {
+            loaded: matches!(job.what, What::Compare | What::Source).then(|| Loaded {
                 repl: 1,
                 fingerprint: Some("demo".to_owned()),
             }),

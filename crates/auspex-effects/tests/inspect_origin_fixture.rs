@@ -346,6 +346,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
     let (jobs, incoming) = mpsc::unbounded_channel();
     let params = Params {
         program: nix.clone(),
+        git: "git".into(),
         timeout: Duration::from_secs(600),
         max_memory_mib: 2048,
     };
@@ -368,6 +369,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
             path,
             reveal,
             what: What::Origin,
+            at: None,
             cancel: CancellationToken::new(),
             reply,
         })
@@ -577,6 +579,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
             path: path.iter().cloned().map(Segment::Attr).collect(),
             reveal: false,
             what,
+            at: None,
             cancel: CancellationToken::new(),
             reply,
         })
@@ -703,6 +706,7 @@ async fn where_values_were_set_with_a_real_nix_repl() {
                 path: Vec::new(),
                 reveal: false,
                 what,
+                at: None,
                 cancel: CancellationToken::new(),
                 reply,
             })

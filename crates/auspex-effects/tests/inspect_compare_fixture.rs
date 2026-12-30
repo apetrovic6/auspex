@@ -247,6 +247,7 @@ async fn two_machines_compared_with_a_real_nix_repl() {
     let (jobs, incoming) = mpsc::unbounded_channel();
     let params = Params {
         program: wrapped.into_os_string(),
+        git: "git".into(),
         timeout: Duration::from_secs(600),
         max_memory_mib: 2048,
     };
@@ -264,6 +265,7 @@ async fn two_machines_compared_with_a_real_nix_repl() {
                 .collect(),
             reveal,
             what: What::Compare,
+            at: None,
             cancel: CancellationToken::new(),
             reply,
         })
@@ -357,6 +359,7 @@ async fn two_machines_compared_with_a_real_nix_repl() {
         shown,
         Ok(Compared::Value {
             text: "\"HUNTER-pw\"".to_owned(),
+            rootless: None,
             secret: true
         })
     );
@@ -390,6 +393,7 @@ async fn two_machines_compared_with_a_real_nix_repl() {
         path: Vec::new(),
         reveal: false,
         what: What::Compare,
+        at: None,
         cancel: CancellationToken::new(),
         reply,
     })

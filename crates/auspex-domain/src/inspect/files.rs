@@ -46,6 +46,8 @@ pub enum What {
     FileRow(String),
     /// The whole value at the path, to set beside other machines'.
     Compare,
+    /// Only which state the flake is in, for `D`.
+    Source,
 }
 
 /// One collected module.
@@ -752,7 +754,7 @@ impl ByFile {
                     Err(why) => Load::Failed(why),
                 });
             }
-            What::Node | What::Origin | What::Compare => {}
+            What::Node | What::Origin | What::Compare | What::Source => {}
         }
     }
 
@@ -778,7 +780,7 @@ impl ByFile {
                     }
                 }
             }
-            What::Node | What::Origin | What::Compare => {}
+            What::Node | What::Origin | What::Compare | What::Source => {}
         }
     }
 
@@ -1026,7 +1028,7 @@ impl ByFile {
                 "whether {} counts",
                 super::show_path("", path).trim_start_matches('.')
             )),
-            What::Node | What::Origin | What::Compare => None,
+            What::Node | What::Origin | What::Compare | What::Source => None,
         }
     }
 }

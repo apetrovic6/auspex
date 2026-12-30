@@ -1119,7 +1119,7 @@ another machine, the end of an update of its machine or quitting closes it. `J` 
 | `v` | show a hidden value, or hide it again |
 | `p` | where the value was set (see below) |
 | `f` | what each file sets (see below) |
-| `c` | the option across machines (see below) |
+| `c` | the option across machines (see below); `D` there: deployed against pending |
 | Esc, `q` | leave (`Ctrl-C` quits auspex) |
 
 Opening a node evaluates its children one at a time; nothing below them is touched until you open it.
@@ -1225,6 +1225,30 @@ verdict becomes `not known`. `x` leaves the machine being evaluated, `r` runs ag
 and ends the evaluator. `c` on a group of options says to open one. Nothing is compared unless you
 press `c`: not from `--json` and not from a refresh. It only reads, so it takes no lock and ignores
 freezes and act mode.
+
+**Deployed against pending: `D`.** In the comparison, `D` shows the option for the machine under
+the cursor (the inspected one unless you moved) twice: `deployed`, the flake at the commit the
+machine runs, as the reference, and `pending`, the checkout as it is now, uncommitted changes to
+tracked files included. The title names the commit; it is read when `D` is pressed, so a deploy
+during the run cannot mix two. `D`, Esc, `q`, left or `h` go back to the machines, whose run goes on.
+
+The verdicts are those of the comparison, with these additions:
+
+- A machine that was not observed, records no revision or one that is no commit id, was deployed
+  from a tree with uncommitted changes, runs nix-darwin, or whose commit is not in the local fleet
+  checkout (auspex does not fetch it; a shallow clone lacks the older ones) shows `cannot compare`
+  and the reason. So does a fleet that is not a local git repository. It is never "no change", and
+  nothing is guessed from the closure.
+- Each side has its own copy of the fleet in the store, and its own lock file. A value that names
+  its own copy (`toString ./file`) is compared with that path replaced: if the two are then alike
+  it is `not known: same place in the source, maybe other content`.
+- If one side fails, its row says why, the other keeps its value, and there is no verdict.
+- The checkout is looked at before the two sides and after them; if it changed in between, both
+  rows are `not known`. A pending value has no verdict until that second look.
+- `v` does not carry over from the machines to `D`, nor back.
+
+It asks `nix` four times, one after the other (the checkout, the two sides, the checkout again),
+under the comparison's rules: no fetching, no building, no `hg`.
 
 **Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
 token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,
