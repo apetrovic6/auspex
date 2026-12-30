@@ -139,6 +139,7 @@ fn is_position(line: &str) -> bool {
                     && (p.starts_with("/nix/store/")
                         || [
                             "«git+",
+                            "«hg+",
                             "«github:",
                             "«gitlab:",
                             "«sourcehut:",
@@ -315,10 +316,10 @@ mod tests {
     #[test]
     fn a_line_shaped_like_a_position_is_not_one() {
         let said = "error: boom\n       at /HUNTER:1:1:\n       at «HUNTER»:1:1:\n       \
-                    at /nix/store/abc-source/a.nix:2:3:\n       at «git+file:///f»/b.nix:4:5:";
+                    at /nix/store/abc-source/a.nix:2:3:\n       at «git+file:///f»/b.nix:4:5:\n       at «hg+file:///h»/c.nix:1:1:";
         assert_eq!(
             error_text(said.as_bytes(), false),
-            "error: boom\nat /nix/store/abc-source/a.nix:2:3:\nat «git+file:///f»/b.nix:4:5:"
+            "error: boom\nat /nix/store/abc-source/a.nix:2:3:\nat «git+file:///f»/b.nix:4:5:\nat «hg+file:///h»/c.nix:1:1:"
         );
     }
 

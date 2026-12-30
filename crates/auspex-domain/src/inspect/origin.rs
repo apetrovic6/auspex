@@ -469,6 +469,11 @@ impl Origin {
             }
             None => return out.0,
         };
+        // Nix walked further than the node is deep: nothing said of it can be trusted.
+        if meta.used > path.len() {
+            out.error(0, "the option could not be found", &not_understood());
+            return out.0;
+        }
         let name: Vec<String> = meta.loc.iter().map(|n| shown_name(n)).collect();
         out.add(Tone::Head, 0, &name.join("."));
         let below = path.get(meta.used..).unwrap_or_default();
@@ -812,6 +817,17 @@ mod tests {
             }],
             ..Meta::default()
         }
+    }
+
+    #[test]
+    fn a_walk_deeper_than_the_node_is_not_understood() {
+        let found = Origin {
+            meta: Some(Ok(Some(meta()))),
+            ..Origin::default()
+        };
+        let lines = found.lines(&[Segment::Attr("a".to_owned())]);
+        assert!(lines.iter().any(|l| l.text.contains("not understood")));
+        assert!(!lines.iter().any(|l| l.text.starts_with("type:")));
     }
 
     fn definition(file: &str, priority: i64) -> Definition {

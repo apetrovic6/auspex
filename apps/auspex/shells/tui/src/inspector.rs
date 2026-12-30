@@ -462,6 +462,9 @@ fn title(view: &InspectorView, width: usize) -> String {
     }
 }
 
+/// Keys of this rank or more are not dropped from a narrow footer.
+const KEPT: u8 = 5;
+
 /// The keys, as many as fit: `v` and `esc` are kept longest.
 fn footer(filter: &str, width: usize) -> String {
     // Each with when it is dropped: the lowest first.
@@ -485,7 +488,7 @@ fn footer(filter: &str, width: usize) -> String {
         if text.width() <= width {
             return text;
         }
-        let Some(lowest) = keys.iter().map(|(_, p)| *p).min().filter(|p| *p < 5) else {
+        let Some(lowest) = keys.iter().map(|(_, p)| *p).min().filter(|p| *p < KEPT) else {
             if filtered.is_empty() {
                 return cut(&text, width);
             }

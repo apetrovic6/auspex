@@ -562,7 +562,9 @@ impl Tree {
     fn reload(&mut self) {
         self.current = None;
         self.asking_panel = false;
+        // Another flake may have another secret there: `v` is asked for again.
         if let Some(panel) = &mut self.panel {
+            panel.revealed = false;
             panel.state = PanelState::Wanted;
         }
         self.queue.clear();
@@ -778,7 +780,13 @@ impl Tree {
                 vec![line(origin::Tone::Dim, "finding where it was set…")]
             }
             PanelState::Done(found) => found.lines(&panel.path),
-            PanelState::Failed(why) => why.lines().map(|l| line(origin::Tone::Error, l)).collect(),
+            PanelState::Failed(why) => why
+                .lines()
+                .map(|l| PanelLine {
+                    tone: origin::Tone::Error,
+                    text: keep_indent(l),
+                })
+                .collect(),
             PanelState::GivenUp => {
                 vec![line(origin::Tone::Dim, "given up (r tries again)")]
             }
@@ -1325,6 +1333,65 @@ mod tests {
         let shown = |name: &str| show_path("c", &[Segment::Attr(name.to_owned())]);
         assert_ne!(shown("a\nb"), shown("a\\nb"));
         assert_eq!(shown("a\\nb"), r#"c."a\\nb""#);
+    }
+
+    #[test]
+    fn a_reload_hides_a_revealed_secret_again() {
+        let answer = |repl, fingerprint: &str, node| Answer {
+            source: None,
+            node: Ok(node),
+            loaded: Some(Loaded {
+                repl,
+                fingerprint: Some(fingerprint.to_owned()),
+            }),
+        };
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.receive(answer(1, "a", set_of(&["password"])));
+        tree.next_request();
+        tree.receive(answer(1, "a", Value::Withheld));
+        tree.move_by(1);
+        tree.open_panel();
+        tree.panel_reveal();
+        assert!(tree.next_request().is_some_and(|(_, reveal)| reveal));
+        tree.receive(answer(2, "b", found("new")));
+        // The root comes back first.
+        let asked: Vec<bool> = std::iter::from_fn(|| {
+            let (path, reveal) = tree.next_request()?;
+            tree.receive(answer(2, "b", set_of(&["password"])));
+            Some((path, reveal))
+        })
+        .take(2)
+        .filter(|(path, _)| !path.is_empty())
+        .map(|(_, reveal)| reveal)
+        .collect();
+        assert_eq!(asked, [false]);
+    }
+
+    fn set_of(names: &[&str]) -> Value {
+        Value::Set {
+            total: names.len(),
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_panels_error_keeps_its_indentation() {
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.answered(Ok(set_of(&["a"])));
+        tree.move_by(1);
+        tree.open_panel();
+        tree.next_request();
+        tree.answered(Err("error: boom\n  at /nix/store/x:1:1:".to_owned()));
+        let lines: Vec<String> = tree
+            .panel()
+            .map(|p| p.lines)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(lines, ["error: boom", "  at /nix/store/x:1:1:"]);
     }
 
     #[test]
