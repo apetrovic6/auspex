@@ -312,7 +312,7 @@ fn compared(machine: &str, path: &[Segment], reveal: bool) -> Result<Compared, S
     };
     let text = match node(owner, path, reveal)? {
         Value::Set { .. } if path.len() < 3 => return Ok(Compared::Group),
-        Value::Set { .. } => r#"{"s":{}}"#.to_owned(),
+        Value::Set { .. } => r#"{"s":[]}"#.to_owned(),
         Value::List { total } => {
             let items: Vec<String> = (0..total.min(8)).map(|i| i.to_string()).collect();
             format!(r#"{{"l":[{}]}}"#, items.join(","))

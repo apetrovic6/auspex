@@ -61,6 +61,8 @@ hyper-rustls.workspace = true
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots.workspace = true
 url.workspace = true
+# The directory of the `hg` that does nothing (`offline`): private, and gone when dropped.
+tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"

@@ -254,6 +254,8 @@ enum Broken {
 
 struct Repl {
     child: Spawned,
+    /// For a comparison's: after `child`, so that nix is gone before it.
+    _no_hg: Option<offline::NoHg>,
     stdin: ChildStdin,
     stdout: ChildStdout,
     stderr: ChildStderr,
@@ -302,10 +304,12 @@ impl Repl {
             "GC_MAXIMUM_HEAP_SIZE",
             (u64::from(params.max_memory_mib.max(1)) << 20).to_string(),
         );
-        if job.what == What::Compare {
+        let no_hg = if job.what == What::Compare {
             cmd.args(offline::ARGS);
-            offline::env(&mut cmd);
-        }
+            Some(offline::env(&mut cmd).map_err(|e| format!("nix was not started: {e}"))?)
+        } else {
+            None
+        };
         let mut child = spawn(cmd, true, OnExit::KillGroup, None)
             .map_err(|e| format!("cannot start nix repl: {e}"))?;
         let (Some(stdin), Some(stdout), Some(stderr)) = (
@@ -317,6 +321,7 @@ impl Repl {
         };
         Ok(Self {
             child,
+            _no_hg: no_hg,
             stdin,
             stdout,
             stderr,
@@ -430,16 +435,11 @@ impl Repl {
             files::DEFINITIONS,
             compare::DEFINITIONS
         );
-        let loading = self.ask(&lines, deadline, cancel).await?;
+        // Definitions are lazy in the repl: why a flake does not load is said by what needs it.
+        self.ask(&lines, deadline, cancel).await?;
         let said = self.ask(SOURCE_EXPR, deadline, cancel).await?;
         let Some(json) = said.out.as_deref().and_then(unquote) else {
-            // Why the flake did not load was said of the first lines; this one only misses it.
-            let why = if String::from_utf8_lossy(&loading.err).contains("error:") {
-                &loading.err
-            } else {
-                &said.err
-            };
-            return Err(Broken::Failed(clean::error_text(why, false)));
+            return Err(Broken::Failed(clean::error_text(&said.err, false)));
         };
         self.source = Some(shown_source(&json));
         self.loaded_as.fingerprint = fingerprint(&json);

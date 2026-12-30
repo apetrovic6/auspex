@@ -6,8 +6,10 @@
 //! values. A value behind a secret-looking name is not asked for, and nothing is said of
 //! whether it matches, until the operator asks with `v`.
 //!
-//! The canonical form is JSON: a set is `{"s": {..}}`, a list `{"l": [..]}`, a derivation
-//! `{"d": outPath}`, a path `{"p": text}`, and a string, number, bool or null is itself.
+//! The canonical form is JSON: a set is `{"s": [[name, value], ..]}` with the names in order, a
+//! list `{"l": [..]}`, a derivation `{"d": outPath}`, a path `{"p": text}`, and a string,
+//! number, bool or null is itself. No name of the configuration is a key of an object: nix
+//! writes a set with an `outPath` or a `__toString` as that alone.
 
 use std::fmt;
 
@@ -69,6 +71,8 @@ struct Machine {
     name: String,
     class: MachineClass,
     state: State,
+    /// Whether that was found with `v` on.
+    with_v: bool,
 }
 
 /// What a row says.
@@ -191,6 +195,7 @@ impl Compare {
                     name,
                     class,
                     state: State::Waiting,
+                    with_v: false,
                 })
                 .collect(),
             cursor: 0,
@@ -236,14 +241,17 @@ impl Compare {
             }
         }
         let kept_back = secret_path(&self.path) && !self.reveal;
+        self.machines[at].with_v = self.reveal;
         self.machines[at].state = match result {
             Ok(Value::Compared(found)) => match *found {
                 // Never kept when it was not asked for.
                 Compared::Value { secret, .. } if (secret || kept_back) && !self.reveal => {
                     State::Done(Compared::Hidden)
                 }
+                // A group where the reference has one is nothing to compare: the run stops.
+                // Elsewhere it is that machine's own affair.
                 Compared::Group => {
-                    self.group = true;
+                    self.group |= at == 0;
                     State::Done(Compared::Group)
                 }
                 found => State::Done(found),
@@ -270,6 +278,7 @@ impl Compare {
     pub fn skip(&mut self) {
         if let Some(at) = self.current.take() {
             self.machines[at].state = State::Failed("skipped".to_owned());
+            self.machines[at].with_v = false;
         }
     }
 
@@ -315,17 +324,13 @@ impl Compare {
         self.current = None;
         if self.reveal {
             self.reveal = false;
-            let any_secret = secret_path(&self.path)
-                || self
-                    .machines
-                    .iter()
-                    .any(|m| matches!(m.state, State::Done(Compared::Value { secret: true, .. })));
             for m in &mut self.machines {
                 match &m.state {
                     State::Done(Compared::Value { secret: true, .. }) => {
                         m.state = State::Done(Compared::Hidden);
                     }
-                    State::Failed(_) if any_secret => {
+                    // Any error that came with `v` may quote what `v` asked for.
+                    State::Failed(_) if m.with_v => {
                         m.state = State::Failed(HIDDEN_ERROR.to_owned());
                     }
                     _ => {}
@@ -370,27 +375,22 @@ impl Compare {
             Compared::NotSet => Verdict::NotSet,
             Compared::NoOption => Verdict::NoOption,
             Compared::NotThere => Verdict::NotThere,
-            Compared::Group => Verdict::NotKnown,
-            Compared::Value { .. } if at == 0 => Verdict::Reference,
-            Compared::Value { text, .. } => {
-                if self.current == Some(0) {
-                    return (Verdict::Waiting, None);
-                }
-                match &self.machines[0].state {
-                    State::Done(Compared::Value { text: first, .. }) if first == text => {
-                        Verdict::Equal
-                    }
-                    State::Done(Compared::Value { .. } | Compared::NotSet) => Verdict::Differs,
-                    State::Done(Compared::Hidden) => Verdict::Hidden,
-                    State::Done(Compared::NoOption | Compared::NotThere) => {
-                        return (Verdict::NotKnown, Some("the reference has no such option"));
-                    }
-                    State::Done(Compared::Group) | State::Failed(_) => {
-                        return (Verdict::NotKnown, Some("the reference is not known"));
-                    }
-                    State::Waiting => Verdict::Waiting,
-                }
+            Compared::Group => {
+                return (Verdict::NotKnown, Some("a group of options here"));
             }
+            Compared::Value { .. } if at == 0 => Verdict::Reference,
+            Compared::Value { text, .. } => match &self.machines[0].state {
+                State::Done(Compared::Value { text: first, .. }) if first == text => Verdict::Equal,
+                State::Done(Compared::Value { .. } | Compared::NotSet) => Verdict::Differs,
+                State::Done(Compared::Hidden) => Verdict::Hidden,
+                State::Done(Compared::NoOption | Compared::NotThere) => {
+                    return (Verdict::NotKnown, Some("the reference has no such option"));
+                }
+                State::Done(Compared::Group) | State::Failed(_) => {
+                    return (Verdict::NotKnown, Some("the reference is not known"));
+                }
+                State::Waiting => Verdict::Waiting,
+            },
         };
         (verdict, None)
     }
@@ -492,8 +492,12 @@ fn leaf(v: &Json) -> Option<String> {
 }
 
 fn inner(v: &Json) -> (Vec<(Option<String>, &Json)>, &'static str, &'static str) {
-    if let Some(set) = v.get("s").and_then(Json::as_object) {
-        let items = set.iter().map(|(k, v)| (Some(shown_name(k)), v)).collect();
+    if let Some(set) = v.get("s").and_then(Json::as_array) {
+        let items = set
+            .iter()
+            .filter_map(|pair| Some((shown_name(pair.get(0)?.as_str()?), pair.get(1)?)))
+            .map(|(name, value)| (Some(name), value))
+            .collect();
         return (items, "{", "}");
     }
     let items = v
@@ -561,7 +565,10 @@ fn pretty(v: &Json, depth: usize, head: &str, out: &mut Vec<String>) {
         for line in s.lines().take(DETAIL_LINES) {
             out.push(format!("{pad}  {}", sanitize_line(line)));
         }
-        out.truncate(DETAIL_LINES);
+        if out.len() > DETAIL_LINES || s.lines().count() > DETAIL_LINES {
+            out.truncate(DETAIL_LINES);
+            out.push("…".to_owned());
+        }
         return;
     }
     if let Some(d) = v.get("d").and_then(Json::as_str) {
@@ -792,7 +799,7 @@ mod tests {
 
     #[test]
     fn values_are_written_as_nix_would_and_made_safe() {
-        let text = r#"{"s":{"a b":{"l":[1,true,null]},"d":{"d":"/nix/store/abc-hello-1.0"},"m":"x\ny\u001b[2J","p":{"p":"/x/y"}}}"#;
+        let text = r#"{"s":[["a b",{"l":[1,true,null]}],["d",{"d":"/nix/store/abc-hello-1.0"}],["m","x\ny\u001b[2J"],["p",{"p":"/x/y"}]]}"#;
         let mut c = run("a", 1);
         answer(&mut c, Ok(value(text)));
         let view = c.view();
@@ -819,5 +826,115 @@ mod tests {
             value("\"HUNTER\"")
         );
         assert!(!text.contains("HUNTER"), "{text}");
+    }
+
+    /// Answers the machine asked next with a value marked secret.
+    fn secretly(c: &mut Compare, text: &str) {
+        answer(
+            c,
+            Ok(Compared::Value {
+                text: text.to_owned(),
+                secret: true,
+            }),
+        );
+    }
+
+    #[test]
+    fn a_derivation_of_another_path_differs_whatever_its_name() {
+        let drv = |hash: &str| value(&format!(r#"{{"d":"/nix/store/{hash}-hello-1.0"}}"#));
+        assert_eq!(beside(Ok(drv("aaa")), Ok(drv("bbb"))), Verdict::Differs);
+    }
+
+    #[test]
+    fn a_secret_that_arrives_unasked_is_not_kept() {
+        let mut c = run("services.x", 1);
+        secretly(&mut c, "\"HUNTER\"");
+        assert_eq!(verdicts(&c), [Verdict::Hidden]);
+        assert_eq!(c.view().detail, [""; 0]);
+    }
+
+    /// The machines' error came with `v`, from inside a set with no secret name of its own.
+    #[test]
+    fn v_off_leaves_no_error_that_came_with_v() {
+        let mut c = run("services.x", 2);
+        answer(&mut c, Err(HIDDEN_ERROR));
+        answer(&mut c, Err(HIDDEN_ERROR));
+        c.toggle_reveal();
+        answer(&mut c, Err("error: HUNTER bare"));
+        answer(&mut c, Err("error: HUNTER bare"));
+        assert!(format!("{:?}", c.view().detail).contains("HUNTER"));
+        let mut again = c.clone();
+        for c in [&mut c, &mut again] {
+            if c.reveal {
+                c.toggle_reveal();
+            }
+            let view = c.view();
+            let shown: Vec<_> = view.rows.iter().map(|r| r.value.clone()).collect();
+            let all = format!("{shown:?} {:?}", view.detail);
+            assert!(!all.contains("HUNTER"), "{all}");
+            c.toggle_reveal();
+            assert!(c.next_request().is_some(), "v asks again");
+        }
+    }
+
+    #[test]
+    fn r_hides_again_and_leaves_no_error_of_v() {
+        let mut c = run("users.password", 2);
+        answer(&mut c, Ok(Compared::Hidden));
+        answer(&mut c, Ok(Compared::Hidden));
+        c.toggle_reveal();
+        secretly(&mut c, "\"HUNTER\"");
+        answer(&mut c, Err("error: HUNTER"));
+        c.again();
+        let view = c.view();
+        let all = format!("{:?}", view.detail);
+        assert!(!all.contains("HUNTER"), "{all}");
+        assert!(view.rows.iter().all(|r| !r.value.contains("HUNTER")));
+        assert!(!c.next_request().unwrap().reveal);
+    }
+
+    #[test]
+    fn r_after_a_changed_flake_runs_all_again() {
+        let mut c = run("a", RUN_LIMIT + 2);
+        answer(&mut c, Ok(value("1")));
+        for _ in 1..RUN_LIMIT {
+            c.next_request().unwrap();
+            c.answered(
+                Ok(Value::Compared(Box::new(value("1")))),
+                Some(&loaded("b")),
+            );
+        }
+        c.again();
+        assert_eq!(c.next_request().unwrap().machine, "m0");
+    }
+
+    #[test]
+    fn a_row_waits_while_the_reference_runs_again() {
+        let mut c = run("services.x", 2);
+        answer(&mut c, Ok(Compared::Hidden));
+        answer(&mut c, Ok(value("1")));
+        c.toggle_reveal();
+        assert_eq!(c.next_request().unwrap().machine, "m0");
+        assert_eq!(verdicts(&c), [Verdict::Evaluating, Verdict::Waiting]);
+    }
+
+    #[test]
+    fn only_a_group_at_the_reference_stops_the_run() {
+        let mut c = run("a", 3);
+        answer(&mut c, Ok(value("1")));
+        answer(&mut c, Ok(Compared::Group));
+        assert_eq!(c.next_request().unwrap().machine, "m2");
+        let view = c.view();
+        assert_eq!(view.rows[1].verdict, Verdict::NotKnown);
+        assert_eq!(view.rows[1].value, "a group of options here");
+        assert_eq!(view.note, None);
+    }
+
+    #[test]
+    fn a_long_string_that_is_cut_says_so() {
+        let text = serde_json::to_string(&"x\n".repeat(DETAIL_LINES + 5)).unwrap();
+        let mut c = run("a", 1);
+        answer(&mut c, Ok(value(&text)));
+        assert_eq!(c.view().detail.last().map(String::as_str), Some("…"));
     }
 }

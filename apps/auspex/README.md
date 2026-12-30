@@ -179,7 +179,8 @@ then says the fleet keeps changing. The look at the tree after the two evaluatio
 name), the dialog says the tree may have changed, and the answer is not reused.
 
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
-not there, and nix may build nothing. An input that is not in the store is "cannot compare".
+not there, and nix may build nothing. Mercurial is not run: the `hg` nix finds is one of auspex's
+that only fails. An input that is not in the store is "cannot compare".
 
 Limits: the login user and port are the target's, else `root` and 22 (`~/.ssh/config` is not
 read). Firewall reachability is judged from the options, not from custom rules. Submodules are
@@ -1198,16 +1199,27 @@ what it is beside the reference:
 | | |
 |---|---|
 | `equal`, `differs` | said only of two whole values; a set's names are compared in order, a derivation by its output path, a path as text |
-| `not set` | nix says the option has no value: no definition and no default |
+| `not set` | the option itself says it has no definition, and nix that it has no value |
 | `no such option`, `not there` | this machine has no option of the name, or has the option without that entry |
 | `hidden` | behind a secret-looking name: not asked for, and nothing is said of whether it matches, until `v` |
 | `not known` | with the reason: it failed, holds a function, is too large (64 KiB, 4000 values or 64 levels), or needs a download or a build |
 | `waiting`, `evaluating`, `not asked` | not there yet; a run asks 32 machines and `r` asks the next |
 
+`equal` compares how the values are written, so it is stricter than nix's `==`: `1` beside `1.0`
+`differs`. Two values that differ only in an invisible character, or only past the end of a cut
+line, look the same beside `differs`; the value under the rows does not scroll, and there is no
+entry-by-entry diff, so open a smaller part of a large value and compare that. `not set` is only
+said where it can be checked: an old name of an unset option, or an unset option inside a submodule,
+is `not known` with nix's words. A float that is infinite or no number is `not known`. `not set`,
+`no such option` and `not there` are said of a secret-looking path before `v`: they tell whether
+there is a value, not what it is.
+
 Each machine is evaluated by a `nix repl` of its own, one after the other, with the inspector's time
 and memory limits, so a run takes about as long as loading the flake once per machine. These repls
 **neither fetch nor build** (the rules of the option diff, `D`): a machine that would need either is
-`not known`. The tree's own repl is not under those rules. If the flake changes during a run every
+`not known`. Neither runs Mercurial: `nix` finds an `hg` of auspex's that only fails, so a flake that
+needs `hg` run (an `hg` flake input or `fetchMercurial` that is not in the store yet, or a fleet that
+is itself an `hg` repository) cannot be compared. The tree's own repl is not under those rules. If the flake changes during a run every
 verdict becomes `not known`. `x` leaves the machine being evaluated, `r` runs again, Esc goes back
 and ends the evaluator. `c` on a group of options says to open one. Nothing is compared unless you
 press `c`: not from `--json` and not from a refresh. It only reads, so it takes no lock and ignores

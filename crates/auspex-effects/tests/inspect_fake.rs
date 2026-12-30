@@ -37,12 +37,17 @@ while IFS= read -r line; do
     '__auspex_kind [ "unset" ]') echo "error: The option \`unset' was accessed but has no value defined." >&2 ;;
     '__auspex_kind [ "keys" ]'|'__auspex_kind [ "deep" ]'|'__auspex_kind [ "fun" ]') printf '%s\n' '"{\"k\":\"value\",\"t\":\"set\"}"' ;;
     '__auspex_names [ "keys" ]') printf '%s\n' '"{\"cut\":false,\"fn\":false,\"names\":[\"password\"]}"' ;;
-    '__auspex_value [ "keys" ]') printf '%s\n' '"{\"s\":{\"password\":\"HUNTER\"}}"' ;;
+    '__auspex_value [ "keys" ]') printf '%s\n' '"{\"s\":[[\"password\",\"HUNTER\"]]}"' ;;
     '__auspex_names [ "fun" ]') printf '%s\n' '"{\"cut\":false,\"fn\":true,\"names\":[]}"' ;;
     '__auspex_names [ "deep" ]') echo 'error: HUNTER is no good' >&2 ;;
     '__auspex_kind [ "builds" ]') echo "error: Unable to start any build; either increase '--max-jobs' or enable remote builds." >&2 ;;
     '__auspex_kind [ "fetches" ]') printf '%s\n' 'error:' "       … while fetching" '' "       error: unable to download 'https://example.invalid/x': Couldn't connect" >&2 ;;
     '__auspex_kind [ "slow" ]') '@sleep@' 150 & echo $! >> '@dir@/pids'; wait ;;
+    '__auspex_own [ "unset" ]') printf '%s\n' '"{\"n\":1,\"d\":false}"' ;;
+    '__auspex_own [ "inner" ]') printf '%s\n' '"{\"n\":1,\"d\":true}"' ;;
+    '__auspex_kind [ "inner" ]') echo "error: The option \`inner' was accessed but has no value defined." >&2 ;;
+    '__auspex_kind [ "big" ]') printf '%s\n' '"{\"k\":\"value\",\"t\":\"string\"}"' ;;
+    '__auspex_value [ "big" ]') printf '"%070000d"\n' 0 ;;
     '__auspex_files null')
       printf '%s\n' '"{\"nixpkgs\":\"/np\",\"mods\":[{\"f\":\"/f/a.nix\",\"a\":false,\"o\":false}]}"' ;;
     '__auspex_rows "/f/ok.nix"') printf '%s\n' '"{\"n\":1,\"a\":0,\"o\":false,\"rows\":[{\"p\":[\"a\"]},{\"p\":[\"b\"],\"e\":true}]}"' ;;
@@ -671,12 +676,19 @@ async fn a_comparison_runs_nix_with_no_network_and_no_builds() {
     };
     assert_eq!(f.compared("one", false).await, text("1", false));
     assert_eq!(f.compared("unset", false).await, compared(Compared::NotSet));
+    // nix's words alone are not enough: the option says it is defined.
+    let why = f.compared("inner", false).await.unwrap_err();
+    assert!(why.contains("no value defined"), "{why}");
+    assert_eq!(
+        f.compared("big", false).await,
+        Err("it is too large to compare".to_owned())
+    );
     assert_eq!(f.compared("keys", false).await, compared(Compared::Hidden));
     let lines = f.read("lines");
     assert!(!lines.contains("__auspex_value [ \"keys\" ]"), "{lines}");
     assert_eq!(
         f.compared("keys", true).await,
-        text(r#"{"s":{"password":"HUNTER"}}"#, true)
+        text(r#"{"s":[["password","HUNTER"]]}"#, true)
     );
     assert_eq!(
         f.compared("fun", false).await,

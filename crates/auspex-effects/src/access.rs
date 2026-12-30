@@ -205,7 +205,10 @@ async fn side(
         Err(e) => return Ok(Err(clip(&spawn_error(&what, params.nix, &e)))),
     };
     cmd.args(eval_argv(installable));
-    offline::env(&mut cmd);
+    let _no_hg = match offline::env(&mut cmd) {
+        Ok(guard) => guard,
+        Err(e) => return Ok(Err(clip(&format!("{what} was not started: {e}")))),
+    };
     let limits = Limits {
         stdout: STDOUT_CAP,
         stderr: STDERR_CAP,

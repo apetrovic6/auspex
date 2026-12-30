@@ -55,6 +55,16 @@ in {
     file = mkOption { type = types.path; };
     fn = any;
     holds = any;
+    outs = any;
+    nestedOuts = any;
+    stringy = any;
+    infinite = any;
+    negative = any;
+    nan = any;
+    nothing = any;
+    pathText = any;
+    h.nested = any;
+    renamedDrv = any;
     deep = any;
     wide = any;
     unset = mkOption { type = types.str; };
@@ -63,6 +73,9 @@ in {
     hidden.password = mkOption { type = types.str; };
     built = any;
     fetched = any;
+    cloned = any;
+    hgSsh = any;
+    hgHttp = any;
     users = mkOption {
       type = types.attrsOf (types.submodule { options.shell = mkOption { type = types.str; }; });
     };
@@ -76,11 +89,20 @@ const COMMON: &str = r#"
   file = ./options.nix;
   fn = x: x;
   holds = { inside = x: x; };
+  infinite = 1.0e308 * 10;
+  negative = -1.0e308 * 10;
+  nan = let inf = 1.0e308 * 10; in inf - inf;
+  nothing = null;
+  # An unset option of the same name, read by a value that is set.
+  h.nested = (lib.evalModules { modules = [ { options.h.nested = lib.mkOption { }; } ]; }).config.h.nested;
   deep = let loop = n: { inherit n; next = loop (n + 1); }; in loop 0;
   wide = builtins.genList (i: i) 5000;
   thrown = throw "boom-value";
   built = builtins.readFile (derivation { name = "out"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo x > $out" ]; });
   fetched = builtins.fetchurl "http://example.invalid/x";
+  cloned = (builtins.fetchGit { url = "http://example.invalid/g"; }).outPath;
+  hgSsh = (builtins.fetchMercurial "ssh://example.invalid/hg").outPath;
+  hgHttp = (builtins.fetchMercurial "http://example.invalid/hg").outPath;
 "#;
 
 const BOX: &str = r#"{ lib, ... }: {
@@ -92,10 +114,15 @@ const BOX: &str = r#"{ lib, ... }: {
   hidden.password = "HUNTER-pw";
   users.bob.shell = "/bin/sh";
   free.extra = "here";
+  outs = { outPath = "/x"; rev = "a"; };
+  nestedOuts = [ { a = { outPath = "/x"; enable = true; }; } ];
+  stringy = { __toString = "s"; rev = "a"; };
+  pathText = ./options.nix;
+  renamedDrv = derivation { name = "hello"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "a" ]; };
 }
 "#;
 
-const OTHER: &str = r#"{ ... }: {
+const OTHER: &str = r#"{ lib, ... }: {
   imports = [ { options.onlyOther = @lib_option@; } ];
   config = {
 @common@
@@ -107,6 +134,11 @@ const OTHER: &str = r#"{ ... }: {
     users = { };
     free = { };
     onlyOther = 1;
+    outs = { outPath = "/x"; rev = "b"; };
+    nestedOuts = [ { a = { outPath = "/x"; enable = false; }; } ];
+    stringy = { __toString = "s"; rev = "b"; };
+    pathText = toString ./options.nix;
+    renamedDrv = derivation { name = "hello"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "b" ]; };
   };
 }
 "#;
@@ -127,6 +159,11 @@ fn run(dir: &Path, program: &std::ffi::OsStr, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 }
 
 #[tokio::test]
@@ -189,9 +226,27 @@ async fn two_machines_compared_with_a_real_nix_repl() {
     run(repo.path(), "git".as_ref(), &["add", "."]).unwrap();
     run(repo.path(), "git".as_ref(), &["commit", "-qm", "f"]).unwrap();
 
+    let ran = repo.path().join("hg-ran");
+    let users = tempdir();
+    script(
+        &users.path().join("hg"),
+        &format!("echo \"$@\" >> '{}'\nexit 1", ran.display()),
+    );
+    let wrapped = users.path().join("nix");
+    script(
+        &wrapped,
+        &format!(
+            "case \"${{PATH%%:*}}\" in\n  */auspex-no-hg-*) PATH=\"${{PATH%%:*}}:{users}:${{PATH#*:}}\" ;;\n  \
+             *) PATH=\"{users}:$PATH\" ;;\nesac\nexec '{nix}' \"$@\"",
+            users = users.path().display(),
+            nix = find_on_path(nix.to_str().unwrap())
+                .unwrap_or_else(|| nix.clone().into())
+                .display(),
+        ),
+    );
     let (jobs, incoming) = mpsc::unbounded_channel();
     let params = Params {
-        program: nix,
+        program: wrapped.into_os_string(),
         timeout: Duration::from_secs(600),
         max_memory_mib: 2048,
     };
@@ -238,7 +293,7 @@ async fn two_machines_compared_with_a_real_nix_repl() {
     let (first, second) = (&both[0], &both[1]);
     assert_eq!(first[0], "1", "mkForce is not part of the value");
     assert_eq!(first[1], "\"same\"");
-    assert_eq!(first[2], r#"{"s":{"a":1,"b":2}}"#);
+    assert_eq!(first[2], r#"{"s":[["a",1],["b",2]]}"#);
     assert_eq!(first[3], r#"{"l":[22,443]}"#);
     assert!(first[4].starts_with(r#"{"d":"/nix/store/"#), "{}", first[4]);
     assert!(first[5].contains("options.nix"), "{}", first[5]);
@@ -250,6 +305,22 @@ async fn two_machines_compared_with_a_real_nix_repl() {
     let err = |found: Result<Compared, String>| found.unwrap_err();
     assert_eq!(err(ask("box", "fn", false).await), "it is a function");
     assert_eq!(err(ask("box", "holds", false).await), "it holds a function");
+    for path in ["outs", "nestedOuts", "stringy", "pathText", "renamedDrv"] {
+        let (a, b) = (
+            text(ask("box", path, false).await),
+            text(ask("other", path, false).await),
+        );
+        assert_ne!(a, b, "{path}");
+    }
+    assert!(first[5].starts_with(r#"{"p":"#), "{}", first[5]);
+    for path in ["infinite", "negative", "nan"] {
+        let why = err(ask("box", path, false).await);
+        assert!(why.contains("infinity or NaN"), "{path}: {why}");
+    }
+    assert_eq!(text(ask("box", "nothing", false).await), "null");
+    // Defined, though nix's words are those of an unset option of its name.
+    let why = err(ask("box", "h.nested", false).await);
+    assert!(why.contains("has no value"), "{why}");
     for path in ["deep", "wide"] {
         let why = err(ask("box", path, false).await);
         assert!(why.contains("too large or too deep"), "{path}: {why}");
@@ -260,17 +331,20 @@ async fn two_machines_compared_with_a_real_nix_repl() {
     assert_eq!(text(ask("box", "was", false).await), "1");
     let why = err(ask("box", "removed", false).await);
     assert!(why.contains("removed"), "{why}");
-    assert_eq!(text(ask("box", "empty", false).await), r#"{"s":{}}"#);
+    assert_eq!(text(ask("box", "empty", false).await), r#"{"s":[]}"#);
     let why = err(ask("box", "thrown", false).await);
     assert!(why.contains("boom-value"), "{why}");
     assert_eq!(
         err(ask("box", "built", false).await),
         "it needs a build, and auspex does not build"
     );
-    assert_eq!(
-        err(ask("box", "fetched", false).await),
-        "it needs a download, and auspex does not fetch"
-    );
+    for path in ["fetched", "cloned"] {
+        assert_eq!(
+            err(ask("box", path, false).await),
+            "it needs a download, and auspex does not fetch",
+            "{path}"
+        );
+    }
     assert_eq!(ask("box", "onlyOther", false).await, Ok(Compared::NoOption));
     assert_eq!(ask("box", "hidden", false).await, Ok(Compared::Group));
     assert_eq!(ask("box", "keys", false).await, Ok(Compared::Hidden));
@@ -301,6 +375,29 @@ async fn two_machines_compared_with_a_real_nix_repl() {
         ask("other", "free.extra", false).await,
         Ok(Compared::NotThere)
     );
+    for path in ["hgSsh", "hgHttp"] {
+        let why = err(ask("box", path, false).await);
+        assert!(why.contains("hg"), "{path}: {why}");
+    }
+    assert!(!ran.exists(), "the user's hg was started");
+
+    // A flake that does not load says why.
+    let (reply, answer) = oneshot::channel();
+    jobs.send(Job {
+        flake: "path:/nonexistent-auspex".to_owned(),
+        machine: "box".to_owned(),
+        class: MachineClass::Nixos,
+        path: Vec::new(),
+        reveal: false,
+        what: What::Compare,
+        cancel: CancellationToken::new(),
+        reply,
+    })
+    .unwrap();
+    let why = err(answer.await.unwrap().unwrap().node.map(|_| unreachable!()));
+    // nix words it differently in a sandbox; either way it is about the path, which is cut out.
+    assert!(why.starts_with("error: ") && why.contains('…'), "{why}");
+
     drop(jobs);
     task.await.unwrap();
 }
