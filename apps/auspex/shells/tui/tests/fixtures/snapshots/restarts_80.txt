@@ -18,7 +18,7 @@
 │getty@tty1.service                                                            │
 │also printed                                                                  │
 │updating users...                                                             │
-│not listed: what only a reboot brings in (a new kernel, initrd or kernel      │
-│parameters)                                                                   │
-└ u update  q/esc close ───────────────────────────────────────────────────────┘
+│not listed: user units; what only a reboot brings in (a new kernel, initrd or │
+│kernel parameters); services that restart because a secret changed under      │
+└ 1–21/22  u update  q/esc close ──────────────────────────────────────────────┘
 ACT │ preview luna: succeeded │ settled │ 0 pending │ prom: ok │ alerts: ok

@@ -144,6 +144,7 @@ fn end(result: ActionResult) -> ActionEnd {
         summary: vec!["secret output".to_owned()],
         explanation: None,
         preview: None,
+        switch_lock: None,
     }
 }
 

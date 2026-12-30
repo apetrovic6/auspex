@@ -97,6 +97,8 @@ pub struct Input {
     /// The first visible row of the restart preview, set and clamped as [`Self::history_scroll`]
     /// is.
     pub preview_scroll: usize,
+    /// The machine of the preview last drawn: the one `u` there updates.
+    pub preview_of: String,
     /// Where the history view's second section starts, as the last frame drew it.
     pub history_jump: usize,
     /// The vars tab's first visible row, set and clamped as [`Self::diff_scroll`] is. Whether
@@ -187,6 +189,12 @@ fn typed_confirmation_key(key: Key) -> Vec<Event> {
 }
 
 impl Input {
+    /// Text is being typed, into a prompt or the inspector's filter.
+    #[must_use]
+    pub const fn typing(&self, inspector_open: bool) -> bool {
+        self.prompt.is_some() || (inspector_open && self.inspector.typing)
+    }
+
     /// Handles one key. Returns the core events to send, in order.
     pub fn key(
         &mut self,
@@ -204,10 +212,9 @@ impl Input {
         if let Some(kind) = screen.confirm {
             return self.confirm_key(kind, key);
         }
-        if screen.preview {
-            // It can open by itself, over a half-typed prompt.
-            self.prompt = None;
-        }
+        // A preview that opens by itself waits for a half-typed prompt or filter.
+        let mut screen = screen;
+        screen.preview &= !self.typing(screen.inspector);
         if screen.inspector && !screen.preview {
             self.inspector.panel = screen.panel;
             return self.inspector_key(key, keymap);
@@ -611,7 +618,11 @@ impl Input {
         let scroll = &mut self.preview_scroll;
         match action {
             Action::Quit => return vec![Event::PreviewClosed],
-            Action::Update => return vec![Event::PreviewClosed, Event::UpdateSelected],
+            Action::Update => {
+                return vec![Event::UpdatePreviewed {
+                    machine: self.preview_of.clone(),
+                }];
+            }
             Action::Down => *scroll = scroll.saturating_add(n),
             Action::Up => *scroll = scroll.saturating_sub(n),
             Action::HalfPageDown => *scroll = scroll.saturating_add(step),

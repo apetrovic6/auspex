@@ -153,6 +153,7 @@ fn only_a_running_update_holds_clan() {
             summary: Vec::new(),
             explanation: None,
             preview: None,
+            switch_lock: None,
         },
     );
     shell.send(Event::Vars);

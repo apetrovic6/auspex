@@ -202,42 +202,62 @@ gives the kill up to 5 s to finish). `SIGTERM`, `SIGINT` and
 
 **Tab in the update dialog** asks for a preview, after saying what it does: it builds the pending
 system here, copies it to the machine and runs that system's
-`switch-to-configuration dry-activate` there as root. Only `y` starts it. Nothing is switched, and
-no profile and no boot entry changes. It never runs by itself, from `U`, `--json` or a refresh.
-
-The steps follow `clan machines update`:
+`switch-to-configuration dry-activate` there as root. Only `y` starts it. It switches nothing and
+sets no profile or boot entry, **but the dry run does run things on the machine** (see below). It
+never runs by itself, from `U`, `--json` or a refresh.
 
 1. Root is checked on the machine (root, or `sudo -n`, which fails rather than ask).
-2. `nix build` as `b` runs it. The result must be the system the dialog showed.
-3. `nix copy --to ssh-ng://[user@]host --no-check-sigs <system>`, with `BatchMode=yes`, no control
-   master, and the target's port and options in `NIX_SSHOPTS`.
-4. The dry run, limited to 120 s **on the machine** by `timeout`.
+2. `nix build` **here**, whatever `deploy.buildHost` says. The result must be the system the dialog
+   showed, so the update finds or gets exactly this build. Where the inventory names another build
+   host, or none, the question says so.
+3. **What the dry run would run is read from the built system**, before anything is copied. Only
+   these are let through, by name and content: nixpkgs' `users` script, sops-nix's secrets steps,
+   and nixpkgs' `switchInhibitors` and `no-nix-channel` pre-switch checks. Anything else is no
+   preview, naming it. In particular clan's `password-store` and `age` secret backends are refused:
+   their installers call themselves dry-activatable and replace the live secrets. So are snippets
+   and checks your fleet defines.
+4. `nix copy --to ssh-ng://[user@]host --no-check-sigs --substitute-on-destination <system>`, with
+   `BatchMode=yes`, no control master, and the target's port and options in `NIX_SSHOPTS`.
+5. The dry run, limited to 120 s **on the machine** by `timeout`.
 
 The answer lists what would be stopped, restarted, reloaded and started, stops and restarts first.
 Units that can cut you off or matter most are marked with why (`sshd`, the network daemons, the
 firewall, VPNs, k3s and kubelet, `docker`, `display-manager`). A line auspex does not know is shown
-as it is. What only a reboot brings in (kernel, initrd, kernel parameters) is not in the list.
-`j`/`k` scroll, `u` goes on to the update, `q` closes; Tab in the next dialog shows it again. The
-answer is dropped when the fleet is read again or the machine's pending or deployed system changes.
+as it is. Not in the list: **user units**, what only a reboot brings in (kernel, initrd, kernel
+parameters), and services that restart because a secret changed under `sysusers` or `userborn`.
+`j`/`k` scroll, `u` asks about updating the previewed machine, `q` closes; Tab in the next dialog
+shows it again. The answer is dropped when the fleet is read again or the machine's pending or
+deployed system changes.
 
-There is no preview, and the update stays possible as before, when:
+**What still happens on the machine, as root:**
 
-- `deploy.buildHost` is not `localhost` (clan then builds elsewhere);
-- the machine is a Mac, or of another system than this one;
-- the fleet repository has uncommitted changes (clan builds such a tree without its dirty
-  revision, so the system could differ);
-- the machine cannot be reached, root needs a password, the build or copy fails, the script exits
-  non-zero, prints more than 256 KiB, or never says it got to the activation.
+- the `users` script, which resets the modes of `/root` and `/home`;
+- sops-nix decrypts the **pending** system's secrets into a new directory under `/run/secrets.d` and
+  leaves them there, and removes `/run/secrets` if it is not a symlink. The live secrets are not
+  replaced;
+- `/run/nixos` (the directory, the switch lock, the dry activation's own lists), a sync of the
+  store's filesystem, syslog;
+- the closure stays in the store, with no garbage collector root.
 
-**What the dry run touches, as root:** `/run/nixos` (the directory, the switch lock, and the dry
-activation's own lists), a sync of the store's filesystem, syslog, the pre-switch checks, and the
-activation snippets marked `supportsDryActivation` (in nixpkgs, `users`; sops-nix's secrets step is
-another). Those are trusted to change nothing when dry. **What stays:** the copied closure (no
-garbage collector root), and, if you stop or quit during step 4, the dry run itself until it ends or
-its 120 s pass. It holds the switch lock meanwhile, so an update started then fails on the lock.
+clan generates a missing var before it builds, which can give another system than the previewed
+one. auspex says so when the vars tab (`v`) last showed one missing.
+
+**The switch lock.** If you stop or quit during the dry run, or it times out, or the connection is
+lost, it may go on for up to 130 s and holds the lock, on which an update fails half-way. auspex
+then refuses `u`, `X`, `U` (for that machine) and a new preview until the time is over. Another
+auspex, or a `clan machines update` by hand, does not know.
+
+There is no preview, and the update stays possible as before, when the machine is a Mac or of
+another system than this one, the fleet repository has uncommitted changes (clan builds such a tree
+without its dirty revision), the dry run would run something not on the list above, the machine
+cannot be reached, root needs a password, the build or copy fails, or the script exits non-zero,
+prints more than 256 KiB, or never says it got to the activation.
 
 The preview is an action: one at a time, under the fleet's lock, stopped by quitting, its output in
-the Log tab. It is **not** in the action log, which records what changed or built something.
+the Log tab. The action log records it as a `build`, with "preview" in its detail.
+
+The disk check of `u` asks the machine which paths of the pending closure it has already (one
+`nix-store --check-validity`), so that what a preview copied is not counted twice.
 
 ## Rebooting a machine: `X`
 

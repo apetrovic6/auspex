@@ -49,6 +49,7 @@ pub mod behind;
 pub mod ci;
 pub mod closure;
 pub mod diff;
+pub mod dryallow;
 pub mod eval;
 pub mod files;
 pub mod fleet;

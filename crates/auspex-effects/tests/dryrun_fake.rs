@@ -9,12 +9,13 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use auspex_domain::fleet::{MachineClass, Target};
+use auspex_domain::fleet::{ConnectTimeout, MachineClass, Target};
 use auspex_domain::observe::StorePath;
 use auspex_domain::restarts::{ROOT_CHECK_SCRIPT, dry_run_script, parse};
 use auspex_effects::clan::{RunParams, Stream};
-use auspex_effects::dryrun::{DryRunParams, preview};
+use auspex_effects::dryrun::{DryRunParams, present_on, preview};
 use auspex_effects::nix::FlakeRef;
 use auspex_effects::ssh::{ControlDir, ProbeParams, probe_argv};
 use auspex_effects::{CancellationToken, Cancelled};
@@ -32,6 +33,7 @@ struct Plan {
     build: &'static str,
     copy: &'static str,
     dry: &'static str,
+    connect: &'static str,
 }
 
 const GOOD: Plan = Plan {
@@ -43,12 +45,39 @@ const GOOD: Plan = Plan {
           echo 'would activate the configuration...'
           printf 'would restart the following units: a\\033[2J.service, sshd.service\\n'
           echo 'something new'",
+    connect: "exit 0",
 };
 
 struct Run {
     dir: tempfile::TempDir,
     answer: Result<Result<Vec<String>, String>, Cancelled>,
     said: Vec<(Option<Stream>, String)>,
+    may_hold: bool,
+}
+
+/// The parts of the built system that are read before the copy.
+const DRY_SCRIPT: &str = include_str!("../../auspex-domain/tests/fixtures/dry-activate/sops.sh");
+const CHECKS: &str =
+    include_str!("../../auspex-domain/tests/fixtures/dry-activate/pre-switch-checks.sh");
+const CHECKS_PATH: &str = "/nix/store/2123456789abcdfghijklmnpqrsvwxyz-pre-switch-checks";
+
+/// A store under `dir` holding [`SYSTEM`]'s two scripts and its pre-switch checks.
+fn store(dir: &Path, dry: Option<&str>) -> PathBuf {
+    let root = dir.join("root");
+    let put = |path: String, text: &str| {
+        let at = root.join(path.trim_start_matches('/'));
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+    };
+    if let Some(dry) = dry {
+        put(format!("{SYSTEM}/dry-activate"), dry);
+    }
+    put(
+        format!("{SYSTEM}/bin/switch-to-configuration"),
+        &format!("export PRE_SWITCH_CHECK='{CHECKS_PATH}/bin/pre-switch-checks'\n"),
+    );
+    put(format!("{CHECKS_PATH}/bin/pre-switch-checks"), CHECKS);
+    root
 }
 
 impl Run {
@@ -71,12 +100,16 @@ fn fakes(t: &Tools, dir: &Path, plan: Plan) -> (PathBuf, PathBuf) {
         build,
         copy,
         dry,
+        connect,
     } = plan;
     let ssh = t.script(
         dir,
         "ssh-fake",
         &format!(
-            r#"case " $* " in *" -O check "*) exit 0 ;; esac
+            r#"case " $* " in
+  *" -O check "*) exit 1 ;;
+  *" true ") {connect} ;;
+esac
 @cat@ > "@dir@/in"
 case $(@cat@ "@dir@/in") in *switch-to-configuration*) kind=dry ;; *) kind=root ;; esac
 echo $kind >> '@dir@/calls'
@@ -116,6 +149,25 @@ async fn run_as(
     system_type: &str,
     cancel_at_pid: bool,
 ) -> Option<Run> {
+    run_with(
+        plan,
+        class,
+        system_type,
+        cancel_at_pid,
+        Some(DRY_SCRIPT),
+        &target(),
+    )
+    .await
+}
+
+async fn run_with(
+    plan: Plan,
+    class: MachineClass,
+    system_type: &str,
+    cancel_at_pid: bool,
+    dry_script: Option<&str>,
+    target: &Target,
+) -> Option<Run> {
     let t = tools(&["cat", "sleep", "head"])?;
     let dir = tempdir();
     fs::create_dir(dir.path().join("fleet")).unwrap();
@@ -125,8 +177,10 @@ async fn run_as(
     let mut params = ProbeParams::new(&cd);
     params.ssh_program = ssh.as_os_str();
     params.deadline = common::PATIENT;
+    params.connect_timeout = ConnectTimeout::new(9).unwrap();
+    let root = store(dir.path(), dry_script);
+    let may_hold = AtomicBool::new(false);
     let system = StorePath::new(SYSTEM).unwrap();
-    let target = target();
     let params = DryRunParams {
         nix: nix.as_os_str(),
         flake: &flake,
@@ -135,9 +189,11 @@ async fn run_as(
         system_type: Some(system_type),
         local_system: "x86_64-linux",
         system: &system,
-        target: &target,
+        target,
         ssh: params,
         run: RunParams::new(),
+        store_root: &root,
+        may_hold: &may_hold,
     };
     let said = Mutex::new(Vec::new());
     let cancel = CancellationToken::new();
@@ -162,6 +218,7 @@ async fn run_as(
         dir,
         answer,
         said: said.into_inner().unwrap(),
+        may_hold: may_hold.load(Ordering::SeqCst),
     })
 }
 
@@ -199,17 +256,20 @@ async fn the_machine_is_built_copied_and_tried_in_that_order_with_exactly_these_
             "--to",
             "ssh-ng://root@sol.example",
             "--no-check-sigs",
+            "--substitute-on-destination",
             SYSTEM
         ]
     );
     assert_eq!(
         run.read("sshopts.copy"),
-        "-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ControlMaster=no \
+        "-o BatchMode=yes -o ConnectTimeout=9 -o ServerAliveInterval=5 -o ControlMaster=no \
          -o ControlPath=none -p 2222\n"
     );
     let dir = run.dir.path().join("c");
     let cd = ControlDir::prepare(&dir).unwrap();
-    let ssh = probe_argv(&target(), &ProbeParams::new(&cd)).unwrap();
+    let mut same = ProbeParams::new(&cd);
+    same.connect_timeout = ConnectTimeout::new(9).unwrap();
+    let ssh = probe_argv(&target(), &same).unwrap();
     for kind in ["root", "dry"] {
         assert_eq!(
             run.read(&format!("argv.{kind}"))
@@ -379,6 +439,8 @@ async fn cancelling_in_each_phase_leaves_nothing_running_here() {
             return;
         };
         assert_eq!(run.answer, Err(Cancelled));
+        // And only then may the switch lock be held.
+        assert_eq!(run.may_hold, calls.len() == 4);
         assert_eq!(run.calls(), calls);
         // Only the dry run can go on, on the machine, and that is said.
         let said = run
@@ -387,4 +449,132 @@ async fn cancelling_in_each_phase_leaves_nothing_running_here() {
             .any(|(_, t)| t.contains("may go on on the machine"));
         assert_eq!(said, calls.len() == 4);
     }
+}
+
+#[tokio::test]
+async fn a_snippet_auspex_does_not_know_stops_it_before_anything_is_copied() {
+    for (script, why) in [
+        (
+            Some(include_str!(
+                "../../auspex-domain/tests/fixtures/dry-activate/password-store.sh"
+            )),
+            "'setupUserSecrets'",
+        ),
+        (
+            Some(include_str!(
+                "../../auspex-domain/tests/fixtures/dry-activate/age.sh"
+            )),
+            "'setupUserSecrets'",
+        ),
+        (
+            Some(include_str!(
+                "../../auspex-domain/tests/fixtures/dry-activate/unknown.sh"
+            )),
+            "'wipe'",
+        ),
+        (None, "dry-activate cannot be read"),
+    ] {
+        let Some(run) = run_with(
+            GOOD,
+            MachineClass::Nixos,
+            "x86_64-linux",
+            false,
+            script,
+            &target(),
+        )
+        .await
+        else {
+            return;
+        };
+        assert!(run.why().contains(why), "{why}: {}", run.why());
+        assert!(run.why().ends_with("nothing was copied"), "{}", run.why());
+        assert_eq!(run.calls(), ["root", "build"]);
+    }
+}
+
+#[tokio::test]
+async fn the_copy_gets_the_targets_own_ssh_options() {
+    let target = Target::parse("root@sol.example?AddressFamily=inet").unwrap();
+    let Some(run) = run_with(
+        GOOD,
+        MachineClass::Nixos,
+        "x86_64-linux",
+        false,
+        Some(DRY_SCRIPT),
+        &target,
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(
+        run.read("sshopts.copy").contains("-o AddressFamily=inet"),
+        "{}",
+        run.read("sshopts.copy")
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_machine_is_noticed_at_the_connect() {
+    let plan = Plan {
+        connect: "echo 'ssh: no route to host' >&2; exit 255",
+        ..GOOD
+    };
+    let Some(run) = run(plan).await else { return };
+    assert!(
+        run.why().starts_with("the machine cannot be reached"),
+        "{}",
+        run.why()
+    );
+    assert_eq!(run.calls(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn only_a_dry_run_lost_sight_of_may_hold_the_lock() {
+    for (dry, held) in [
+        ("exit 255", true),
+        ("exit 124", true),
+        ("printf '\\nauspex_dry_run\\n'; exit 1", false),
+        ("exit 92", false),
+        ("printf '\\nauspex_dry_run\\n'", false),
+    ] {
+        let Some(run) = run(Plan { dry, ..GOOD }).await else {
+            return;
+        };
+        assert_eq!(run.may_hold, held, "{dry}");
+    }
+}
+
+#[tokio::test]
+async fn the_machine_is_asked_which_paths_it_has() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let dir = tempdir();
+    let missing = "/nix/store/3123456789abcdfghijklmnpqrsvwxyz-new";
+    let ssh = t.script(
+        dir.path(),
+        "ssh-fake",
+        &format!(
+            r#"case " $* " in *" -O check "*) exit 0 ;; esac
+@cat@ > "@dir@/asked"
+echo {missing}"#
+        ),
+    );
+    let cd = ControlDir::prepare(&dir.path().join("c")).unwrap();
+    let mut params = ProbeParams::new(&cd);
+    params.ssh_program = ssh.as_os_str();
+    params.deadline = common::PATIENT;
+    let paths = [
+        StorePath::new(SYSTEM).unwrap(),
+        StorePath::new(missing).unwrap(),
+    ];
+    let present = present_on(&target(), &params, paths.iter(), &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(present.into_iter().collect::<Vec<_>>(), [paths[0].clone()]);
+    let asked = fs::read_to_string(dir.path().join("asked")).unwrap();
+    assert!(
+        asked.contains("--check-validity --print-invalid"),
+        "{asked}"
+    );
 }

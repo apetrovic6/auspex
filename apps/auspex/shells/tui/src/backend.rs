@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use auspex_core::effects::{
@@ -525,11 +526,12 @@ impl Backend {
     pub async fn dry_run(
         &self,
         op: &ActionRequest,
+        may_hold: &AtomicBool,
         cancel: &CancellationToken,
         sink: &(dyn Fn(Stream, &str) + Sync),
     ) -> Result<Result<Vec<String>, String>, Cancelled> {
         match self {
-            Self::Real(r) => r.dry_run(op, cancel, sink).await,
+            Self::Real(r) => r.dry_run(op, may_hold, cancel, sink).await,
             Self::Demo(d) => d.dry_run(op, cancel, sink).await,
         }
     }
@@ -699,6 +701,8 @@ pub struct Real {
     runner_glob: Option<String>,
     cache_dir: Option<PathBuf>,
     flake_source: FlakeSource,
+    /// Where a preview reads the system it built: `/`, but for [`Self::with_preview`].
+    store_root: PathBuf,
     /// Which `clan` each fleet pins, found once and kept for the run.
     clan: ClanLocator,
     /// What the listings of machines' files remember for this run.
@@ -791,6 +795,7 @@ impl Real {
             runner_glob: settings.runners.as_ref().map(|r| r.unit_glob.clone()),
             cache_dir: cache::default_dir(),
             flake_source,
+            store_root: PathBuf::from("/"),
             clan: ClanLocator::new(),
             files_session: Session::default(),
             // Never from the environment: an inherited variable (a profile, a wrapper, a
@@ -861,6 +866,7 @@ impl Real {
             runner_glob: None,
             cache_dir: None,
             flake_source: FlakeSource::Default,
+            store_root: PathBuf::from("/"),
             clan: ClanLocator::new(),
             files_session: Session::default(),
             clan_path,
@@ -913,6 +919,25 @@ impl Real {
     pub const fn with_kube_timeout(mut self, timeout: Duration) -> Self {
         self.kube_timeout = Some(timeout);
         self
+    }
+
+    /// These adapters able to preview and to ask a machine what it has: `ssh` and its control
+    /// directory, and the store read under `store_root`. For tests with fake programs; nothing
+    /// else calls it.
+    ///
+    /// # Errors
+    ///
+    /// The control directory cannot be prepared.
+    pub fn with_preview(
+        mut self,
+        ssh: OsString,
+        control_dir: &Path,
+        store_root: PathBuf,
+    ) -> Result<Self, String> {
+        self.ssh = ssh;
+        self.control_dir = Ok(ControlDir::prepare(control_dir).map_err(|e| e.0)?);
+        self.store_root = store_root;
+        Ok(self)
     }
 
     /// The vars tab's deadlines (the check's and the names'), shortened: for tests.
@@ -1440,10 +1465,39 @@ impl Real {
             preflight::closure_size(&op.store_path, &params, cancel).await
         };
         let (tree, closure) = tokio::join!(tree, size);
+        let mut closure = closure?;
+        // What a preview (or anything else) already copied there takes no more space. When
+        // the machine cannot be asked, the estimate is as it was.
+        if let (Ok(sizes), Some(Ok(target)), Ok(dir)) = (
+            &mut closure,
+            op.target.as_deref().map(Target::parse),
+            &self.control_dir,
+        ) {
+            let ssh = self.script_params(dir);
+            let paths = sizes.iter().map(|(path, _)| path);
+            if let Some(present) = dryrun::present_on(&target, &ssh, paths, cancel).await? {
+                for (path, size) in sizes {
+                    if present.contains(path) {
+                        *size = 0;
+                    }
+                }
+            }
+        }
         Ok(PreflightAnswer {
             tree: tree?,
-            closure: closure?,
+            closure,
         })
+    }
+
+    /// The ssh settings of a constant script sent outside a probe.
+    fn script_params<'a>(&'a self, control_dir: &'a ControlDir) -> ProbeParams<'a> {
+        let mut ssh = ProbeParams::new(control_dir);
+        ssh.ssh_program = &self.ssh;
+        ssh.connect_timeout = self.connect_timeout;
+        ssh.control_persist = self.control_persist;
+        ssh.approval_deadline = self.approval_deadline;
+        ssh.deadline = self.probe_deadline;
+        ssh
     }
 
     /// The wait behind `Effect::Await`. With `probe` off the machine's own health is taken as
@@ -1691,6 +1745,7 @@ impl Real {
     pub async fn dry_run(
         &self,
         op: &ActionRequest,
+        may_hold: &AtomicBool,
         cancel: &CancellationToken,
         sink: &(dyn Fn(Stream, &str) + Sync),
     ) -> Result<Result<Vec<String>, String>, Cancelled> {
@@ -1710,12 +1765,7 @@ impl Real {
             Ok(f) => f,
             Err(e) => return Ok(Err(self.fleet_error(&op.flake, &e.0))),
         };
-        let mut ssh = ProbeParams::new(control_dir);
-        ssh.ssh_program = &self.ssh;
-        ssh.connect_timeout = self.connect_timeout;
-        ssh.control_persist = self.control_persist;
-        ssh.approval_deadline = self.approval_deadline;
-        ssh.deadline = self.probe_deadline;
+        let ssh = self.script_params(control_dir);
         let local = clan::current_system();
         let params = DryRunParams {
             nix: &self.nix,
@@ -1728,6 +1778,8 @@ impl Real {
             target: &target,
             ssh,
             run: RunParams::new(),
+            store_root: &self.store_root,
+            may_hold,
         };
         dryrun::preview(&params, cancel, &|stream, text| {
             let stream = match stream {

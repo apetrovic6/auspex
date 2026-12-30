@@ -9,14 +9,20 @@
 //! thing that can outlive a cancel is the dry run itself, on the machine, which the script
 //! limits to [`REMOTE_LIMIT_SECONDS`] there.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::Read as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use auspex_domain::dryallow;
 use auspex_domain::fleet::{MachineClass, SshOperation, SshOptions, Target, ssh_args};
 use auspex_domain::observe::{ProbeOutcome, StorePath};
 use auspex_domain::restarts::{
     MARKER, NO_ROOT, NOT_THERE, REMOTE_LIMIT_SECONDS, REMOTE_TIMED_OUT, ROOT_CHECK_SCRIPT,
-    copy_argv, dry_run_script,
+    copy_argv, dry_run_script, invalid_paths_script,
 };
 use auspex_domain::text::sanitize_line;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -36,6 +42,13 @@ pub const OUTPUT_CAP: usize = 256 * 1024;
 
 /// How much of ssh's stderr is kept.
 const STDERR_CAP: usize = 16 * 1024;
+
+/// The most that is read of one of the system's own scripts, and of the list of missing paths.
+const READ_CAP: usize = 4 * 1024 * 1024;
+
+/// How long the switch lock may stay taken after a dry run auspex lost sight of: the limit on
+/// the machine and `timeout`'s grace.
+pub const LOCK_SECONDS: u64 = REMOTE_LIMIT_SECONDS + 10;
 
 /// How long past the machine's own limit ssh is waited for.
 const SLACK: Duration = Duration::from_secs(20);
@@ -62,6 +75,11 @@ pub struct DryRunParams<'a> {
     pub ssh: ProbeParams<'a>,
     /// The limits of the build and of the copy.
     pub run: RunParams,
+    /// Where the built system is read from: `/`, but for tests.
+    pub store_root: &'a Path,
+    /// Set while the dry run may be running on the machine without auspex: after a cancel, a
+    /// time-out or a lost connection it may hold the switch lock for [`LOCK_SECONDS`].
+    pub may_hold: &'a AtomicBool,
 }
 
 /// Runs the preview and gives the lines the dry run printed. `say` gets the progress: auspex's
@@ -97,13 +115,23 @@ pub async fn preview(
             return Ok(Err("the connection check failed".to_owned()));
         }
     }
-    match remote(p, ROOT_CHECK_SCRIPT, p.ssh.deadline, cancel).await? {
-        Ok(_) => {}
-        Err(why) => return Ok(Err(why)),
+    let root = remote(
+        p.target,
+        &p.ssh,
+        ROOT_CHECK_SCRIPT,
+        (p.ssh.deadline, OUTPUT_CAP),
+        cancel,
+    );
+    if let Err(failed) = root.await? {
+        return Ok(Err(failed.why));
     }
     say(None, "preview: building the pending system here");
     if let Err(why) = build(p, cancel, say).await? {
         return Ok(Err(why));
+    }
+    // Before anything is copied: what else the dry run would run there, as root.
+    if let Err(why) = allowed(p.store_root, p.system) {
+        return Ok(Err(format!("{why}; nothing was copied")));
     }
     say(None, "preview: copying it to the machine");
     if let Err(why) = copy(p, cancel, say).await? {
@@ -115,15 +143,22 @@ pub async fn preview(
     );
     let script = dry_run_script(p.system);
     let limit = Duration::from_secs(REMOTE_LIMIT_SECONDS) + SLACK;
-    let answer = remote(p, &script, limit, cancel).await;
+    p.may_hold.store(true, Ordering::SeqCst);
+    let answer = remote(p.target, &p.ssh, &script, (limit, OUTPUT_CAP), cancel).await;
     let out = match answer {
-        Ok(Ok(out)) => out,
-        Ok(Err(why)) => return Ok(Err(why)),
+        Ok(Ok(out)) => {
+            p.may_hold.store(false, Ordering::SeqCst);
+            out
+        }
+        Ok(Err(failed)) => {
+            p.may_hold.store(failed.may_run, Ordering::SeqCst);
+            return Ok(Err(failed.why));
+        }
         Err(Cancelled) => {
             say(
                 None,
                 &format!(
-                    "the dry run may go on on the machine for up to {REMOTE_LIMIT_SECONDS} s; \
+                    "the dry run may go on on the machine for up to {LOCK_SECONDS} s; \
                      an update started meanwhile finds the switch lock taken"
                 ),
             );
@@ -141,28 +176,93 @@ pub async fn preview(
     Ok(Ok(lines))
 }
 
+/// Reads the built system's dry-activation script and pre-switch checks, and judges them
+/// ([`dryallow`]).
+fn allowed(root: &Path, system: &StorePath) -> Result<(), String> {
+    let read = |path: String| {
+        let at = root.join(path.trim_start_matches('/'));
+        let mut text = String::new();
+        File::open(&at)
+            .and_then(|f| f.take(READ_CAP as u64 + 1).read_to_string(&mut text))
+            .map_err(|e| format!("{path} cannot be read ({e})"))?;
+        if text.len() > READ_CAP {
+            return Err(format!("{path} is too large to be judged"));
+        }
+        Ok(text)
+    };
+    let system_path = system.as_str();
+    dryallow::dry_activate(&read(format!("{system_path}/dry-activate"))?, system)?;
+    let switch = read(format!("{system_path}/bin/switch-to-configuration"))?;
+    let checks = dryallow::pre_switch_path(&switch)
+        .ok_or_else(|| "its switch script does not name its pre-switch checks".to_owned())?;
+    dryallow::pre_switch(&read(format!("{}/bin/pre-switch-checks", checks.as_str()))?)
+}
+
+/// Which of `paths` are on the machine already. `None` when it cannot be asked: the estimate
+/// is then as it was.
+///
+/// # Errors
+///
+/// [`Cancelled`] when `cancel` fired.
+pub async fn present_on<'a>(
+    target: &Target,
+    ssh: &ProbeParams<'_>,
+    paths: impl Iterator<Item = &'a StorePath> + Clone,
+    cancel: &CancellationToken,
+) -> Result<Option<BTreeSet<StorePath>>, Cancelled> {
+    if connect(target, ssh, cancel).await?.is_some() {
+        return Ok(None);
+    }
+    let script = invalid_paths_script(paths.clone());
+    let Ok(out) = remote(target, ssh, &script, (ssh.deadline, READ_CAP), cancel).await? else {
+        return Ok(None);
+    };
+    let invalid: BTreeSet<&str> = out.lines().map(str::trim).collect();
+    Ok(Some(
+        paths
+            .filter(|p| !invalid.contains(p.as_str()))
+            .cloned()
+            .collect(),
+    ))
+}
+
+/// Why a script gave no answer.
+struct Failed {
+    why: String,
+    /// It may still be running on the machine.
+    may_run: bool,
+}
+
 /// One constant script on the stdin of `sh` on the machine: its stdout, or why not.
 async fn remote(
-    p: &DryRunParams<'_>,
+    target: &Target,
+    ssh: &ProbeParams<'_>,
     script: &str,
-    limit: Duration,
+    (limit, cap): (Duration, usize),
     cancel: &CancellationToken,
-) -> Result<Result<String, String>, Cancelled> {
-    let args = match probe_argv(p.target, &p.ssh) {
-        Ok(a) => a,
-        Err(why) => return Ok(Err(why)),
+) -> Result<Result<String, Failed>, Cancelled> {
+    // Before ssh is started nothing runs there.
+    let never = |why| {
+        Ok(Err(Failed {
+            why,
+            may_run: false,
+        }))
     };
-    let cannot = |e: &std::io::Error| spawn_error("cannot run ssh", p.ssh.ssh_program, e);
-    let mut cmd = match p.ssh.ssh_command() {
+    let args = match probe_argv(target, ssh) {
+        Ok(a) => a,
+        Err(why) => return never(why),
+    };
+    let cannot = |e: &std::io::Error| spawn_error("cannot run ssh", ssh.ssh_program, e);
+    let mut cmd = match ssh.ssh_command() {
         Ok(c) => c,
-        Err(SshStartError::Refused(why)) => return Ok(Err(why)),
-        Err(SshStartError::CannotRun(e)) => return Ok(Err(cannot(&e))),
+        Err(SshStartError::Refused(why)) => return never(why),
+        Err(SshStartError::CannotRun(e)) => return never(cannot(&e)),
     };
     cmd.args(args.iter().map(OsString::from));
     cmd.env_remove("SSH_ASKPASS")
         .env("SSH_ASKPASS_REQUIRE", "never");
     let limits = Limits {
-        stdout: OUTPUT_CAP,
+        stdout: cap,
         stderr: STDERR_CAP,
         memory: None,
     };
@@ -178,15 +278,16 @@ async fn remote(
     .await
     {
         Ok(r) => r,
-        Err(e) => return Ok(Err(cannot(&e))),
+        Err(e) => return never(cannot(&e)),
     };
+    let lost = |why| Ok(Err(Failed { why, may_run: true }));
     let status = match ran.end {
         End::Cancelled => return Err(Cancelled),
-        End::TimedOut => return Ok(Err("the machine did not answer in time".to_owned())),
+        End::TimedOut => return lost("the machine did not answer in time".to_owned()),
         End::Overflow => {
-            return Ok(Err(format!(
-                "it printed more than {OUTPUT_CAP} bytes, and a cut list would read as a short one"
-            )));
+            return lost(format!(
+                "it printed more than {cap} bytes, and a cut list would read as a short one"
+            ));
         }
         End::Exited(status) => status,
     };
@@ -196,7 +297,10 @@ async fn remote(
             .or_else(|| last_line(&lossy(&ran.stdout)))
             .unwrap_or_else(|| "it gave no reason".to_owned())
     };
-    Ok(match status.code() {
+    let code = status.code();
+    // A lost connection, `timeout`'s two statuses, or ssh itself killed.
+    let may_run = matches!(code, None | Some(255 | REMOTE_TIMED_OUT | 137));
+    Ok((match code {
         Some(0) => ran
             .whole_stdout()
             .map(lossy)
@@ -216,6 +320,7 @@ async fn remote(
             said()
         )),
     })
+    .map_err(|why| Failed { why, may_run }))
 }
 
 /// `nix build` of the machine's toplevel, as `b` runs it, which must give [`DryRunParams::system`].

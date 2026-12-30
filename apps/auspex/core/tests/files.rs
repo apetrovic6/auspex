@@ -333,6 +333,7 @@ fn nothing_is_listed_beside_a_running_update_and_its_machine_is_counted_again() 
             summary: Vec::new(),
             explanation: None,
             preview: None,
+            switch_lock: None,
         },
     );
     assert_eq!(

@@ -217,6 +217,29 @@ pub(super) struct Roll {
 }
 
 impl Roll {
+    /// A roll that is running, with nothing in it: for the preview's guard test.
+    #[cfg(test)]
+    pub(super) const fn running_for_test() -> Self {
+        Self {
+            log: RequestId(0),
+            status: Status::Running,
+            order: Vec::new(),
+            entries: BTreeMap::new(),
+            groups: Vec::new(),
+            free: VecDeque::new(),
+            parallel: 1,
+            ready_timeout_seconds: 0,
+            poll_interval_seconds: 0,
+            context: None,
+            kubeconfig: None,
+            tree_warnings: Vec::new(),
+            tree: None,
+            lock: RequestId(0),
+            left_cordoned: Vec::new(),
+            ids: BTreeMap::new(),
+        }
+    }
+
     pub(super) const fn active(&self) -> bool {
         !matches!(self.status, Status::Ended)
     }
@@ -1351,6 +1374,7 @@ fn begin(model: &mut Model, roll: &mut Roll, name: &str, out: &mut Vec<Command<E
             machine: name.to_owned(),
             flake,
             store_path: shown.store_path,
+            target: model.target_of(name),
             timeout_seconds,
         })
         .then_send(move |answer| Event::PreflightAnswered { id, answer }),

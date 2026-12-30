@@ -62,10 +62,27 @@ exec $as_root timeout --kill-after=10 {REMOTE_LIMIT_SECONDS} "$s/bin/switch-to-c
     )
 }
 
+/// Which of `paths` the machine does **not** have, one a line: asked in one command, so that
+/// the disk check does not count again what a preview (or anything else) already copied there.
+/// **No test may run it.**
+#[must_use]
+pub fn invalid_paths_script<'a>(paths: impl Iterator<Item = &'a StorePath>) -> String {
+    let mut script = "PATH=/run/current-system/sw/bin:$PATH\nexport PATH\n\
+         xargs nix-store --check-validity --print-invalid <<'AUSPEX_PATHS'\n"
+        .to_owned();
+    for path in paths {
+        script.push_str(path.as_str());
+        script.push('\n');
+    }
+    script.push_str("AUSPEX_PATHS\n");
+    script
+}
+
 /// The argv (after the program) of the copy to the machine, as `clan machines update` makes it.
 ///
-/// `nix copy --to ssh-ng://[user@]host --no-check-sigs <system>`. The port and every other ssh
-/// option travel in `NIX_SSHOPTS`.
+/// `nix copy --to ssh-ng://[user@]host --no-check-sigs --substitute-on-destination <system>`.
+/// The last flag, which clan does not pass, lets the machine fetch from its caches what would
+/// otherwise be sent from here. The port and every other ssh option travel in `NIX_SSHOPTS`.
 #[must_use]
 pub fn copy_argv(target: &Target, system: &StorePath) -> Vec<String> {
     let destination = target.destination();
@@ -84,6 +101,7 @@ pub fn copy_argv(target: &Target, system: &StorePath) -> Vec<String> {
         "--to".to_owned(),
         format!("ssh-ng://{user}{host}"),
         "--no-check-sigs".to_owned(),
+        "--substitute-on-destination".to_owned(),
         system.as_str().to_owned(),
     ]
 }
@@ -178,6 +196,8 @@ pub struct DryRun {
 
 /// Lines the script always or harmlessly writes, which say nothing about a unit.
 const RAN: &str = "would activate the configuration...";
+/// What the script says besides the lists, looked for inside a line too.
+const PHRASES: [&str; 3] = [RAN, "would restart systemd", "would stop swap device: "];
 const NOTHING_CHECKED: &str = "Not checking switch inhibitors (action = dry-activate)";
 
 /// Reads the output of a dry run that exited 0. `None` when it never said it would activate the
@@ -192,6 +212,18 @@ pub fn parse<S: AsRef<str>>(lines: &[S]) -> Option<DryRun> {
         let line = line.trim_end();
         if line.is_empty() || line == NOTHING_CHECKED {
             continue;
+        }
+        // A line glued to output with no newline of its own is still found, and what was in
+        // front of it kept.
+        let at = PHRASES
+            .into_iter()
+            .chain(Change::ALL.map(Change::prefix))
+            .filter_map(|p| line.find(p))
+            .min()
+            .unwrap_or(0);
+        let (before, line) = line.split_at(at);
+        if !before.is_empty() {
+            run.other.push(before.trim_end().to_owned());
         }
         if line == RAN {
             ran = true;
@@ -241,8 +273,8 @@ pub enum LineKind {
 }
 
 /// What the dry run cannot list, said with every preview.
-pub const NOT_LISTED: &str =
-    "not listed: what only a reboot brings in (a new kernel, initrd or kernel parameters)";
+pub const NOT_LISTED: &str = "not listed: user units; what only a reboot brings in (a new kernel, initrd or kernel \
+     parameters); services that restart because a secret changed under sysusers or userborn";
 
 impl DryRun {
     /// The lines of the preview, the stops and restarts first.
@@ -333,7 +365,14 @@ mod tests {
         ] {
             assert_eq!(
                 copy_argv(&Target::parse(target).unwrap(), &system),
-                ["copy", "--to", url, "--no-check-sigs", SYSTEM],
+                [
+                    "copy",
+                    "--to",
+                    url,
+                    "--no-check-sigs",
+                    "--substitute-on-destination",
+                    SYSTEM
+                ],
                 "{target}"
             );
         }
@@ -460,5 +499,44 @@ mod tests {
         ] {
             assert_eq!(mark(unit), None, "{unit}");
         }
+    }
+
+    #[test]
+    fn the_resolver_is_marked() {
+        assert!(mark("systemd-resolved.service").is_some());
+    }
+
+    #[test]
+    fn a_line_glued_to_other_output_is_still_read() {
+        let run = parse(&[
+            "would activate the configuration...",
+            "updatingwould restart the following units: sshd.service",
+        ])
+        .unwrap();
+        assert_eq!(
+            run.groups,
+            [(Change::Restart, vec!["sshd.service".to_owned()])]
+        );
+        assert_eq!(run.other, ["updating"]);
+    }
+
+    #[test]
+    fn what_is_never_listed_is_said() {
+        for words in ["user units", "secret changed under sysusers or userborn"] {
+            assert!(NOT_LISTED.contains(words), "{words}");
+        }
+    }
+
+    #[test]
+    fn the_validity_question_is_one_command_over_the_paths() {
+        let path = StorePath::new(SYSTEM).unwrap();
+        let script = invalid_paths_script([&path].into_iter());
+        assert_eq!(
+            script
+                .matches("nix-store --check-validity --print-invalid")
+                .count(),
+            1
+        );
+        assert!(script.ends_with(&format!("<<'AUSPEX_PATHS'\n{SYSTEM}\nAUSPEX_PATHS\n")));
     }
 }

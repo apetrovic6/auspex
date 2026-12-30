@@ -48,6 +48,7 @@ use auspex_effects::deploylog::{
     ActionId, ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, Made, NewAction,
     OpenParams, Outcome,
 };
+use auspex_effects::dryrun::LOCK_SECONDS;
 use auspex_effects::fleetlock::{self, FleetLock};
 use auspex_effects::freeze::FreezeStore;
 use auspex_effects::nix::EvalItem;
@@ -1390,7 +1391,7 @@ impl Shell {
         self.log_row(NewAction {
             kind: match op.kind {
                 ActionKind::Update => LoggedKind::Deploy,
-                // A preview is never logged (see `perform`).
+                // Its row says "preview" in the detail.
                 ActionKind::Build | ActionKind::Preview => LoggedKind::Build,
                 ActionKind::Reboot => LoggedKind::Reboot,
             },
@@ -1735,6 +1736,7 @@ impl Shell {
             // that was tried.
             let gate_refused = gate.is_err();
             let started = AtomicBool::new(false);
+            let may_hold = AtomicBool::new(false);
             let (logged, ran) = if let Err(reason) = gate {
                 (None, Ok(Did::Ran(Ok(Err(reason)))))
             } else if op.kind == ActionKind::Reboot {
@@ -1742,11 +1744,12 @@ impl Shell {
                 let ran = guarded(shell.reboot(&op, &token, key)).await;
                 (logged, ran.map(Did::Reboot))
             } else if op.kind == ActionKind::Preview {
-                // Not in the action log: it changes nothing, and the log's schema lists its
-                // kinds, which an older auspex sharing the file reads.
+                // Logged: it builds and copies. As a `build`, which the log's schema and an
+                // older auspex sharing the file already know.
+                let logged = Some(shell.log_action(&op));
                 let say = |stream, text: &str| shell.output.push_to(key, stream, text);
-                let ran = guarded(shell.backend.dry_run(&op, &token, &say)).await;
-                (None, ran.map(Did::Preview))
+                let ran = guarded(shell.backend.dry_run(&op, &may_hold, &token, &say)).await;
+                (logged, ran.map(Did::Preview))
             } else {
                 // A machine of an update of all has its row open already when it was drained, and
                 // closes it when its run ends (with the wait, the uncordon); a lone `u` or `b` has
@@ -1777,14 +1780,17 @@ impl Shell {
             };
             shell.forget(op.id);
             let started = started.load(Ordering::SeqCst);
-            let end = match ran {
+            let mut end = match ran {
                 Ok(Did::Ran(ran)) => {
                     action_end(&shell.output, key, &op, gate_refused, started, ran)
                 }
                 Ok(Did::Reboot(end)) => reboot_end(&shell.output, key, end),
-                Ok(Did::Preview(ran)) => preview_end(&shell.output, key, ran),
+                Ok(Did::Preview(ran)) => preview_end(&shell.output, key, &op.machine, ran),
                 Err(why) => panicked_end(&shell.output, key, &op, gate_refused, started, &why),
             };
+            if may_hold.load(Ordering::SeqCst) {
+                end.switch_lock = Some(switch_lock_until());
+            }
             if key.is_none() {
                 shell.output.finish(&ended_line(&end));
             }
@@ -1802,24 +1808,53 @@ impl Shell {
             // The result is the action's. The row is a record of it: a closed receiver (the
             // log task gave up) is not an error here.
             if let Some(logged) = logged {
-                let _ = logged.send(Outcome {
-                    result: match end.result {
-                        ActionResult::Succeeded => LoggedResult::Succeeded,
-                        // A refused action is never logged (it has no row); `Failed` is only
-                        // what this match needs to say.
-                        ActionResult::Failed | ActionResult::Refused => LoggedResult::Failed,
-                        ActionResult::TimedOut => LoggedResult::TimedOut,
-                        ActionResult::Cancelled => LoggedResult::Cancelled,
-                    },
-                    exit_code: end.exit_code,
-                    detail: (!end.summary.is_empty()).then(|| end.summary.join(" | ")),
-                });
+                let _ = logged.send(outcome_of(op.kind, &end));
             }
             if matches!(end.result, ActionResult::Cancelled | ActionResult::Refused) {
                 shell.notifier.forget(op.id);
             }
+            let held = end.switch_lock.is_some();
             answer(&shell, end);
+            if held {
+                shell.release_switch_lock(op.machine.clone(), op.id);
+            }
         });
+    }
+
+    /// Tells the core, once a switch lock a preview may have left behind must be free.
+    fn release_switch_lock(self: &Arc<Self>, machine: String, id: RequestId) {
+        let shell = Arc::clone(self);
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(LOCK_SECONDS)) => {
+                    shell.send(Event::SwitchLockFree { machine, id });
+                }
+                () = shell.root.cancelled() => {}
+            }
+        });
+    }
+}
+
+/// How a row of the action log ends. A preview is logged as a `build`, so its detail says
+/// what it was.
+fn outcome_of(kind: ActionKind, end: &ActionEnd) -> Outcome {
+    let said = end.summary.join(" | ");
+    let said = if kind == ActionKind::Preview && end.result != ActionResult::Succeeded {
+        format!("preview: {said}")
+    } else {
+        said
+    };
+    Outcome {
+        result: match end.result {
+            ActionResult::Succeeded => LoggedResult::Succeeded,
+            // A refused action is never logged (it has no row); `Failed` is only what this
+            // match needs to say.
+            ActionResult::Failed | ActionResult::Refused => LoggedResult::Failed,
+            ActionResult::TimedOut => LoggedResult::TimedOut,
+            ActionResult::Cancelled => LoggedResult::Cancelled,
+        },
+        exit_code: end.exit_code,
+        detail: (!end.summary.is_empty()).then_some(said),
     }
 }
 
@@ -1862,12 +1897,13 @@ enum Did {
 fn preview_end(
     output: &Output,
     key: Option<u64>,
+    machine: &str,
     ran: Result<Result<Vec<String>, String>, Cancelled>,
 ) -> ActionEnd {
     let (result, summary, preview) = match ran {
         Ok(Ok(lines)) => (
             ActionResult::Succeeded,
-            "the dry run is over".to_owned(),
+            format!("preview: copied to {machine}, dry run as root"),
             Some(lines),
         ),
         Ok(Err(why)) => {
@@ -1882,7 +1918,16 @@ fn preview_end(
         summary: vec![summary],
         explanation: None,
         preview,
+        switch_lock: None,
     }
+}
+
+/// When a switch lock left behind now must be free, rounded up to the minute shown.
+fn switch_lock_until() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    auspex_domain::history::utc(i64::try_from(now + LOCK_SECONDS + 59).unwrap_or(i64::MAX))
 }
 
 /// How a reboot ended, in the words of the status bar, the Log tab and the action log.
@@ -1947,6 +1992,7 @@ fn reboot_end(output: &Output, key: Option<u64>, end: RebootEnd) -> ActionEnd {
         summary: vec![why],
         explanation: None,
         preview: None,
+        switch_lock: None,
     }
 }
 
@@ -1980,6 +2026,7 @@ fn action_end(
                 summary: vec![reason],
                 explanation: None,
                 preview: None,
+                switch_lock: None,
             }
         }
         // Stopped before `clan` was spawned (while the pinned one was being resolved), in a roll:
@@ -1994,6 +2041,7 @@ fn action_end(
                 summary: vec![reason],
                 explanation: None,
                 preview: None,
+                switch_lock: None,
             }
         }
         Err(Cancelled) => ActionEnd {
@@ -2002,6 +2050,7 @@ fn action_end(
             summary: summary(),
             explanation: None,
             preview: None,
+            switch_lock: None,
         },
         Ok(Err(reason)) => {
             output.push_to(key, Stream::Note, &reason);
@@ -2011,6 +2060,7 @@ fn action_end(
                 summary: vec![reason],
                 explanation: None,
                 preview: None,
+                switch_lock: None,
             }
         }
         Ok(Ok(run)) => {
@@ -2040,6 +2090,7 @@ fn action_end(
                     .and_then(|lines| auspex_domain::act::explain_ssh_failure(&lines))
                     .map(|e| e.line()),
                 preview: None,
+                switch_lock: None,
             }
         }
     }
@@ -2606,6 +2657,26 @@ if [ ! -e '{first}' ]; then : > '{first}'; exec sleep 300; fi
     /// can take minutes) has done nothing to the machine: in a roll it is a refusal, so the
     /// drained node is given back. After the spawn it is a cancellation, and the node stays
     /// cordoned; and a lone `u` or a build has no node to give back and says what happened.
+    #[test]
+    fn a_previews_row_says_that_it_was_a_preview() {
+        let ran = Ok(Ok(Vec::new()));
+        let done = preview_end(&Output::default(), None, "luna", ran);
+        let row = outcome_of(ActionKind::Preview, &done);
+        assert_eq!(
+            row.detail.as_deref(),
+            Some("preview: copied to luna, dry run as root")
+        );
+        let failed = preview_end(&Output::default(), None, "luna", Ok(Err("no".to_owned())));
+        let row = outcome_of(ActionKind::Preview, &failed);
+        assert_eq!(row.detail.as_deref(), Some("preview: no"));
+    }
+
+    #[test]
+    fn a_cancelled_preview_is_told_as_cancelled_and_not_as_failed() {
+        let end = preview_end(&Output::default(), None, "luna", Err(Cancelled));
+        assert_eq!(end.result, ActionResult::Cancelled);
+    }
+
     #[test]
     fn a_stop_before_clan_was_spawned_is_a_refusal_only_in_a_roll() {
         let request = |kind, log| auspex_core::effects::ActionRequest {

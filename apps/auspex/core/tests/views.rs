@@ -149,6 +149,7 @@ fn an_update_that_ends_drops_each_alike() {
                 summary: Vec::new(),
                 explanation: None,
                 preview: None,
+                switch_lock: None,
             },
         );
         let what = format!("an update with {view:?} open");

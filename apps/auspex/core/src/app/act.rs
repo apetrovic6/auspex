@@ -311,7 +311,7 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
         typed,
         lines: match confirm {
             Confirm::UpdateAll(planned) => planned.lines(),
-            Confirm::Preview { machine, .. } => super::preview::explanation(machine),
+            Confirm::Preview { machine, .. } => super::preview::explanation(model, machine),
             // The commit (and the digest of the changes) the update is held to at the `y`, so a
             // refusal that names commits is checkable against what was shown.
             Confirm::Update { answer, review, .. } if review.refusals.is_empty() => {
@@ -541,6 +541,11 @@ fn known_row<'a>(model: &'a Model, machine: &str) -> Result<&'a super::Row, Stri
 /// pending system the machine's evaluation produced.
 pub(super) fn check(model: &Model, kind: ActionKind, machine: &str) -> Result<Shown, String> {
     let row = known_row(model, machine)?;
+    if kind == ActionKind::Update
+        && let Some(why) = super::preview::held(model, machine)
+    {
+        return Err(why);
+    }
     // A frozen machine is never updated, and neither is any machine while it is unknown which
     // are frozen (`freeze.rs`): the question is asked here, so it is asked again at the `y`.
     if kind == ActionKind::Update
@@ -586,6 +591,7 @@ pub(super) fn check(model: &Model, kind: ActionKind, machine: &str) -> Result<Sh
 /// `u` has passed [`check`]: asks the shell for what the checks need, and shows that they are
 /// running. The dialog proper opens when [`preflight_answered`] has the answer.
 fn start_checks(model: &mut Model, machine: String, shown: Shown) -> Command<Effect, Event> {
+    let target = model.target_of(&machine);
     let mut commands = drop_confirm(model);
     let (flake, timeout_seconds) = model.config.as_ref().map_or_else(
         || (String::new(), 0),
@@ -605,6 +611,7 @@ fn start_checks(model: &mut Model, machine: String, shown: Shown) -> Command<Eff
             machine,
             flake,
             store_path: shown.store_path,
+            target,
             timeout_seconds,
         })
         .then_send(move |answer| Event::PreflightAnswered { id, answer }),
@@ -728,6 +735,9 @@ pub(super) fn review(model: &Model, machine: &str, answer: &PreflightAnswer) -> 
 /// health or pending update, only that it is the machine named and may be touched.
 fn reboot_check(model: &Model, machine: &str) -> Result<(), String> {
     let row = known_row(model, machine)?;
+    if let Some(why) = super::preview::held(model, machine) {
+        return Err(why);
+    }
     if let Some(why) = model.freeze.refusal(machine, "rebooting") {
         return Err(why);
     }
@@ -1617,7 +1627,7 @@ pub(super) fn ended(model: &mut Model, id: RequestId, end: ActionEnd) -> Command
     }
     commands.extend(super::notify::ended(kind, &machine, result, id));
     if kind == ActionKind::Preview {
-        super::preview::ended(model, &machine, &end_of_preview);
+        super::preview::ended(model, &machine, id, &end_of_preview);
     }
     // A build or a preview changes nothing that is read of the machine; an update or a reboot
     // may have, however it ended.
@@ -1739,6 +1749,8 @@ pub(super) fn event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         Event::RebootSelected => request(model, ActionKind::Reboot),
         Event::PreviewAsked => super::preview::asked(model),
         Event::PreviewClosed => super::preview::close(model),
+        Event::UpdatePreviewed { machine } => super::preview::update(model, machine),
+        Event::SwitchLockFree { machine, id } => super::preview::released(model, &machine, id),
         Event::UpdateAll => roll::request(model),
         Event::KubeAnswered { id, answer } => {
             roll::kube_answered(model, id, &answer).unwrap_or_else(Command::done)

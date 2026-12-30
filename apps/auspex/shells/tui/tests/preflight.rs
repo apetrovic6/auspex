@@ -241,6 +241,7 @@ const DIGEST: &str = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3
 
 fn request(flake: &str) -> PreflightRequest {
     PreflightRequest {
+        target: None,
         id: RequestId(1),
         machine: "luna".to_owned(),
         flake: flake.to_owned(),

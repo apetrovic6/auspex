@@ -1449,6 +1449,7 @@ fn after_an_update_the_machines_closure_is_forgotten_until_it_is_fetched_again()
             summary: Vec::new(),
             explanation: None,
             preview: None,
+            switch_lock: None,
         },
     );
     // luna is probed and evaluated again, and answers; the preview is not asked again.

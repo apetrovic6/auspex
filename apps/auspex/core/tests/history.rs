@@ -163,6 +163,7 @@ fn deploy(shell: &mut Shell, result: ActionResult) {
             summary: Vec::new(),
             explanation: None,
             preview: None,
+            switch_lock: None,
         },
     );
 }
@@ -288,6 +289,7 @@ fn a_refresh_or_the_next_action_forgets_a_deploy_not_yet_seen() {
             summary: Vec::new(),
             explanation: None,
             preview: None,
+            switch_lock: None,
         },
     );
     // The last probe asked for: the one before it was cancelled, and its answer is not read.

@@ -603,6 +603,8 @@ pub struct PreflightRequest {
     pub flake: String,
     /// The pending toplevel, whose closure is sized.
     pub store_path: StorePath,
+    /// The machine, to ask which of that closure it has already.
+    pub target: Option<String>,
     /// `timeouts.diff`.
     pub timeout_seconds: u64,
 }
@@ -814,6 +816,9 @@ pub struct ActionEnd {
     /// A preview that succeeded: the lines the dry run printed, sanitised, which the core reads
     /// with [`auspex_domain::restarts::parse`].
     pub preview: Option<Vec<String>>,
+    /// Set by a preview that lost sight of its dry run, which may then hold the switch lock of
+    /// the machine: until when. The shell sends [`crate::Event::SwitchLockFree`] at that time.
+    pub switch_lock: Option<String>,
 }
 
 impl Operation for ActionRequest {

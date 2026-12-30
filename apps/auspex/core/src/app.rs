@@ -189,6 +189,18 @@ pub enum Event {
     PreviewAsked,
     /// The preview was closed.
     PreviewClosed,
+    /// `u` in the preview: update the machine that was previewed, not the selected one.
+    UpdatePreviewed {
+        /// The preview's machine.
+        machine: String,
+    },
+    /// The shell's time for a switch lock left behind by a preview is over.
+    SwitchLockFree {
+        /// The machine.
+        machine: String,
+        /// The preview's request.
+        id: RequestId,
+    },
     /// The shell's preview query `id` now holds a preview slot, so its `timeouts.diff` clock
     /// has started. A query that never gets here before [`Event::PreviewDeadlinePassed`] is
     /// failed as having had no slot, not as having timed out. Ignored when stale.
@@ -659,6 +671,27 @@ struct Row {
 }
 
 impl Row {
+    /// A scanned machine, for a test inside the crate.
+    #[cfg(test)]
+    const fn new(
+        machine: Machine,
+        target: Result<ResolvedTarget, ResolveError>,
+        probe: ProbeOutcome,
+        eval: EvalOutcome,
+    ) -> Self {
+        Self {
+            machine,
+            target,
+            probe: Some(probe),
+            eval: Some(eval),
+            cache: NarCache::NotApplicable,
+            diff: DiffSlot::Idle,
+            behind: None,
+            files: None,
+            deployed_paths: None,
+        }
+    }
+
     /// The domain's facts for this row. `outstanding` says which fleet-wide queries that
     /// feed it (Prometheus, Alertmanager) are still out.
     const fn facts(&self, outstanding: Outstanding) -> MachineFacts<'_> {
@@ -772,6 +805,11 @@ pub struct Model {
     /// The option diff: what was asked and what is kept of it (`app/access.rs`).
     access: access::Store,
     preview: Option<preview::Preview>,
+    /// Machines whose switch lock a preview's dry run may still hold, until the shell says the
+    /// time is over ([`Event::SwitchLockFree`]): the preview's request, and until when.
+    holds: BTreeMap<String, (RequestId, String)>,
+    /// Machines whose vars, when last read, had one missing.
+    missing_vars: BTreeSet<String>,
 }
 
 impl Model {
@@ -880,6 +918,15 @@ impl Model {
             })
     }
 
+    /// The ssh target of `name`, when it has a usable one.
+    fn target_of(&self, name: &str) -> Option<String> {
+        self.rows
+            .iter()
+            .find(|r| r.machine.name == name)
+            .and_then(|r| r.target.as_ref().ok())
+            .map(|t| t.target.to_string())
+    }
+
     fn names(&self) -> Vec<&str> {
         self.rows.iter().map(|r| r.machine.name.as_str()).collect()
     }
@@ -974,6 +1021,7 @@ impl App for Auspex {
         let mut commands = access::reap(model);
         commands.extend(vars::yield_clan(model));
         preview::reap(model);
+        preview::announce(model);
         // Whether to ask for, or give up, a count of the commits touching a machine's files.
         let mut later = files::schedule(model);
         // And any event may be the one that settles the refresh.
@@ -1246,6 +1294,8 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
         | Event::RebootSelected
         | Event::PreviewAsked
         | Event::PreviewClosed
+        | Event::UpdatePreviewed { .. }
+        | Event::SwitchLockFree { .. }
         | Event::UpdateAll
         | Event::KubeAnswered { .. }
         | Event::AwaitAnswered { .. }
@@ -2324,6 +2374,8 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::AccessViewClosed
         | Event::PreviewAsked
         | Event::PreviewClosed
+        | Event::UpdatePreviewed { .. }
+        | Event::SwitchLockFree { .. }
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll

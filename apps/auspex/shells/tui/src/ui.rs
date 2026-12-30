@@ -74,6 +74,9 @@ pub struct Ui {
     /// first did. A question is answered only after it has been on screen for
     /// [`QUESTION_DWELL`]: see [`Ui::key`].
     pub confirm_seen: Option<(u64, Instant)>,
+    /// The preview the last frame drew (its machine and system), and when a frame first did. It
+    /// opens by itself, so it takes no key before [`QUESTION_DWELL`] has passed.
+    pub preview_seen: Option<(String, Instant)>,
 }
 
 /// How long a question must have been on screen, whole, before a key may answer it.
@@ -100,7 +103,7 @@ impl Ui {
         keymap: &Keymap,
         now: Instant,
     ) -> Vec<Event> {
-        if self.question_unseen(view, now) {
+        if self.question_unseen(view, now) || self.preview_unseen(view, now) {
             return Vec::new();
         }
         let query = view
@@ -143,6 +146,17 @@ impl Ui {
             events.extend(self.key(Key::char(c), view, since_refresh, keymap, now));
         }
         events
+    }
+
+    /// A preview is over the screen and was drawn less than [`QUESTION_DWELL`] ago: the key
+    /// was meant for what it covered.
+    fn preview_unseen(&self, view: &ViewModel, now: Instant) -> bool {
+        view.confirm.is_none()
+            && !self.input.typing(view.inspector.is_some())
+            && view.preview.as_ref().is_some_and(|p| {
+                !matches!(&self.preview_seen, Some((seen, since))
+                    if *seen == p.system && now.saturating_duration_since(*since) >= QUESTION_DWELL)
+            })
     }
 
     /// A question is open that has not been on screen, whole, for [`QUESTION_DWELL`] at `now`.
@@ -294,7 +308,16 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
             .draw(frame, over, inspector, theme, ui.frame, ctx.now);
     }
     // It opens by itself when its answer arrives, so it lies over whatever is open.
-    if let Some(preview) = &view.preview {
+    let typing = ui.input.typing(view.inspector.is_some());
+    ui.preview_seen = match (&view.preview, typing) {
+        (Some(p), false) => match ui.preview_seen.take() {
+            Some((seen, since)) if seen == p.system => Some((seen, since)),
+            _ => Some((p.system.clone(), ctx.now)),
+        },
+        _ => None,
+    };
+    if let Some(preview) = view.preview.as_ref().filter(|_| !typing) {
+        ui.input.preview_of.clone_from(&preview.machine);
         let over = Rect {
             height: main.height + prompt_row.height,
             ..main

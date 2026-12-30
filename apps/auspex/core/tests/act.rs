@@ -89,6 +89,7 @@ fn end(result: ActionResult, code: Option<i32>) -> ActionEnd {
         summary: vec!["the last line".to_owned()],
         explanation: None,
         preview: None,
+        switch_lock: None,
     }
 }
 

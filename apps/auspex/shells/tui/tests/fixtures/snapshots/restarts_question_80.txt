@@ -2,14 +2,14 @@
 │ ✓    alfrost                         in sync                                 │
 │ ✓    callisto                        in sync                                 │
 │ ✓⚠   cerberus                        in sync                                 │
-│ ↑    cypramundi                      update pending                          │
 │┌ confirm ───────────────────────────────────────────────────────────────────┐│
 ││it builds the pending system here, copies it to luna, and runs that         ││
 ││  system's switch-to-configuration dry-activate there as root.              ││
-││nothing is switched; no profile and no boot entry changes. The dry run      ││
-││  does run the activation snippets that say they support it.                ││
-││stopping it leaves what was copied; a dry run already started may go on     ││
-││  for up to 120 s.                                                          ││
+││no switch, no profile, no boot entry. But on luna the users script resets   ││
+││  the modes of /root and /home, and sops-nix leaves the new secrets         ││
+││  decrypted in /run/secrets.d (and removes /run/secrets if it is no link).  ││
+││stopping it leaves the copy; a started dry run may go on, holding the       ││
+││  switch lock, for up to 130 s.                                             ││
 ││                                                                            ││
 ││preview what the update of luna would restart? y/N                          ││
 ││                                                                            ││

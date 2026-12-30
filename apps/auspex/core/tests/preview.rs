@@ -6,6 +6,7 @@ mod support;
 use auspex_core::effects::{ActionEnd, ActionKind, ActionRequest, ActionResult, EvalAnswer};
 use auspex_core::{Config, ConfirmKind, Event, PreflightAnswer};
 use auspex_domain::preflight::TreeState;
+use auspex_domain::vars::{VarRow, VarStatus, VarsReport, Wrong};
 use crux_core::Request;
 use support::{Shell, clean_preflight, evaluated, observed, path};
 
@@ -25,6 +26,10 @@ fn new(m: &str) -> String {
 
 /// The three scanned to the end, in act mode, luna selected.
 fn settled() -> Shell {
+    settled_with(FLEET)
+}
+
+fn settled_with(fleet: &str) -> Shell {
     let mut s = Shell::new();
     let config = Config {
         flake: "/fleet".to_owned(),
@@ -32,14 +37,16 @@ fn settled() -> Shell {
         local_system: "x86_64-linux".to_owned(),
         ..Config::default()
     };
-    s.start_with(config, FLEET);
+    s.start_with(config, fleet);
     let mut eval = s.take_eval();
     for m in ["luna", "sol", "terra"] {
         s.eval_item(&mut eval, m, evaluated(m, &new(m)));
     }
     s.resolve(&mut eval, EvalAnswer::Finished { error: None });
     for m in ["luna", "sol", "terra"] {
-        s.probe(m, observed(&old(m), ""));
+        if s.probes.iter().any(|p| p.operation.machine == m) {
+            s.probe(m, observed(&old(m), ""));
+        }
     }
     s.send(Event::ToggleAct);
     s.send(Event::ConfirmAnswer(true));
@@ -67,6 +74,7 @@ fn end(result: ActionResult, lines: Option<&[&str]>) -> ActionEnd {
         summary: vec!["why it failed".to_owned()],
         explanation: None,
         preview: lines.map(|l| l.iter().map(|s| (*s).to_owned()).collect()),
+        switch_lock: None,
     }
 }
 
@@ -94,8 +102,7 @@ fn tab_says_what_will_happen_and_runs_nothing_before_the_yes() {
         "builds the pending system here",
         "copies it to luna",
         "dry-activate there as root",
-        "nothing is switched",
-        "no profile and no boot entry changes",
+        "no switch, no profile, no boot entry",
     ] {
         assert!(said.contains(words), "{words}: {said}");
     }
@@ -192,21 +199,197 @@ fn a_fleet_read_again_drops_the_answer() {
 }
 
 #[test]
-fn where_clan_would_not_build_here_the_reason_is_said_and_the_dialog_stays() {
-    for (downs, why) in [
-        (1, "builds it on the machine itself"),
-        (2, "builds it on root@builder"),
+fn the_question_says_where_clan_would_build_and_previews_all_the_same() {
+    for (downs, said) in [
+        (0, None),
+        (
+            1,
+            Some("the inventory names no deploy.buildHost, so clan may build"),
+        ),
+        (2, Some("clan would build this on root@builder")),
     ] {
         let mut s = settled();
         for _ in 0..downs {
             s.send(Event::MoveDown(1));
         }
         tab(&mut s, clean_preflight());
-        assert!(notice(&s).contains(why), "{}", notice(&s));
-        assert_eq!(kind(&s), Some(ConfirmKind::Update));
-        s.send(Event::ConfirmAnswer(true));
-        assert_eq!(s.take_action().operation.kind, ActionKind::Update);
+        assert_eq!(kind(&s), Some(ConfirmKind::Preview), "{}", notice(&s));
+        let lines = s.view().confirm.unwrap().lines.join(" ");
+        assert!(lines.contains("modes of /root and /home"), "{lines}");
+        assert!(lines.contains("/run/secrets.d"), "{lines}");
+        match said {
+            Some(words) => {
+                assert!(lines.contains(words), "{lines}");
+                assert!(lines.contains("the update will use this build"), "{lines}");
+            }
+            None => assert!(!lines.contains("would build this"), "{lines}"),
+        }
     }
+}
+
+#[test]
+fn u_in_the_preview_updates_the_previewed_machine_and_not_the_selected_one() {
+    let mut s = settled();
+    let mut action = started(&mut s);
+    s.send(Event::MoveDown(1));
+    s.resolve(&mut action, end(ActionResult::Succeeded, Some(SAID)));
+    assert_eq!(s.view().preview.unwrap().machine, "luna");
+    s.send(Event::UpdatePreviewed {
+        machine: "luna".to_owned(),
+    });
+    assert!(s.view().preview.is_none());
+    assert_eq!(
+        s.view().selected,
+        s.view()
+            .report
+            .machines
+            .iter()
+            .position(|m| m.name == "luna")
+    );
+    assert_eq!(s.take_preflight().operation.machine, "luna");
+
+    let mut s = settled();
+    s.send(Event::UpdatePreviewed {
+        machine: "gone".to_owned(),
+    });
+    assert!(
+        notice(&s).contains("gone cannot be selected"),
+        "{}",
+        notice(&s)
+    );
+    assert!(s.preflights.is_empty());
+}
+
+#[test]
+fn an_answer_behind_a_question_is_said_once_the_question_is_closed() {
+    let mut s = settled();
+    let mut action = started(&mut s);
+    s.send(Event::Quit);
+    s.resolve(&mut action, end(ActionResult::Succeeded, Some(SAID)));
+    assert!(s.view().preview.is_none(), "not over a question");
+    assert_eq!(kind(&s), Some(ConfirmKind::Quit));
+    s.send(Event::ConfirmAnswer(false));
+    assert!(s.view().preview.is_none());
+    assert_eq!(notice(&s), "the preview of luna is ready: u, then Tab");
+}
+
+#[test]
+fn a_dry_run_lost_sight_of_holds_its_machine_until_the_lock_can_be_free() {
+    let mut s = settled();
+    let mut action = started(&mut s);
+    let id = action.operation.id;
+    let mut lost = end(ActionResult::Failed, None);
+    lost.switch_lock = Some("2026-12-30 12:03Z".to_owned());
+    s.resolve(&mut action, lost);
+    assert!(
+        notice(&s).contains("wait until 2026-12-30 12:03Z"),
+        "{}",
+        notice(&s)
+    );
+    assert!(!notice(&s).contains("as before"), "{}", notice(&s));
+    for event in [Event::UpdateSelected, Event::RebootSelected] {
+        s.send(event);
+        assert!(notice(&s).contains("switch lock of luna"), "{}", notice(&s));
+        assert!(s.view().confirm.is_none() && s.preflights.is_empty());
+    }
+    // Another machine is not held.
+    s.send(Event::MoveDown(1));
+    s.send(Event::UpdateSelected);
+    assert_eq!(s.preflights.len(), 1);
+    s.send(Event::ConfirmAnswer(false));
+    s.preflights.clear();
+    s.send(Event::MoveUp(1));
+    // The end of an earlier hold lifts nothing.
+    s.send(Event::SwitchLockFree {
+        machine: "luna".to_owned(),
+        id: auspex_core::effects::RequestId(id.0 + 1000),
+    });
+    s.send(Event::UpdateSelected);
+    assert!(s.preflights.is_empty());
+    s.send(Event::SwitchLockFree {
+        machine: "luna".to_owned(),
+        id,
+    });
+    s.send(Event::UpdateSelected);
+    assert_eq!(s.preflights.len(), 1);
+}
+
+#[test]
+fn an_update_of_all_leaves_a_held_machine_out() {
+    let mut s = settled();
+    let mut action = started(&mut s);
+    let mut lost = end(ActionResult::Failed, None);
+    lost.switch_lock = Some("2026-12-30 12:03Z".to_owned());
+    s.resolve(&mut action, lost);
+    s.send(Event::UpdateAll);
+    let lines = s.view().confirm.expect("the plan").lines.join("\n");
+    assert!(
+        lines.contains("skipped luna: a preview's dry run"),
+        "{lines}"
+    );
+}
+
+#[test]
+fn a_freeze_that_came_while_the_question_was_open_stops_the_preview() {
+    let mut s = settled();
+    tab(&mut s, clean_preflight());
+    s.send(Event::ToggleFreeze);
+    s.send(Event::ConfirmAnswer(true));
+    assert!(s.actions.is_empty() && s.lock_requests.is_empty());
+    assert!(notice(&s).contains("frozen"), "{}", notice(&s));
+}
+
+#[test]
+fn a_freeze_that_came_while_the_lock_was_taken_gives_the_lock_back() {
+    let mut s = settled();
+    s.hold_lock = true;
+    tab(&mut s, clean_preflight());
+    s.send(Event::ConfirmAnswer(true));
+    s.send(Event::ToggleFreeze);
+    let mut lock = s.held_locks.remove(0);
+    let id = lock.operation.id;
+    s.resolve(&mut lock, Ok(()));
+    assert!(s.actions.is_empty());
+    assert_eq!(s.unlocks, [id]);
+    assert!(notice(&s).contains("frozen"), "{}", notice(&s));
+}
+
+#[test]
+fn act_mode_turned_off_while_the_lock_was_taken_starts_nothing() {
+    let mut s = settled();
+    s.hold_lock = true;
+    tab(&mut s, clean_preflight());
+    s.send(Event::ConfirmAnswer(true));
+    s.send(Event::ToggleAct);
+    let mut lock = s.held_locks.remove(0);
+    let id = lock.operation.id;
+    s.resolve(&mut lock, Ok(()));
+    assert!(s.actions.is_empty());
+    assert_eq!(s.unlocks, [id]);
+}
+
+#[test]
+fn a_missing_var_is_said_before_the_preview() {
+    let mut s = settled();
+    s.send(Event::Vars);
+    let mut request = s.vars.pop().unwrap();
+    let report = VarsReport {
+        rows: vec![VarRow {
+            generator: "token".to_owned(),
+            status: VarStatus::Missing,
+            shared: None,
+            wrong: Wrong::default(),
+            only_in_check: false,
+        }],
+        check_note: None,
+        list_note: None,
+        list_cut: false,
+    };
+    s.resolve(&mut request, Ok(report));
+    s.send(Event::VarsClose);
+    tab(&mut s, clean_preflight());
+    let lines = s.view().confirm.unwrap().lines.join(" ");
+    assert!(lines.contains("a var of luna is missing"), "{lines}");
 }
 
 #[test]
