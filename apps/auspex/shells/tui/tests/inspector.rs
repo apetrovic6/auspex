@@ -220,6 +220,63 @@ async fn q_leaves_and_ctrl_c_quits() {
     assert!(v.shell.view().quit);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_panel_beside_the_tree_and_over_it() {
+    let mut v = View::open().await;
+    v.go("config.networking").await;
+    v.key(KeyCode::Enter).await;
+    v.go("config.networking.hostName").await;
+    v.keys("p").await;
+    let narrow = v.frame();
+    assert!(narrow.contains("overridden:"), "{narrow}");
+    expect_file("snapshots", "origin_80.txt", &narrow);
+    let wide = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 120, 40);
+    assert!(wide.contains("domain  null"), "{wide}");
+    expect_file("snapshots", "origin_120.txt", &wide);
+
+    // The tree does not move while the panel is open: the same keys scroll the panel.
+    v.keys("jjG").await;
+    assert_eq!(v.inspector().selected, "config.networking.hostName");
+    let scrolled = v.frame();
+    assert!(scrolled.contains("What the demo says"), "{scrolled}");
+    // Esc closes the panel first and the inspector next.
+    v.key(KeyCode::Esc).await;
+    assert_eq!(v.inspector().panel, None);
+    v.key(KeyCode::Esc).await;
+    assert_eq!(v.shell.view().inspector, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_panel_keeps_a_secret_until_v() {
+    let mut v = View::open().await;
+    for name in ["users", "users.users", "users.users.root"] {
+        v.go(&format!("config.{name}")).await;
+        v.key(KeyCode::Enter).await;
+    }
+    v.go("config.users.users.root.hashedPassword").await;
+    v.keys("p").await;
+    let all = |v: &View| {
+        format!(
+            "{:?}",
+            v.inspector()
+                .panel
+                .map(|p| p.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>())
+        )
+    };
+    assert!(!all(&v).contains("$y$demo"), "{}", all(&v));
+    assert!(all(&v).contains("hidden (v shows it)"), "{}", all(&v));
+    assert!(!format!("{:?}", v.inspector()).contains(SECRET));
+    v.keys("v").await;
+    assert!(all(&v).contains(SECRET), "{}", all(&v));
+    assert!(all(&v).contains("an-older-one"), "{}", all(&v));
+    assert!(!format!("{:?}", v.inspector()).contains(SECRET));
+    v.keys("v").await;
+    assert!(!all(&v).contains("$y$demo"), "{}", all(&v));
+    assert!(v.shell.view().inspector.is_some());
+    v.keys("q").await;
+    assert_eq!(v.inspector().panel, None);
+}
+
 /// Real time: the children are real processes.
 #[tokio::test(flavor = "multi_thread")]
 async fn esc_and_quit_leave_no_nix_behind() {

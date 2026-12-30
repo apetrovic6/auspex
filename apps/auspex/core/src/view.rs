@@ -149,6 +149,8 @@ pub struct InspectorView {
     /// The revision of the flake, once known.
     pub source: Option<String>,
     pub tree: auspex_domain::inspect::Rows,
+    /// The panel saying where one node's value was set, when open.
+    pub panel: Option<auspex_domain::inspect::PanelView>,
     /// The cursor's node, as a path.
     pub selected: String,
     /// The text names are filtered by.

@@ -4,7 +4,8 @@
 use std::time::{Duration, Instant};
 
 use auspex_core::{Event, InspectEvent, InspectorView};
-use auspex_domain::inspect::{Row, RowKind};
+use auspex_domain::inspect::origin::Tone;
+use auspex_domain::inspect::{PanelView, Row, RowKind};
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -22,9 +23,16 @@ const DETAIL_ROWS: usize = 4;
 /// After this long a running evaluation can be given up with `x`.
 const SLOW: Duration = Duration::from_secs(2);
 
+/// From this width the panel sits beside the tree; below it, over it.
+const SPLIT_COLUMNS: u16 = 100;
+
 /// The shell's own state of the view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inspector {
+    /// The panel saying where a value was set is open: keys are its own.
+    pub panel: bool,
+    /// The panel's first line shown.
+    scroll: usize,
     /// `/` is open: printable keys are the filter's.
     pub typing: bool,
     /// The filter as typed.
@@ -46,6 +54,9 @@ fn send(event: InspectEvent) -> Vec<Event> {
 impl Inspector {
     /// One key while the view is open.
     pub fn key(&mut self, key: Key, keymap: &Keymap) -> Vec<Event> {
+        if self.panel {
+            return self.panel_key(key, keymap);
+        }
         let page = isize::try_from(self.page.max(1)).unwrap_or(1);
         // Keys that move the cursor work while typing too.
         match key.code {
@@ -86,6 +97,10 @@ impl Inspector {
             }
             KeyCode::Esc => return send(InspectEvent::Close),
             KeyCode::Char('v') if !key.ctrl => return send(InspectEvent::Reveal),
+            KeyCode::Char('p') if !key.ctrl => {
+                self.scroll = 0;
+                return send(InspectEvent::Origin);
+            }
             KeyCode::Char('x') if !key.ctrl && self.slow(Instant::now()) => {
                 return send(InspectEvent::GiveUp);
             }
@@ -127,6 +142,52 @@ impl Inspector {
         }
     }
 
+    /// A key while the panel is open. The tree does not move, so nothing is queued: the keys
+    /// that moved it scroll the panel.
+    fn panel_key(&mut self, key: Key, keymap: &Keymap) -> Vec<Event> {
+        if key == Key::ctrl('c') {
+            return vec![Event::Quit];
+        }
+        let half = self.page / 2 + 1;
+        match key.code {
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(self.page.max(1)),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(self.page.max(1)),
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::End => self.scroll = usize::MAX,
+            KeyCode::Esc | KeyCode::Left => return send(InspectEvent::CloseOrigin),
+            KeyCode::Char('p') if !key.ctrl => return send(InspectEvent::CloseOrigin),
+            KeyCode::Char('v') if !key.ctrl => return send(InspectEvent::Reveal),
+            KeyCode::Char('x') if !key.ctrl && self.slow(Instant::now()) => {
+                return send(InspectEvent::GiveUp);
+            }
+            _ => {
+                let mut keys = std::mem::take(&mut self.pending);
+                keys.push(key);
+                match keymap.lookup(&keys) {
+                    Lookup::Prefix => self.pending = keys,
+                    Lookup::None => {}
+                    Lookup::Action(action) => match action {
+                        Action::Down => self.scroll = self.scroll.saturating_add(1),
+                        Action::Up => self.scroll = self.scroll.saturating_sub(1),
+                        Action::HalfPageDown => self.scroll = self.scroll.saturating_add(half),
+                        Action::HalfPageUp => self.scroll = self.scroll.saturating_sub(half),
+                        Action::Top => self.scroll = 0,
+                        Action::Bottom => self.scroll = usize::MAX,
+                        Action::Refresh => return send(InspectEvent::Again),
+                        Action::Quit => return send(InspectEvent::CloseOrigin),
+                        Action::Journal => return vec![Event::Journal],
+                        Action::History => return vec![Event::History],
+                        Action::Vars => return vec![Event::Vars],
+                        _ => {}
+                    },
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Whether the node being evaluated has taken long enough to be given up.
     fn slow(&self, now: Instant) -> bool {
         self.since
@@ -134,7 +195,7 @@ impl Inspector {
             .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= SLOW)
     }
 
-    /// The view, over the whole of `area`.
+    /// The view, over the whole of `area`, the panel beside it or over it.
     pub fn draw(
         &mut self,
         frame: &mut Frame,
@@ -145,6 +206,90 @@ impl Inspector {
         now: Instant,
     ) {
         frame.render_widget(Clear, area);
+        // Once a frame: it remembers since when the same node is being evaluated.
+        let progress = |this: &mut Self, width| this.progress(view, theme, ticks, now, width);
+        let Some(panel) = &view.panel else {
+            self.scroll = 0;
+            self.draw_tree(frame, area, view, theme, progress);
+            return;
+        };
+        if area.width < SPLIT_COLUMNS {
+            self.draw_panel(frame, area, panel, theme, progress);
+            return;
+        }
+        let left = Rect {
+            width: area.width * 2 / 5,
+            ..area
+        };
+        let right = Rect {
+            x: area.x + left.width,
+            width: area.width - left.width,
+            ..area
+        };
+        // The progress is the panel's: the tree is not to be moved.
+        self.draw_tree(frame, left, view, theme, |_, _| Line::default());
+        self.draw_panel(frame, right, panel, theme, progress);
+    }
+
+    fn draw_panel(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        panel: &PanelView,
+        theme: &Theme,
+        progress: impl FnOnce(&mut Self, usize) -> Line<'static>,
+    ) {
+        let width = usize::from(area.width.saturating_sub(2));
+        let title = cut(&format!(" set where: {} ", panel.title), width);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(title, theme.style(Role::Title)))
+            .border_style(theme.style(Role::Dim))
+            .style(theme.base());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let rows = usize::from(inner.height).saturating_sub(2);
+        self.page = rows.max(1);
+        let lines: Vec<Line> = panel
+            .lines
+            .iter()
+            .flat_map(|line| {
+                let style = theme.style(match line.tone {
+                    Tone::Head => Role::Title,
+                    Tone::Text => Role::Text,
+                    Tone::Dim => Role::Dim,
+                    Tone::Error => Role::Error,
+                });
+                wrap_indented(&line.text, width.max(1))
+                    .into_iter()
+                    .map(move |l| Line::from(Span::styled(l, style)))
+            })
+            .collect();
+        self.scroll = self.scroll.min(lines.len().saturating_sub(rows));
+        let more = lines.len() > self.scroll + rows;
+        let mut shown: Vec<Line> = lines.into_iter().skip(self.scroll).take(rows).collect();
+        shown.resize(rows, Line::default());
+        shown.push(progress(self, width));
+        let keys = if more {
+            "↓ more  v reveal  r again  esc close"
+        } else {
+            "↑↓ scroll  v reveal  r again  esc close"
+        };
+        shown.push(Line::from(Span::styled(
+            cut(keys, width),
+            theme.style(Role::Dim),
+        )));
+        frame.render_widget(Paragraph::new(shown), inner);
+    }
+
+    fn draw_tree(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        view: &InspectorView,
+        theme: &Theme,
+        progress: impl FnOnce(&mut Self, usize) -> Line<'static>,
+    ) {
         let title = title(view, usize::from(area.width.saturating_sub(2)));
         let block = Block::default()
             .borders(Borders::ALL)
@@ -214,7 +359,7 @@ impl Inspector {
         }
         detail.resize(detail_rows, Line::default());
         lines.extend(detail);
-        lines.push(self.progress(view, theme, ticks, now, width));
+        lines.push(progress(self, width));
         let keys = if self.typing {
             format!("filter: {}_  (enter keep, esc clear)", self.filter)
         } else {
@@ -294,8 +439,9 @@ fn footer(filter: &str, width: usize) -> String {
         ("← close", 2),
         ("/ filter", 1),
         ("r again", 0),
-        ("v reveal", 4),
-        ("esc leave", 5),
+        ("p origin", 4),
+        ("v reveal", 5),
+        ("esc leave", 6),
     ];
     let mut filtered = if filter.is_empty() {
         String::new()
@@ -308,7 +454,7 @@ fn footer(filter: &str, width: usize) -> String {
         if text.width() <= width {
             return text;
         }
-        let Some(lowest) = keys.iter().map(|(_, p)| *p).min().filter(|p| *p < 4) else {
+        let Some(lowest) = keys.iter().map(|(_, p)| *p).min().filter(|p| *p < 5) else {
             if filtered.is_empty() {
                 return cut(&text, width);
             }
@@ -409,6 +555,7 @@ mod tests {
             },
             selected: String::new(),
             filter: String::new(),
+            panel: None,
             evaluating: None,
             notice: None,
             loading: false,

@@ -57,3 +57,25 @@ fn giving_up_cancels_and_goes_on_with_the_next() {
     };
     assert_eq!(auspex_domain::inspect::show_path("c", &path), "c.b");
 }
+
+#[test]
+fn the_panel_waits_for_the_node_out_goes_first_and_is_cancelled_on_close() {
+    let (mut shell, mut child) = opened();
+    send(&mut shell, InspectEvent::Origin);
+    assert_eq!(shell.inspects.len(), 0, "one request at a time");
+    let answer = Answer {
+        source: None,
+        node: Ok(Value::Scalar("1".to_owned())),
+        loaded: None,
+    };
+    shell.resolve(&mut child, answer);
+    let asked = take(&mut shell);
+    let InspectOp::Origin { path, reveal, .. } = &asked.operation.op else {
+        panic!("not the panel's question");
+    };
+    assert!(path.is_empty() && *reveal);
+    send(&mut shell, InspectEvent::CloseOrigin);
+    assert_eq!(shell.cancels, [asked.operation.id]);
+    let next = take(&mut shell);
+    assert!(matches!(next.operation.op, InspectOp::Eval { .. }));
+}

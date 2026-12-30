@@ -97,6 +97,7 @@ async fn the_fixture_with_a_real_nix_repl() {
                 .map(|a| Segment::Attr((*a).to_owned()))
                 .collect(),
             reveal,
+            origin: false,
             cancel: CancellationToken::new(),
             reply,
         })

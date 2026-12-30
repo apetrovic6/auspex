@@ -18,17 +18,26 @@ use super::{Shell, lock};
 impl Shell {
     pub(super) fn inspect(self: &Arc<Self>, request: Request<InspectRequest>) {
         let op = request.operation.clone();
-        let InspectOp::Eval {
-            flake,
-            machine,
-            class,
-            path,
-            reveal,
-        } = op.op
-        else {
-            // Dropping the sender ends the task, which kills the repl.
-            lock(&self.inspector).take_if(|(s, _)| *s == op.session);
-            return;
+        let (flake, machine, class, path, reveal, origin) = match op.op {
+            InspectOp::Eval {
+                flake,
+                machine,
+                class,
+                path,
+                reveal,
+            } => (flake, machine, class, path, reveal, false),
+            InspectOp::Origin {
+                flake,
+                machine,
+                class,
+                path,
+                reveal,
+            } => (flake, machine, class, path, reveal, true),
+            InspectOp::Close => {
+                // Dropping the sender ends the task, which kills the repl.
+                lock(&self.inspector).take_if(|(s, _)| *s == op.session);
+                return;
+            }
         };
         let jobs = {
             let mut held = lock(&self.inspector);
@@ -55,6 +64,7 @@ impl Shell {
             class,
             path,
             reveal,
+            origin,
             cancel: cancel.clone(),
             reply,
         });

@@ -419,11 +419,12 @@ Press `i` on a machine. Four parts:
 3. A by-file view: every option a chosen file sets.
 4. Compare: one option across machines, or deployed versus pending.
 
-Part 1, the tree, is done (AUS-24; see the README's *The config inspector*). The pieces parts 2 to 4
-build on: the tree and its rules in `auspex-domain::inspect`, the evaluator port
-`Effect::Inspect` and `auspex-effects::inspect` (one `nix repl` per view, `__auspex_f` the flake and
-`__auspex_c` the machine's `config`; provenance will read `options` beside it), and the pane under the
-tree that shows the selected value.
+Parts 1 and 2 are done (AUS-24; see the README's *The config inspector*). What parts 3 and 4 build
+on: the tree and its rules in `auspex-domain::inspect`, the panel in `inspect::origin`, the evaluator
+port `Effect::Inspect` and `auspex-effects::inspect` (one `nix repl` per view: `__auspex_m` is the
+system, `__auspex_c` its `config`). `inspect/origin.rs` there finds an option (`__auspex_find`) and
+every definition of it with its file (`__auspex_raw`), which part 3 can turn around into "every
+option a file sets"; part 4 can ask the same questions of a second machine.
 
 ### Step 7: Polish
 

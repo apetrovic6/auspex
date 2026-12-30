@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use auspex_domain::inspect::{Answer, NAMES_SHOWN, Segment, Value};
+use auspex_domain::inspect::origin::{Declaration, Definition, Meta, Origin};
+use auspex_domain::inspect::{Answer, HIDDEN_ERROR, NAMES_SHOWN, Segment, Value, secret_path};
 use auspex_effects::inspect::Job;
 use auspex_effects::{CancellationToken, Cancelled};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -99,6 +100,92 @@ fn node(machine: &str, path: &[Segment], reveal: bool) -> Result<Value, String> 
     })
 }
 
+/// Where the demo's values were "set": `hostName` has an overridden definition, `virtualHosts`
+/// has a value that throws, and a password's definitions are kept back.
+fn origin(machine: &str, path: &[Segment], reveal: bool) -> Origin {
+    let names: Vec<String> = path
+        .iter()
+        .filter_map(|s| match s {
+            Segment::Attr(a) => Some(a.clone()),
+            Segment::Index(_) => None,
+        })
+        .collect();
+    let root = "/nix/store/00000000000000000000000000000000-source";
+    let module = |name: &str| format!("{root}/modules/{name}.nix");
+    let mine = format!("{root}/machines/{machine}/configuration.nix");
+    let throws = names.last().is_some_and(|n| n == "virtualHosts");
+    let password = names.last().is_some_and(|n| n == "hashedPassword");
+    let (type_name, default, winner, loser) = if password {
+        (
+            "null or string",
+            "null",
+            "\"$y$demo$not-a-real-hash\"",
+            "\"$y$demo$an-older-one\"",
+        )
+    } else if names.last().is_some_and(|n| n == "hostName") {
+        ("string", "\"nixos\"", "", "\"nixos-base\"")
+    } else {
+        (
+            "value",
+            "{ 0 attributes }",
+            "{ 1 attributes }",
+            "{ 0 attributes }",
+        )
+    };
+    let winner = if winner.is_empty() {
+        format!("\"{machine}\"")
+    } else {
+        winner.to_owned()
+    };
+    let hidden = !reveal && secret_path(path);
+    let value_of =
+        |value: String| {
+            if throws {
+                Err("error: The option `services.nginx.virtualHosts' was accessed but has no value \
+                 defined."
+                .to_owned())
+            } else {
+                Ok(vec![value])
+            }
+        };
+    let mut found = Origin {
+        meta: Some(Ok((!names.is_empty()).then(|| Meta {
+            used: path.len(),
+            loc: names.clone(),
+            submodule: names.first().is_some_and(|n| n == "users"),
+            type_name: Some(type_name.to_owned()),
+            has_default: true,
+            has_default_text: false,
+            declarations: vec![Declaration {
+                file: module("options"),
+                line: Some(12),
+            }],
+        }))),
+        state: Some(Ok((100, true))),
+        winners: Some(Ok(vec![mine.clone()])),
+        winner_values: Some(value_of(winner)),
+        default: Some(Ok(default.to_owned())),
+        description: Some(Ok("What the demo says this option is for.".to_owned())),
+        all: Some(Ok(vec![
+            Definition {
+                file: module("base"),
+                priority: 1000,
+            },
+            Definition {
+                file: mine,
+                priority: 100,
+            },
+        ])),
+        loser_values: Some(Ok(vec![loser.to_owned()])),
+        roots: vec![(String::new(), root.to_owned())],
+        hidden: false,
+    };
+    if hidden {
+        found.withhold(HIDDEN_ERROR);
+    }
+    found
+}
+
 async fn after(wait: Duration, cancel: &CancellationToken) -> Result<(), Cancelled> {
     tokio::select! {
         () = tokio::time::sleep(wait) => Ok(()),
@@ -119,7 +206,15 @@ pub async fn session(mut jobs: UnboundedReceiver<Job>, cancel: CancellationToken
         let wait = if loaded { LOOK } else { LOAD };
         let answer = after(wait, &job.cancel).await.map(|()| Answer {
             source: Some("rev 9f3c2a1 + uncommitted changes".to_owned()),
-            node: node(&job.machine, &job.path, job.reveal),
+            node: if job.origin {
+                Ok(Value::Origin(Box::new(origin(
+                    &job.machine,
+                    &job.path,
+                    job.reveal,
+                ))))
+            } else {
+                node(&job.machine, &job.path, job.reveal)
+            },
             loaded: None,
         });
         loaded |= answer.is_ok();

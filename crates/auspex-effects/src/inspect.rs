@@ -30,6 +30,7 @@
 //! module, and a node with a secret-looking name that was not asked to be shown gets none of it.
 
 pub mod clean;
+mod origin;
 
 use std::ffi::OsString;
 use std::hash::{BuildHasher as _, Hasher as _};
@@ -76,6 +77,8 @@ pub struct Job {
     pub path: Path,
     /// Whether a leaf's value may be sent.
     pub reveal: bool,
+    /// Not the node's value but where it was set.
+    pub origin: bool,
     /// Cancelling it ends the repl.
     pub cancel: CancellationToken,
     pub reply: oneshot::Sender<Result<Answer, Cancelled>>,
@@ -101,6 +104,30 @@ pub fn nix_string(s: &str) -> String {
     out
 }
 
+/// An expression whose value is `name`: a string literal, and for one with other control
+/// characters, which must not reach the repl's line, one built with `fromJSON`.
+fn name_expr(name: &str) -> String {
+    if !name
+        .chars()
+        .any(|c| c.is_control() && !"\n\r\t".contains(c))
+    {
+        return nix_string(name);
+    }
+    let json = serde_json::Value::String(name.to_owned()).to_string();
+    // JSON leaves DEL and C1 raw.
+    let json: String = json
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\u{:04x}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    format!("(builtins.fromJSON {})", nix_string(&json))
+}
+
 /// The expression for `path` under `root`. Names are data: each is a string literal, and one
 /// with other control characters, which must not reach the repl's line, is built with
 /// `fromJSON`.
@@ -110,25 +137,14 @@ pub fn path_expr(root: &str, path: &[Segment]) -> String {
     for segment in path {
         out = match segment {
             Segment::Index(i) => format!("(builtins.elemAt {out} {i})"),
-            Segment::Attr(a) if a.chars().any(|c| c.is_control() && !"\n\r\t".contains(c)) => {
-                let json = serde_json::Value::String(a.clone()).to_string();
-                // JSON leaves DEL and C1 raw.
-                let json: String = json
-                    .chars()
-                    .map(|c| {
-                        if c.is_control() {
-                            format!("\\u{:04x}", u32::from(c))
-                        } else {
-                            c.to_string()
-                        }
-                    })
-                    .collect();
-                format!(
-                    "(builtins.getAttr (builtins.fromJSON {}) {out})",
-                    nix_string(&json)
-                )
+            Segment::Attr(a) => {
+                let name = name_expr(a);
+                if name.starts_with('"') {
+                    format!("{out}.{name}")
+                } else {
+                    format!("(builtins.getAttr {name} {out})")
+                }
             }
-            Segment::Attr(a) => format!("{out}.{}", nix_string(a)),
         };
     }
     out
@@ -389,15 +405,17 @@ impl Repl {
         cancel: &CancellationToken,
     ) -> Result<(), Broken> {
         let flake = FlakeRef::new(&job.flake).map_err(|e| Broken::Failed(e.0))?;
-        let root = format!(
-            "__auspex_f.{}.{}.config",
+        let system = format!(
+            "__auspex_f.{}.{}",
             job.class.flake_output(),
             nix_string(&job.machine)
         );
         let lines = format!(
-            "__auspex_f = builtins.getFlake {}\n__auspex_c = {root}\n{}",
+            "__auspex_f = builtins.getFlake {}\n__auspex_m = {system}\n\
+             __auspex_c = __auspex_m.config\n{}\n{}",
             nix_string(flake.as_str()),
-            describe_line()
+            describe_line(),
+            origin::DEFINITIONS
         );
         self.ask(&lines, deadline, cancel).await?;
         let said = self.ask(SOURCE_EXPR, deadline, cancel).await?;
@@ -451,15 +469,26 @@ async fn run(
         let new = repl.insert(Repl::start(params, job, *started).map_err(Broken::Failed)?);
         new.load(job, deadline, cancel).await?;
     }
-    let Some(repl) = repl.as_mut() else {
+    let slot = repl;
+    let Some(repl) = slot.as_mut() else {
         return Err(Broken::Failed("no nix repl".to_owned()));
     };
-    let node = repl.look(job, deadline, cancel).await?;
-    Ok(Answer {
+    let (node, dead) = if job.origin {
+        let (found, dead) = origin::look(repl, job, deadline, cancel).await?;
+        (Ok(Value::Origin(Box::new(found))), dead)
+    } else {
+        (repl.look(job, deadline, cancel).await?, false)
+    };
+    let answer = Answer {
         source: repl.source.clone(),
         node,
         loaded: Some(repl.loaded_as.clone()),
-    })
+    };
+    // A field that timed out or ran out of memory: what was read is kept, the repl is not.
+    if dead && let Some(mut old) = slot.take() {
+        old.child.kill_and_reap().await;
+    }
+    Ok(answer)
 }
 
 /// One inspector session: answers `jobs` in order until the sender is dropped or `cancel`

@@ -1,0 +1,24 @@
+┌ set where: config.networking.hostName ───────────────────────────────────────┐
+│networking.hostName                                                           │
+│type: string                                                                  │
+│priority: plain (100)                                                         │
+│default: "nixos"                                                              │
+│definitions that count:                                                       │
+│  ./machines/alfrost/configuration.nix                                        │
+│    "alfrost"                                                                 │
+│overridden:                                                                   │
+│  ./modules/base.nix  (mkDefault (1000))                                      │
+│    "nixos-base"                                                              │
+│declared in:                                                                  │
+│  ./modules/options.nix:12                                                    │
+│description:                                                                  │
+│  What the demo says this option is for.                                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│↑↓ scroll  v reveal  r again  esc close                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

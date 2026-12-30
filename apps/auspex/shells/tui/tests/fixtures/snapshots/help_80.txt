@@ -2,7 +2,7 @@
 ┌ help ────────────────────────────────────────────────────────────────────────┐
 │j down     down (count: 5j)             H             timeline, generations   │
 │k up       up (count: 5k)               v             vars tab                │
-│ctrl-d     half a page down             i             its config as a tree    │
+│ctrl-d     half a page down             i             config tree (p: origin) │
 │ctrl-u     half a page up               A             toggle act mode         │
 │gg home    first row (5gg: row 5)       u             update (act mode)       │
 │G end      last row (5G: row 5)         U             update all (act mode)   │

@@ -29,7 +29,26 @@ while IFS= read -r line; do
       m=${line#'builtins.trace "'}; m=${m%%'"'*}
       printf 'trace: %s\n' "$m" >&2
       printf '\033[35;1m"%s"\033[0m\n' "$m" ;;
+    '__auspex_o = '*) asked=$line ;;
     '__auspex_'*' = '*) ;;
+    '__auspex_meta __auspex_o')
+      printf '%s\n' '"{\"used\":1,\"sub\":false,\"loc\":[\"a\"],\"type\":\"string\",\"hasDefault\":true,\"hasDefaultText\":false,\"decl\":[{\"file\":\"/f/o.nix\",\"line\":3}]}"' ;;
+    'builtins.toJSON { prio = '*) printf '%s\n' '"{\"prio\":100,\"defined\":true}"' ;;
+    'builtins.toJSON (map (d: builtins.toString d.file)'*) printf '%s\n' '"[\"/f/a.nix\"]"' ;;
+    'let d = __auspex_o.opt.description'*)
+      case "$asked" in
+        *'"one_throws"'*) printf '%s\n' 'error: boom "HUNTER-description"' >&2 ;;
+        *) printf '%s\n' '"About it."' ;;
+      esac ;;
+    '__auspex_roots null') printf '%s\n' '"[]"' ;;
+    *'inherit (d) file prio; }) __auspex_r)')
+      case "$asked" in
+        *'"field_hangs"'*) '@sleep@' 150 & echo $! >> '@dir@/pids'; wait ;;
+        *) printf '%s\n' '"[{\"file\":\"/f/a.nix\",\"prio\":100},{\"file\":\"/f/b.nix\",\"prio\":1000}]"' ;;
+      esac ;;
+    '__auspex_pack (map (d: d.value) __auspex_o'*) printf '%s\n' '"6\n\"HUNT\""' ;;
+    '__auspex_pack (map (d: d.value) (builtins.filter'*) printf '%s\n' '"5\n\"low\""' ;;
+    '__auspex_pack [ __auspex_o.opt.default ]') printf '%s\n' '"4\n\"d\"\n"' ;;
     builtins.toJSON*) printf '%s\n' '"{\"rev\":\"abc\",\"dirty\":null,\"full\":\"abcdef\"}"' ;;
     *'"leak"') printf '%s\n' 'error: cannot coerce a set to a string: { a = "HUNTER"; }' >&2 ;;
     *'"normal"') printf '\033[35;1m%s\033[0m\n\n' '"{\"t\":\"int\"}\n7"' ;;
@@ -99,11 +118,57 @@ impl Fake {
                 class: MachineClass::Nixos,
                 path: vec![Segment::Attr(name.to_owned())],
                 reveal,
+                origin: false,
                 cancel: cancel.clone(),
                 reply,
             })
             .unwrap();
         (cancel, answer)
+    }
+
+    /// Asks where the value of `name` was set.
+    fn panel(
+        &self,
+        name: &str,
+        reveal: bool,
+    ) -> (
+        CancellationToken,
+        oneshot::Receiver<Result<Answer, Cancelled>>,
+    ) {
+        let cancel = CancellationToken::new();
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job {
+                flake: "github:o/r".to_owned(),
+                machine: "luna".to_owned(),
+                class: MachineClass::Nixos,
+                path: vec![Segment::Attr(name.to_owned())],
+                reveal,
+                origin: true,
+                cancel: cancel.clone(),
+                reply,
+            })
+            .unwrap();
+        (cancel, answer)
+    }
+
+    /// The panel's text.
+    async fn shown(&self, name: &str, reveal: bool) -> String {
+        let (_cancel, answer) = self.panel(name, reveal);
+        let answer = tokio::time::timeout(PATIENT, answer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Ok(Value::Origin(found)) = answer.node else {
+            panic!("no panel: {answer:?}");
+        };
+        found
+            .lines(1)
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     async fn ask(&self, name: &str) -> Answer {
@@ -168,7 +233,9 @@ async fn one_repl_answers_values_and_errors() {
         "{lines}"
     );
     assert!(
-        lines.contains("__auspex_c = __auspex_f.nixosConfigurations.\"luna\".config"),
+        lines.contains(
+            "__auspex_m = __auspex_f.nixosConfigurations.\"luna\"\n__auspex_c = __auspex_m.config"
+        ),
         "{lines}"
     );
     f.end().await;
@@ -219,8 +286,9 @@ async fn a_hostile_name_is_only_ever_a_string() {
     let Some(f) = fake(PATIENT) else { return };
     f.ask("x\"; ${builtins.abort \"p\"}\n:q\u{1b}").await;
     let lines = f.read("lines");
+    // The helpers interpolate names of their own; the looked-at one never does.
     let unescaped = lines
-        .match_indices("${")
+        .match_indices("${builtins.abort")
         .filter(|(at, _)| !lines[..*at].ends_with('\\'));
     assert_eq!(unescaped.count(), 0, "{lines}");
     assert!(!lines.contains('\u{1b}'), "{lines}");
@@ -294,6 +362,7 @@ async fn a_nix_that_cannot_be_run_is_an_error_on_the_node() {
         class: MachineClass::Nixos,
         path: Vec::new(),
         reveal: true,
+        origin: false,
         cancel: CancellationToken::new(),
         reply,
     })
@@ -302,4 +371,63 @@ async fn a_nix_that_cannot_be_run_is_an_error_on_the_node() {
     assert!(why(&answer).contains("cannot start nix repl"), "{answer:?}");
     drop(jobs);
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_panel_is_answered_field_by_field() {
+    let Some(f) = fake(PATIENT) else { return };
+    let shown = f.shown("normal", true).await;
+    for want in [
+        "priority: plain (100)",
+        "default: \"d\"",
+        "  /f/a.nix\n    \"HUNT\"\noverridden:\n  /f/b.nix  (mkDefault (1000))\n    \"low\"",
+        "/f/o.nix:3",
+        "About it.",
+    ] {
+        assert!(shown.contains(want), "{want:?} in:\n{shown}");
+    }
+    let thrown = f.shown("one_throws", true).await;
+    assert!(
+        thrown.contains("description:\n  error: boom \"…"),
+        "{thrown}"
+    );
+    assert!(!thrown.contains("HUNTER"), "{thrown}");
+    assert!(thrown.contains("\"low\""), "the others stay: {thrown}");
+    let kept = f.shown("password", false).await;
+    assert!(!kept.contains("HUNT") && !kept.contains("low"), "{kept}");
+    assert!(kept.contains("hidden (v shows it)"), "{kept}");
+    let lines = f.read("lines");
+    let asked_for_values = lines
+        .split("__auspex_o = ")
+        .last()
+        .is_some_and(|after| after.contains("__auspex_pack"));
+    assert!(!asked_for_values, "a secret's values are not asked for");
+    assert_eq!(f.pids(1).len(), 1);
+    f.end().await;
+}
+
+#[tokio::test]
+async fn a_hanging_field_keeps_the_others_and_ends_the_repl() {
+    let Some(f) = fake(Duration::from_secs(5)) else {
+        return;
+    };
+    let shown = f.shown("field_hangs", true).await;
+    assert!(shown.contains("priority: plain (100)"), "{shown}");
+    assert!(shown.contains("timed out"), "{shown}");
+    assert!(shown.contains("overridden: not known"), "{shown}");
+    let pids = f.pids(2);
+    assert_eq!(still_alive_within(&pids, PATIENT), [0i32; 0]);
+    assert_eq!(f.ask("normal").await.node, seven());
+    f.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_panel_leaves_no_child() {
+    let Some(f) = fake(PATIENT) else { return };
+    let (cancel, answer) = f.panel("field_hangs", true);
+    let pids = f.pids(2);
+    cancel.cancel();
+    assert_eq!(answer.await.unwrap(), Err(Cancelled));
+    assert_eq!(still_alive_within(&pids, PATIENT), [0i32; 0]);
+    f.end().await;
 }
