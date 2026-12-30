@@ -89,6 +89,7 @@ impl Drop for Installed {
     }
 }
 
+/// Call it before starting a fake drain: waiting for [`SERIAL`] can outlast the drain.
 async fn install(shell: &Arc<Shell>) -> Installed {
     let serial = SERIAL.lock().await;
     let calls = Arc::new(Calls::default());
@@ -380,8 +381,8 @@ async fn a_task_panic_during_a_drain_ends_the_run_in_order() {
         return;
     };
     let w = world(&t);
-    draining_luna(&w).await;
     let installed = install(&w.shell).await;
+    draining_luna(&w).await;
 
     // An escape sequence and a long message: both must be tamed in what the exit says.
     let long = "x".repeat(2000);
@@ -499,8 +500,8 @@ async fn a_loop_thread_panic_restores_the_terminal_and_runs_the_last_resort() {
         return;
     };
     let w = world(&t);
-    draining_luna(&w).await;
     let installed = install(&w.shell).await;
+    draining_luna(&w).await;
 
     let result = std::panic::catch_unwind(|| panic!("the loop itself"));
     assert!(result.is_err());
@@ -534,8 +535,8 @@ async fn a_panic_while_ssh_has_the_terminal_uncordons_and_writes_nothing() {
         return;
     };
     let w = world(&t);
-    draining_luna(&w).await;
     let installed = install(&w.shell).await;
+    draining_luna(&w).await;
     installed.hooks.lend();
 
     let _ = tokio::spawn(async { panic!("in a task, while ssh runs") }).await;
@@ -941,8 +942,8 @@ async fn a_task_panic_during_the_wind_down_is_said() {
             ..Opts::default()
         },
     );
-    draining_luna(&w).await;
     let installed = install(&w.shell).await;
+    draining_luna(&w).await;
     assert_eq!(installed.hooks.task_panic(), None, "nothing yet");
     let (code, lines) = wind_down(&w.shell, &installed.hooks, leaving(false), async {
         let _ = tokio::spawn(async { panic!("during the wind-down") }).await;
