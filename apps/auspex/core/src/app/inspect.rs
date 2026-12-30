@@ -1,0 +1,222 @@
+//! The config inspector (`i`): which machine's tree is open and which node is being evaluated.
+//!
+//! The tree's rules are [`auspex_domain::inspect`]'s. One request is out at a time, so the
+//! evaluator is one `nix repl` answering in order. Like the journal view the request is not in
+//! `outstanding`: it holds nothing unsettled and the global deadline does not concern it. It takes
+//! no fleet lock, so it works while an action runs. It is one of the views of one machine, with
+//! `J`, `H` and `v`: at most one is open, and what drops one (a refresh, another machine, an
+//! update of its machine ending, quit) drops it.
+
+use auspex_domain::inspect::{Answer, Tree};
+use crux_core::Command;
+use crux_core::render::render;
+
+use super::{Event, Model};
+use crate::effects::{CancelRequest, Effect, InspectOp, InspectRequest, RequestId};
+use crate::view::InspectorView;
+
+/// What the operator does in the inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectEvent {
+    /// `i`: opens it on the selected machine.
+    Open,
+    /// Esc: leaves, ending the evaluator.
+    Close,
+    /// The cursor, this many rows down (negative is up).
+    Move(isize),
+    First,
+    Last,
+    /// Enter: opens the node.
+    Expand,
+    /// Left: closes it, or goes to its parent.
+    Collapse,
+    /// `r`: evaluates it again.
+    Again,
+    /// `v`: shows or hides a secret-looking value.
+    Reveal,
+    /// `/`: the text to filter names by.
+    Filter(String),
+    /// Stops waiting for the node being evaluated.
+    GiveUp,
+    /// [`InspectRequest`] answered. Built by the core.
+    Answered {
+        id: RequestId,
+        answer: Answer,
+    },
+}
+
+/// The open inspector.
+#[derive(Debug)]
+pub(super) struct Open {
+    /// Names the evaluator, so one that is being ended is not confused with a new one.
+    session: u64,
+    flake: String,
+    machine: String,
+    class: auspex_domain::fleet::MachineClass,
+    source: Option<String>,
+    /// Whether any answer has come: until then the flake is being loaded.
+    answered: bool,
+    tree: Tree,
+    pending: Option<RequestId>,
+}
+
+/// Closes the view when it shows `machine`, which is about to be probed again.
+pub(super) fn close_for(model: &mut Model, machine: &str) -> Vec<Command<Effect, Event>> {
+    match &model.inspect {
+        Some(open) if open.machine == machine => close_commands(model),
+        _ => Vec::new(),
+    }
+}
+
+/// Closes the view when the selection is no longer the machine it shows.
+pub(super) fn follow_selection(model: &mut Model) -> Vec<Command<Effect, Event>> {
+    if model.inspect.is_none() {
+        return Vec::new();
+    }
+    let names = model.names();
+    let now = model
+        .view
+        .index(&names)
+        .map(|i| model.rows[i].machine.name.as_str());
+    match &model.inspect {
+        Some(open) if now != Some(open.machine.as_str()) => close_commands(model),
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn event(model: &mut Model, event: InspectEvent) -> Command<Effect, Event> {
+    let mut commands = Vec::new();
+    match event {
+        InspectEvent::Open => commands.extend(open(model)),
+        InspectEvent::Close => commands.extend(close_commands(model)),
+        InspectEvent::Answered { id, answer } => {
+            let Some(open) = model.inspect.as_mut().filter(|o| o.pending == Some(id)) else {
+                return Command::done();
+            };
+            open.pending = None;
+            open.answered = true;
+            if answer.source.is_some() {
+                open.source.clone_from(&answer.source);
+            }
+            open.tree.receive(answer);
+        }
+        other => {
+            if let Some(open) = &mut model.inspect {
+                let tree = &mut open.tree;
+                match other {
+                    InspectEvent::Move(by) => tree.move_by(by),
+                    InspectEvent::First => tree.first(),
+                    InspectEvent::Last => tree.last(),
+                    InspectEvent::Expand => tree.open(),
+                    InspectEvent::Collapse => tree.close(),
+                    InspectEvent::Again => tree.again(),
+                    InspectEvent::Reveal => tree.reveal(),
+                    InspectEvent::Filter(text) => tree.set_filter(&text),
+                    InspectEvent::GiveUp => tree.give_up(),
+                    InspectEvent::Open | InspectEvent::Close | InspectEvent::Answered { .. } => {}
+                }
+            }
+        }
+    }
+    commands.extend(abandoned(model));
+    commands.extend(ask(model));
+    commands.push(render());
+    Command::all(commands)
+}
+
+fn open(model: &mut Model) -> Vec<Command<Effect, Event>> {
+    if model.inspect.is_some() {
+        return Vec::new();
+    }
+    let names = model.names();
+    let Some(index) = model.view.index(&names) else {
+        return Vec::new();
+    };
+    let Some(flake) = model.config.as_ref().map(|c| c.flake.clone()) else {
+        return Vec::new();
+    };
+    let machine = &model.rows[index].machine;
+    let (machine, class) = (machine.name.clone(), machine.class);
+    let commands = model.close_views();
+    let session = model.next_id;
+    model.next_id += 1;
+    model.inspect = Some(Open {
+        session,
+        flake,
+        machine,
+        class,
+        source: None,
+        answered: false,
+        tree: Tree::new("config"),
+        pending: None,
+    });
+    commands
+}
+
+/// Asks for the next node the tree wants, when none is out.
+fn ask(model: &mut Model) -> Option<Command<Effect, Event>> {
+    let open = model.inspect.as_mut()?;
+    let (path, reveal) = open.tree.next_request()?;
+    let id = RequestId(model.next_id);
+    model.next_id += 1;
+    open.pending = Some(id);
+    Some(
+        Command::request_from_shell(InspectRequest {
+            id,
+            session: open.session,
+            op: InspectOp::Eval {
+                flake: open.flake.clone(),
+                machine: open.machine.clone(),
+                class: open.class,
+                path,
+                reveal,
+            },
+        })
+        .then_send(move |answer| Event::Inspect(InspectEvent::Answered { id, answer })),
+    )
+}
+
+/// The request out for a node the tree no longer waits for is cancelled.
+fn abandoned(model: &mut Model) -> Option<Command<Effect, Event>> {
+    let open = model.inspect.as_mut().filter(|o| !o.tree.busy())?;
+    let id = open.pending.take()?;
+    Some(Command::notify_shell(CancelRequest { id }).into())
+}
+
+/// Closes the view: what is being evaluated is cancelled and the evaluator ended.
+pub(super) fn close_commands(model: &mut Model) -> Vec<Command<Effect, Event>> {
+    let Some(open) = model.inspect.take() else {
+        return Vec::new();
+    };
+    let mut commands: Vec<Command<Effect, Event>> = Vec::new();
+    if let Some(id) = open.pending {
+        commands.push(Command::notify_shell(CancelRequest { id }).into());
+    }
+    let id = RequestId(model.next_id);
+    model.next_id += 1;
+    commands.push(
+        Command::notify_shell(InspectRequest {
+            id,
+            session: open.session,
+            op: InspectOp::Close,
+        })
+        .into(),
+    );
+    commands
+}
+
+/// The view as a shell draws it.
+pub(super) fn view(model: &Model) -> Option<InspectorView> {
+    let open = model.inspect.as_ref()?;
+    Some(InspectorView {
+        machine: open.machine.clone(),
+        attribute: format!("{}.{}.config", open.class.flake_output(), open.machine),
+        source: open.source.clone(),
+        tree: open.tree.rows(),
+        selected: open.tree.selected(),
+        filter: open.tree.filter().to_owned(),
+        evaluating: open.tree.evaluating(),
+        notice: open.tree.notice().map(str::to_owned),
+        loading: !open.answered,
+    })
+}

@@ -1,0 +1,24 @@
+┌ config: alfrost · rev 9f3c2a1 + uncommitted changes ─────────────────────────┐
+│nixosConfigurations.alfrost.config: config.users.users.root.hashedPassword    │
+│   ▸ environment  {1}                                                         │
+│   ▸ networking  {3}                                                          │
+│   ▾ services  {2}                                                            │
+│     ▾ nginx  {2}                                                             │
+│         enable  false                                                        │
+│       ✗ virtualHosts  error: The option `services.nginx.virtualHosts' was ac…│
+│     ▸ openssh  {2}                                                           │
+│   ▸ system  {2}                                                              │
+│   ▾ users  {1}                                                               │
+│     ▾ users  {1}                                                             │
+│       ▾ root  {2}                                                            │
+│>          hashedPassword  hidden (v shows it)                                │
+│           shell  /run/current-system/sw/bin/bash                             │
+│──────────────────────────────────────────────────────────────────────────────│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│enter open  ← close  / filter  r again  v reveal  esc leave                   │
+└──────────────────────────────────────────────────────────────────────────────┘
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

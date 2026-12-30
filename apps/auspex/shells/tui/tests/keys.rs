@@ -24,6 +24,7 @@ const SCREEN: Screen = Screen {
     journal: None,
     history: false,
     vars: false,
+    inspector: false,
     page: 20,
     matches: 3,
     listing_for: None,

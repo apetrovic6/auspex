@@ -65,6 +65,9 @@ pub enum Action {
     History,
     /// The vars tab: the selected machine's generators and their status (read-only).
     Vars,
+    /// The config inspector: the selected machine's evaluated configuration as a tree
+    /// (read-only).
+    Inspect,
     /// Toggle act mode (asks first; off again at once).
     Act,
     /// Update the selected machine (act mode only).
@@ -86,7 +89,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the help overlay lists them.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Down,
         Self::Up,
         Self::HalfPageDown,
@@ -103,6 +106,7 @@ impl Action {
         Self::Journal,
         Self::History,
         Self::Vars,
+        Self::Inspect,
         Self::Act,
         Self::Update,
         Self::UpdateAll,
@@ -139,6 +143,7 @@ impl Action {
             Self::Journal => "journal",
             Self::History => "history",
             Self::Vars => "vars",
+            Self::Inspect => "inspect",
             Self::Act => "act",
             Self::Update => "update",
             Self::UpdateAll => "update_all",
@@ -160,6 +165,7 @@ impl Action {
             Self::Journal => "failed unit's journal",
             Self::History => "timeline, generations",
             Self::Vars => "vars tab",
+            Self::Inspect => "its config as a tree",
             Self::Act => "toggle act mode",
             Self::Update => "update (act mode)",
             Self::UpdateAll => "update all (act mode)",
@@ -194,6 +200,7 @@ impl Action {
             Self::Journal => "failed unit's journal (again: next)",
             Self::History => "timeline and generations (q closes)",
             Self::Vars => "vars tab (r there: ask again)",
+            Self::Inspect => "its config as a tree (esc leaves)",
             Self::Act => "toggle act mode (asks first)",
             Self::Update => "update the machine (act mode)",
             Self::UpdateAll => "update all that are pending (act mode)",
@@ -228,6 +235,7 @@ impl Action {
             Self::Journal => &["J"],
             Self::History => &["H"],
             Self::Vars => &["v"],
+            Self::Inspect => &["i"],
             Self::Act => &["A"],
             Self::Update => &["u"],
             Self::UpdateAll => &["U"],

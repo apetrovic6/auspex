@@ -1,10 +1,11 @@
-//! The three views of one machine, `J` (journal), `H` (history) and `v` (vars): at most one is
+//! The four views of one machine, `J` (journal), `H` (history), `v` (vars) and `i` (inspector):
+//! at most one is
 //! open, what another one asked for is cancelled, and everything that drops one drops each.
 
 mod support;
 
-use auspex_core::effects::{ActionEnd, ActionResult, EvalAnswer};
-use auspex_core::{Config, Event, RequestId, ViewModel};
+use auspex_core::effects::{ActionEnd, ActionResult, EvalAnswer, InspectOp};
+use auspex_core::{Config, Event, InspectEvent, RequestId, ViewModel};
 use support::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12,15 +13,17 @@ enum View {
     Journal,
     History,
     Vars,
+    Inspect,
 }
 
-const VIEWS: [View; 3] = [View::Journal, View::History, View::Vars];
+const VIEWS: [View; 4] = [View::Journal, View::History, View::Vars, View::Inspect];
 
 fn which(view: &ViewModel) -> Vec<View> {
     [
         view.journal.is_some().then_some(View::Journal),
         view.history.is_some().then_some(View::History),
         view.vars.is_some().then_some(View::Vars),
+        view.inspector.is_some().then_some(View::Inspect),
     ]
     .into_iter()
     .flatten()
@@ -58,6 +61,7 @@ fn open(shell: &mut Shell, view: View) -> Vec<RequestId> {
         View::Journal => Event::Journal,
         View::History => Event::History,
         View::Vars => Event::Vars,
+        View::Inspect => Event::Inspect(InspectEvent::Open),
     });
     let ids: Vec<RequestId> = match view {
         View::Journal => shell.journals.drain(..).map(|r| r.operation.id).collect(),
@@ -68,12 +72,23 @@ fn open(shell: &mut Shell, view: View) -> Vec<RequestId> {
             .chain(shell.generations.drain(..).map(|r| r.operation.id))
             .collect(),
         View::Vars => shell.vars.drain(..).map(|r| r.operation.id).collect(),
+        View::Inspect => shell.inspects.drain(..).map(|r| r.operation.id).collect(),
     };
     assert!(!ids.is_empty(), "{view:?} asked for nothing");
     ids
 }
 
-fn all_cancelled(shell: &Shell, ids: &[RequestId], what: &str) {
+/// Its requests cancelled and, for the inspector, its evaluator told to end.
+fn all_cancelled(shell: &Shell, view: View, ids: &[RequestId], what: &str) {
+    if view == View::Inspect {
+        assert!(
+            shell
+                .inspects
+                .iter()
+                .any(|r| r.operation.op == InspectOp::Close),
+            "{what}: the evaluator is left running"
+        );
+    }
     for id in ids {
         assert!(shell.cancels.contains(id), "{what}: {:?}", shell.cancels);
     }
@@ -88,7 +103,7 @@ fn opening_one_closes_the_other_and_leaves_no_request_of_it() {
             let new = open(&mut shell, second);
             let what = format!("{second:?} over {first:?}");
             assert_eq!(which(&shell.view()), [second], "{what}");
-            all_cancelled(&shell, &old, &what);
+            all_cancelled(&shell, first, &old, &what);
             assert!(
                 new.iter().all(|id| !shell.cancels.contains(id)),
                 "{what}: the new one's requests are out"
@@ -111,7 +126,7 @@ fn a_refresh_a_new_selection_and_quitting_drop_each_alike() {
             let what = format!("{event:?} with {view:?} open");
             shell.send(event);
             assert_eq!(which(&shell.view()), [], "{what}");
-            all_cancelled(&shell, &ids, &what);
+            all_cancelled(&shell, view, &ids, &what);
         }
     }
 }
@@ -137,6 +152,6 @@ fn an_update_that_ends_drops_each_alike() {
         );
         let what = format!("an update with {view:?} open");
         assert_eq!(which(&shell.view()), [], "{what}");
-        all_cancelled(&shell, &ids, &what);
+        all_cancelled(&shell, view, &ids, &what);
     }
 }

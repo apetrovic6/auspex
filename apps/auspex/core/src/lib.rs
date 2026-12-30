@@ -15,6 +15,7 @@
 //! - Acting: [`Event::ToggleAct`], [`Event::UpdateSelected`] and [`Event::BuildSelected`] (with the
 //!   question each asks, and [`Event::ConfirmAnswer`]) end in one [`effects::ActionRequest`]; see
 //!   `app/act.rs` for what the core guarantees before it asks the shell to run anything.
+//! - The config inspector: [`Event::Inspect`], see `app/inspect.rs`.
 //! - The journal of a failed unit: [`Event::Journal`], see `app/journal.rs`.
 //! - A machine's timeline and generations: [`Event::History`], see `app/history.rs`.
 //! - The vars tab: [`Event::Vars`], see `app/vars.rs`.
@@ -34,9 +35,9 @@ pub mod view;
 pub use app::{
     ALERTMANAGER_TIMED_OUT, Auspex, BEHIND_TIMED_OUT, CACHE_LOOKUP_FAILED, CI_CHECKING,
     CI_TIMED_OUT, EVAL_MISSING, EVAL_TIMED_OUT, Event, GENERATIONS_TIMEOUT_SECONDS,
-    INVENTORY_TIMED_OUT, JOURNAL_TIMEOUT_SECONDS, Model, PENDING_SYSTEM_MISMATCH, PREVIEW_NO_SLOT,
-    PREVIEW_TIMED_OUT, PROBE_TIMED_OUT, PROMETHEUS_TIMED_OUT, RUNNERS_TIMED_OUT, SYSTEM_CHANGED,
-    TIMELINE_TIMEOUT_SECONDS,
+    INVENTORY_TIMED_OUT, InspectEvent, JOURNAL_TIMEOUT_SECONDS, Model, PENDING_SYSTEM_MISMATCH,
+    PREVIEW_NO_SLOT, PREVIEW_TIMED_OUT, PROBE_TIMED_OUT, PROMETHEUS_TIMED_OUT, RUNNERS_TIMED_OUT,
+    SYSTEM_CHANGED, TIMELINE_TIMEOUT_SECONDS,
 };
 pub use auspex_domain::report::{FleetError, FleetErrorKind};
 pub use config::{
@@ -48,12 +49,14 @@ pub use effects::{
     ActionEnd, ActionKind, ActionRequest, ActionResult, AwaitAnswer, AwaitRequest, BehindAnswer,
     BehindRequest, DeployedNote, Effect, FilesAnswer, FilesRequest, ForgeHeadAnswer,
     ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, Generation, GenerationsAnswer,
-    GenerationsRequest, JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest,
-    LogOp, LogRequest, NotifyRequest, PreflightAnswer, PreflightRequest, RequestId, RunnersRequest,
-    ShellEnd, ShellRequest, TimelineAnswer, TimelineRequest, VarsAnswer, VarsRequest,
+    GenerationsRequest, InspectAnswer, InspectOp, InspectRequest, JournalAnswer, JournalRequest,
+    KubeAnswer, KubeOp, KubeReply, KubeRequest, LogOp, LogRequest, NotifyRequest, PreflightAnswer,
+    PreflightRequest, RequestId, RunnersRequest, ShellEnd, ShellRequest, TimelineAnswer,
+    TimelineRequest, VarsAnswer, VarsRequest,
 };
 pub use view::{
     ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView, GenerationsState, HistoryView,
-    JournalState, JournalView, Mode, Phase, RefreshView, RollMachineView, RollState, RollStatus,
-    RollView, SearchView, SourceStatus, TimelineState, TypedView, VarsState, VarsView, ViewModel,
+    InspectorView, JournalState, JournalView, Mode, Phase, RefreshView, RollMachineView, RollState,
+    RollStatus, RollView, SearchView, SourceStatus, TimelineState, TypedView, VarsState, VarsView,
+    ViewModel,
 };

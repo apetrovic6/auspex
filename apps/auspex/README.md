@@ -66,6 +66,7 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s` and `X` onl
 | `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
 | `H` | The machine's history (see *A machine's history* below): timeline and generations. Read-only, no act mode. |
 | `v` | The Vars tab (see *Clan vars* below): each vars generator of the selected machine and its status. Read-only; `r` asks again, `q` or `Esc` closes it. Remappable as `vars`. |
+| `i` | The machine's evaluated configuration as a tree (see *The config inspector* below). Read-only, no act mode. |
 | `R` | The Runners tab (see *CI runners* below): every runner the configured forges list, with its machine's unit, memory against its cap and badges, and what each forge's queue holds. Read-only; `q` or `Esc` closes it. |
 
 **`s` is your own ssh, not auspex's.** It runs `ssh -o ControlMaster=no -o ControlPath=<runtime dir>/auspex/%C [-p port] -- user@host` for the machine's target (the same user, host and port the probes use), with the terminal. auspex's own `-o` options come first, so your `ControlPath` and `ControlMaster` never apply, with a live master or without one. Your agent, your `SSH_ASKPASS` and your prompts (host keys, passwords, passphrases) work, because none of auspex's probe guards (`BatchMode`, no tty, askpass removed) apply to it. **Which connection it uses depends on whether auspex holds a live control master for that host.** If it does, the session is a channel on *that* connection: no second agent approval, but the connection is auspex's, so its settings decide the transport, not your `~/.ssh/config`: a keepalive of 5 s (a network drop of about 15 s ends the session: 5 s times `ServerAliveCountMax`, which is 3 unless the machine's options set it, 1 to 5, so 5 to 25 s; a direct ssh under your own keepalive settings might have survived it), and its `Compression`, `TCPKeepAlive` and `IPQoS`. What is per session still follows your config (`ForwardAgent`, `RemoteCommand`, `SendEnv`, the tty). If there is no live master, ssh connects directly under your `~/.ssh/config` entirely, and leaves no master behind (a socket left by a dead master makes ssh print `Control socket connect(...): Connection refused` first). While ssh runs auspex draws nothing and reads no key (its probes and an update's output carry on, and the Log tab has them when you are back), and Ctrl-C, Ctrl-\ and Ctrl-Z go to ssh: Ctrl-Z does not suspend it (auspex has no job control to bring it back, so a stopped ssh is continued at once). Signals: ssh is in auspex's process group, so the terminal's own signals reach auspex as well as ssh and auspex ignores them: that includes a `kill -INT` or `kill -QUIT` aimed at auspex from another terminal while ssh runs (SIGTERM and SIGHUP are obeyed, below). After ssh ends auspex waits 100 ms for a late copy of such a signal and discards it, which is a timing heuristic: on a very loaded machine one that is noticed later still quits auspex. The SIGTSTP handler, installed the first time you press `s`, stays for the rest of the run, so a `kill -TSTP` aimed at auspex itself no longer stops it. ssh may leave your terminal in raw mode (it cannot restore it when it is killed): auspex saves the terminal's modes before ssh and puts them back as soon as it ends, on every path. A panic in auspex while ssh runs writes only its message, as plain text with no escape sequences, to the terminal ssh is using; it does not touch the terminal's modes or screen. **To get back, leave ssh the way you would anywhere: `exit`, Ctrl-D, or `~.` on a new line.** Whatever its exit code, or if it was killed, the TUI redraws and says how it ended; keys typed to a dead ssh are discarded. If auspex is sent `SIGTERM` or `SIGHUP` while ssh runs, it ends ssh (`SIGTERM`, then `SIGKILL` after 3 s), leaves your terminal as it is (normal screen, cursor shown) and exits with 128 plus the signal. `s` is refused with a reason in observe mode ("act mode is off (A)"), for a machine whose target did not parse, and in `--demo` (nothing real to ssh to); `--plain` and `--json` never have it.
@@ -979,6 +980,66 @@ for the connection), and an answer that was cut off is an error, not a shorter l
 this view's and `J`'s ssh runs at a time: the next waits until the cancelled one has ended. A machine with no answered probe is not asked. Closing
 the view, moving to another machine, a refresh, or the machine being probed again after an
 update cancels it.
+## The config inspector: `i`
+
+`i` (action `inspect`, remappable) opens a full-screen tree of the selected machine's
+`nixosConfigurations.<machine>.config` (`darwinConfigurations` for a Mac), evaluated here, from your
+fleet flake as it is on disk. The header says which revision that is (`rev abc1234`, or
+`rev abc1234 + uncommitted changes`). No ssh, no act mode and no fleet lock: it works while an update
+runs, and the status bar still says what that is doing.
+
+Like `J`, `H` and `v` it is a view of one machine: at most one of the four is open, and a refresh,
+another machine, the end of an update of its machine or quitting closes it. `J` and `H` open over it
+(`v` here shows a hidden value), and `i` opens over them.
+
+| Key | |
+|---|---|
+| Enter, right, `l` | open a set or a list |
+| left, `h` | close it, or go to its parent |
+| up, down, page up/down, home, end (and your list keys) | move |
+| `/` | filter the names among what is loaded (Enter keeps the filter, Esc clears it) |
+| `r` | evaluate the node again |
+| `x` | give up an evaluation that has run for 2 s |
+| `v` | show a hidden value, or hide it again |
+| Esc, `q` | leave (`Ctrl-C` quits auspex) |
+
+Opening a node evaluates its children one at a time; nothing below them is touched until you open it.
+The children of the node you opened last go first, and a node you ask for with `r` or `v` before
+those. A slow one is given up with `x`, or by closing its parent; its row says so and `r` tries again.
+With a filter, a matching node still shows everything you open under it.
+A leaf shows its value, with the whole of it under the tree. An option that throws shows nix's error
+on its own row and the rest of the tree goes on. A derivation shows its name and is not opened, a
+function says so, and long strings (2000 bytes), lists (200 elements) and sets (2000 names) are cut,
+with the cut shown. Trees are opened to 64 levels.
+
+**Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
+token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,
+or a word ending in `pass` (`passFile`, `smtpPass`, `dbpass`; not `bypass`, `compass`, `trespass`) shows `hidden` and is not even read from the evaluator until you press
+`v` on it. An error of such a node says only that it is hidden. That is by name only: a secret under an innocent name is shown like any value, on your own
+terminal. Values never reach the action log, any other log, `--json` or a notification, and auspex
+never reads a file the configuration points to (a path is shown as text).
+
+**Error texts.** nix itself may print a value in an error, or the source lines around it. auspex
+cuts that down on arrival, for every node: it keeps the message's first line and the `file:line`
+positions, and drops source excerpts, traces, definition values, the values nix's own messages print,
+and quoted text that is not a file path or a name, with all that follows it. When quotes do not pair
+up, all from the first one goes. What can still show:
+
+- a value the configuration's own `throw`, `abort` or `assertMsg` writes **without quotes**;
+- a **name**: what is quoted after words such as `option` or `attribute`, or a `/nix/store/…` or
+  `.nix` file path, even where a configuration put a value there.
+
+There is no switch for the raw text; run `nix eval` yourself to see it.
+
+**The evaluator** is one `nix repl` child per view, started by `i` and killed, with its process group,
+on leaving, on quit, and when a request passes `timeouts.eval` (300 s) or prints more than 1 MiB; the
+next request starts a new one. `eval.max_memory_mb` caps its heap (`GC_MAXIMUM_HEAP_SIZE`). The flake
+is loaded once when the view opens (the progress line says so, and it can take a minute on a real
+fleet), so after editing it, leave and open the view again: `r` re-evaluates the same snapshot. A new
+`nix repl` (after a timeout, a crash or `x`) loads the flake again; unless its revision or hash is the
+same, the tree is reloaded from the root, with what was open still open, and the view says so. Like
+any evaluation it can build what the configuration imports from derivations. `--demo` has a small
+made-up tree.
 
 ## Commits behind
 

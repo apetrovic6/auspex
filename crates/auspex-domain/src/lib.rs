@@ -21,6 +21,7 @@
 //! - [`ci`]: the CI badge for the fleet's current commit: the forge's combined status, the
 //!   `origin` remote's repository, and when not to ask.
 //! - [`notify`]: what is worth telling someone who is not looking, and in which words.
+//! - [`inspect`]: the config inspector's tree: what to evaluate next, what to show, what to keep back.
 //! - [`journal`]: a failed unit's name, the script that reads its journal, and what it printed.
 //! - [`files`]: how many of the commits a machine is behind touch a file it imports.
 //! - [`fleet`]: machines, the inventory parser, ssh targets, their resolution and the
@@ -50,6 +51,7 @@ pub mod eval;
 pub mod files;
 pub mod fleet;
 pub mod history;
+pub mod inspect;
 pub mod journal;
 pub mod notify;
 pub mod observe;

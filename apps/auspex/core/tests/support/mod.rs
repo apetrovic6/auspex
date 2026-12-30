@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 use auspex_core::effects::{
     ActionRequest, AlertsRequest, AwaitRequest, BehindRequest, CacheRequest,
     DeployedClosureRequest, DeployedNote, EvalAnswer, EvalRequest, FilesRequest, FleetLockRequest,
-    ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InventoryRequest, JournalRequest,
-    KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest, PendingClosureRequest,
-    PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest, RunnersRequest,
-    SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest, VarsRequest,
+    ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InspectRequest, InventoryRequest,
+    JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest,
+    PendingClosureRequest, PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest,
+    RunnersRequest, SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest, VarsRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -176,6 +176,8 @@ pub struct Shell {
     pub made: Vec<DeployedNote>,
     /// The vars tab's reads, which the test answers as the shell would.
     pub vars: Vec<Request<VarsRequest>>,
+    /// The config inspector's requests.
+    pub inspects: Vec<Request<InspectRequest>>,
     pub deployed: Vec<Request<DeployedClosureRequest>>,
     pub pending_closures: Vec<Request<PendingClosureRequest>>,
     /// Update and build requests, which the test answers as the shell would.
@@ -246,6 +248,7 @@ impl Shell {
             generations: Vec::new(),
             made: Vec::new(),
             vars: Vec::new(),
+            inspects: Vec::new(),
             deployed: Vec::new(),
             pending_closures: Vec::new(),
             actions: Vec::new(),
@@ -290,6 +293,10 @@ impl Shell {
         for effect in effects {
             match effect {
                 Effect::Render(_) => {}
+                Effect::Inspect(r) => {
+                    self.issued.push(r.operation.id);
+                    self.inspects.push(r);
+                }
                 Effect::Inventory(r) => {
                     self.issued.push(r.operation.id);
                     self.inventory.push(r);

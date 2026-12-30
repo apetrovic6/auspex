@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use auspex_core::{ConfirmKind, Event, Mode, Phase, ViewModel};
+use auspex_core::{ConfirmKind, Event, InspectEvent, Mode, Phase, ViewModel};
 use auspex_domain::text::sanitize_line;
 use crossterm::event::KeyCode;
 
@@ -99,6 +99,9 @@ pub struct Input {
     /// The vars tab's first visible row, set and clamped as [`Self::diff_scroll`] is. Whether
     /// the tab is open is the core's ([`Screen::vars`]).
     pub vars_scroll: usize,
+    /// What is typed and scrolled in the config inspector (`i`); whether it is open is the
+    /// core's ([`Screen::inspector`]).
+    pub inspector: crate::inspector::Inspector,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
     /// A one-line message for the prompt row (an unknown command), until the next key.
@@ -121,6 +124,8 @@ pub struct Screen {
     pub history: bool,
     /// The core's vars tab is open.
     pub vars: bool,
+    /// The core's config inspector is open: it takes every key.
+    pub inspector: bool,
     /// The list's visible height in rows, for half pages.
     pub page: usize,
     /// How many rows the current search matches, so `99999n` costs at most that many steps.
@@ -146,6 +151,7 @@ impl Screen {
             journal: view.journal.as_ref().map(crate::journal::read_from),
             history: view.history.is_some(),
             vars: view.vars.is_some(),
+            inspector: view.inspector.is_some(),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
@@ -199,6 +205,9 @@ impl Input {
             let yes = matches!(key.text(), Some('y' | 'Y'))
                 || (kind == ConfirmKind::Quit && key == Key::ctrl('c'));
             return vec![Event::ConfirmAnswer(yes)];
+        }
+        if screen.inspector {
+            return self.inspector_key(key, keymap);
         }
         if let Some(prompt) = self.prompt.take() {
             return self.prompt_key(prompt, key, screen);
@@ -282,6 +291,21 @@ impl Input {
             return Vec::new();
         }
         self.action(action, count, screen, keymap, current_query)
+    }
+
+    /// A key while the inspector is open, which takes them all.
+    fn inspector_key(&mut self, key: Key, keymap: &Keymap) -> Vec<Event> {
+        let events = self.inspector.key(key, keymap);
+        // `J`, `H` and `v` open over it: from their top, as from the list.
+        for event in &events {
+            match event {
+                Event::Journal => self.journal_back = 0,
+                Event::History => self.history_scroll = 0,
+                Event::Vars => self.vars_scroll = 0,
+                _ => {}
+            }
+        }
+        events
     }
 
     fn action(
@@ -380,12 +404,14 @@ impl Input {
                 self.runners_scroll = 0;
                 Vec::new()
             }
-            Action::Journal | Action::History | Action::Vars => self.open_view(action),
+            Action::Journal | Action::History | Action::Vars | Action::Inspect => {
+                self.open_view(action)
+            }
             Action::Quit => vec![Event::Quit],
         }
     }
 
-    /// `J`, `H` and `v`: views of one machine, opened from the list or from one another. The
+    /// `J`, `H`, `v` and `i`: views of one machine, opened from the list or from one another. The
     /// core closes the one that was open.
     fn open_view(&mut self, action: Action) -> Vec<Event> {
         match action {
@@ -396,6 +422,10 @@ impl Input {
             Action::History => {
                 self.history_scroll = 0;
                 vec![Event::History]
+            }
+            Action::Inspect => {
+                self.inspector.reset();
+                vec![Event::Inspect(InspectEvent::Open)]
             }
             _ => {
                 self.vars_scroll = 0;
@@ -410,7 +440,7 @@ impl Input {
         let step = n.saturating_mul(half / 2).max(1);
         match action {
             Action::Quit | Action::Vars => return vec![Event::VarsClose],
-            Action::Journal | Action::History => return self.open_view(action),
+            Action::Journal | Action::History | Action::Inspect => return self.open_view(action),
             Action::Refresh => {
                 self.vars_scroll = 0;
                 return vec![Event::Vars];
@@ -464,7 +494,9 @@ impl Input {
         match action {
             Action::Quit => return vec![Event::JournalClose],
             // Again: the next failed unit. The others open over it.
-            Action::Journal | Action::History | Action::Vars => return self.open_view(action),
+            Action::Journal | Action::History | Action::Vars | Action::Inspect => {
+                return self.open_view(action);
+            }
             Action::Up => self.journal_back = self.journal_back.saturating_add(n),
             Action::Down => self.journal_back = self.journal_back.saturating_sub(n),
             Action::HalfPageUp => self.journal_back = self.journal_back.saturating_add(step),
@@ -499,7 +531,9 @@ impl Input {
         match action {
             Action::Quit => return vec![Event::HistoryClose],
             // Again: read it again. The others open over it.
-            Action::Journal | Action::History | Action::Vars => return self.open_view(action),
+            Action::Journal | Action::History | Action::Vars | Action::Inspect => {
+                return self.open_view(action);
+            }
             Action::Down => self.history_scroll = self.history_scroll.saturating_add(n),
             Action::Up => self.history_scroll = self.history_scroll.saturating_sub(n),
             Action::HalfPageDown => {
@@ -574,7 +608,8 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
-            | Action::Freeze => {}
+            | Action::Freeze
+            | Action::Inspect => {}
         }
         Vec::new()
     }
@@ -618,7 +653,8 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
-            | Action::Freeze => {}
+            | Action::Freeze
+            | Action::Inspect => {}
         }
         Vec::new()
     }
@@ -682,7 +718,8 @@ impl Input {
             | Action::Build
             | Action::Shell
             | Action::Reboot
-            | Action::Freeze => {}
+            | Action::Freeze
+            | Action::Inspect => {}
         }
         Vec::new()
     }

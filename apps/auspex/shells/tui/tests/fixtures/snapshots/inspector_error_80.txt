@@ -1,0 +1,24 @@
+┌ config: alfrost · rev 9f3c2a1 + uncommitted changes ─────────────────────────┐
+│nixosConfigurations.alfrost.config: config.services.nginx.virtualHosts        │
+│ ▾ config  {5}                                                                │
+│   ▸ environment  {1}                                                         │
+│   ▸ networking  {3}                                                          │
+│   ▾ services  {2}                                                            │
+│     ▾ nginx  {2}                                                             │
+│         enable  false                                                        │
+│>      ✗ virtualHosts  error: The option `services.nginx.virtualHosts' was ac…│
+│     ▸ openssh  {2}                                                           │
+│   ▸ system  {2}                                                              │
+│   ▸ users  {1}                                                               │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│──────────────────────────────────────────────────────────────────────────────│
+│error: The option `services.nginx.virtualHosts' was accessed but has no value │
+│defined.                                                                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│enter open  ← close  / filter  r again  v reveal  esc leave                   │
+└──────────────────────────────────────────────────────────────────────────────┘
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

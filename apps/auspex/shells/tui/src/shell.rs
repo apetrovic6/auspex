@@ -25,6 +25,8 @@
 //! and when it passes the adapter kills and reaps what it started and the request is answered
 //! as a failure, which the core turns into a `failed` preview.
 
+mod inspect;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::future::Future;
@@ -112,6 +114,8 @@ pub const TERMINATE_BOUND: Duration = Duration::from_secs(20);
 
 /// The core, the adapters behind it, and every request in flight.
 pub struct Shell {
+    /// The open config inspector's session and the way to its evaluator task.
+    inspector: Mutex<Option<(u64, UnboundedSender<auspex_effects::inspect::Job>)>>,
     core: Core<Auspex>,
     backend: Backend,
     /// One token per outstanding request id.
@@ -208,6 +212,7 @@ impl Shell {
             core,
             backend,
             tokens: Mutex::new(HashMap::new()),
+            inspector: Mutex::new(None),
             root: CancellationToken::new(),
             tasks: TaskTracker::new(),
             log: Arc::new(log),
@@ -765,6 +770,7 @@ impl Shell {
                     shell.backend.tree(&op, &token).await
                 });
             }
+            Effect::Inspect(request) => self.inspect(request),
             Effect::Await(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);
