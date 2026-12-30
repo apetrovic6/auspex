@@ -777,7 +777,7 @@ impl Tree {
             PanelState::Wanted | PanelState::Asking => {
                 vec![line(origin::Tone::Dim, "finding where it was set…")]
             }
-            PanelState::Done(found) => found.lines(panel.path.len()),
+            PanelState::Done(found) => found.lines(&panel.path),
             PanelState::Failed(why) => why.lines().map(|l| line(origin::Tone::Error, l)).collect(),
             PanelState::GivenUp => {
                 vec![line(origin::Tone::Dim, "given up (r tries again)")]
@@ -1226,6 +1226,69 @@ fn describe(value: &Value) -> (RowKind, String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found(value: &str) -> Value {
+        Value::Origin(Box::new(origin::Origin {
+            meta: Some(Ok(Some(origin::Meta {
+                loc: vec![value.to_owned()],
+                used: 1,
+                ..origin::Meta::default()
+            }))),
+            ..origin::Origin::default()
+        }))
+    }
+
+    fn panel_text(tree: &Tree) -> String {
+        let lines = tree.panel().map(|p| p.lines).unwrap_or_default();
+        lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[test]
+    fn an_answer_asked_for_before_v_is_not_taken() {
+        let mut tree = holding("password");
+        tree.answered(Ok(Value::Withheld));
+        tree.move_by(1);
+        tree.open_panel();
+        assert!(tree.next_request().is_some());
+        tree.panel_reveal();
+        tree.answered(Ok(found("stale")));
+        assert!(!panel_text(&tree).contains("stale"));
+        assert_eq!(
+            tree.next_request(),
+            Some((vec![Segment::Attr("password".to_owned())], true))
+        );
+    }
+
+    #[test]
+    fn an_edited_flake_asks_the_panel_again() {
+        let answer = |repl, fingerprint: &str, node| Answer {
+            source: None,
+            node: Ok(node),
+            loaded: Some(Loaded {
+                repl,
+                fingerprint: Some(fingerprint.to_owned()),
+            }),
+        };
+        let mut tree = Tree::new("config");
+        tree.next_request();
+        tree.receive(answer(
+            1,
+            "a",
+            Value::Set {
+                total: 0,
+                names: Vec::new(),
+            },
+        ));
+        tree.open_panel();
+        tree.next_request();
+        tree.receive(answer(1, "a", found("before")));
+        assert!(panel_text(&tree).contains("before"));
+        tree.panel_again();
+        tree.next_request();
+        tree.receive(answer(2, "b", found("after")));
+        assert!(!panel_text(&tree).contains("after"));
+        assert!(tree.next_request().is_some() && tree.asking_panel());
+    }
 
     /// A tree whose root holds `name`, its first child being evaluated.
     fn holding(name: &str) -> Tree {

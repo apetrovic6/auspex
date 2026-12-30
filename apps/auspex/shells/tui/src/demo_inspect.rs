@@ -156,6 +156,7 @@ fn origin(machine: &str, path: &[Segment], reveal: bool) -> Origin {
             type_name: Some(type_name.to_owned()),
             has_default: true,
             has_default_text: false,
+            has_apply: false,
             declarations: vec![Declaration {
                 file: module("options"),
                 line: Some(12),
@@ -179,6 +180,7 @@ fn origin(machine: &str, path: &[Segment], reveal: bool) -> Origin {
         loser_values: Some(Ok(vec![loser.to_owned()])),
         roots: vec![(String::new(), root.to_owned())],
         hidden: false,
+        ..Origin::default()
     };
     if hidden {
         found.withhold(HIDDEN_ERROR);

@@ -280,7 +280,7 @@ impl Inspector {
                     Tone::Dim => Role::Dim,
                     Tone::Error => Role::Error,
                 });
-                wrap_indented(&line.text, width.max(1))
+                wrap_hanging(&line.text, width.max(1))
                     .into_iter()
                     .map(move |l| Line::from(Span::styled(l, style)))
             })
@@ -322,7 +322,7 @@ impl Inspector {
         let width = usize::from(inner.width);
         let height = usize::from(inner.height);
 
-        // The path, the tree, a rule, the value, the progress and the keys.
+        // The path, the tree, a divider, the value, the progress and the keys.
         // A short pane has no room for the value: the tree and how to leave come first.
         let short = height <= SHORT_ROWS;
         let detail_rows = if short {
@@ -330,8 +330,8 @@ impl Inspector {
         } else {
             DETAIL_ROWS.min(height / 4)
         };
-        let rule = usize::from(!short);
-        self.page = height.saturating_sub(detail_rows + rule + 3).max(1);
+        let divider = usize::from(!short);
+        self.page = height.saturating_sub(detail_rows + divider + 3).max(1);
         let cursor = view.tree.cursor;
         self.top = self
             .top
@@ -496,6 +496,29 @@ fn footer(filter: &str, width: usize) -> String {
     }
 }
 
+/// [`wrap_indented`], the lines run on to two further in: what wraps cannot pass for a line of
+/// the panel's own.
+fn wrap_hanging(line: &str, width: usize) -> Vec<String> {
+    let mut lines = wrap_indented(line, width);
+    if lines.len() > 1 {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = line.trim_start_matches(' ');
+        let first = lines.swap_remove(0);
+        let after = rest
+            .strip_prefix(first.trim_start_matches(' '))
+            .unwrap_or_default()
+            .trim_start_matches(' ');
+        lines = vec![first];
+        let hang = (indent + 2).min(width / 2);
+        lines.extend(
+            wrap(after, (width - hang).max(1))
+                .into_iter()
+                .map(|l| format!("{:hang$}{l}", "")),
+        );
+    }
+    lines
+}
+
 /// [`wrap`], keeping a line's indentation, on the lines it runs on to as well.
 fn wrap_indented(line: &str, width: usize) -> Vec<String> {
     let rest = line.trim_start_matches(' ');
@@ -556,6 +579,26 @@ mod tests {
     #[test]
     fn r_asks_again() {
         assert_eq!(asked(&mut Inspector::default(), 'r'), "[Inspect(Again)]");
+    }
+
+    #[test]
+    fn x_in_the_panel_gives_up_what_has_taken_a_while() {
+        let mut inspector = Inspector {
+            panel: true,
+            ..Inspector::default()
+        };
+        assert_eq!(asked(&mut inspector, 'x'), "[]");
+        inspector.since = Instant::now()
+            .checked_sub(SLOW)
+            .map(|since| ("c.a".to_owned(), since));
+        assert_eq!(asked(&mut inspector, 'x'), "[Inspect(GiveUp)]");
+    }
+
+    #[test]
+    fn what_wraps_hangs_two_further_in() {
+        let lines = wrap_hanging("aaa overridden: none", 18);
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(lines[1..].iter().all(|l| l.starts_with("  ")), "{lines:?}");
     }
 
     #[test]

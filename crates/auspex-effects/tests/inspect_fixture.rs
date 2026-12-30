@@ -67,11 +67,14 @@ fn git(dir: &Path, args: &[&str]) {
     reason = "one repl, asked about every kind of value"
 )]
 async fn the_fixture_with_a_real_nix_repl() {
-    for tool in ["nix", "git"] {
-        if find_on_path(tool).is_none() {
-            eprintln!("SKIPPED: {tool} is not on PATH (as inside the ci-pure sandbox)");
-            return;
-        }
+    let Some((nix, required)) = common::real_nix() else {
+        eprintln!("SKIPPED: nix is not on PATH");
+        return;
+    };
+    if find_on_path("git").is_none() {
+        assert!(!required, "git is not on PATH");
+        eprintln!("SKIPPED: git is not on PATH");
+        return;
     }
     let repo = tempdir();
     fs::write(repo.path().join("flake.nix"), FLAKE).unwrap();
@@ -81,7 +84,7 @@ async fn the_fixture_with_a_real_nix_repl() {
 
     let (jobs, incoming) = mpsc::unbounded_channel();
     let params = Params {
-        program: "nix".into(),
+        program: nix,
         timeout: Duration::from_secs(600),
         max_memory_mib: 2048,
     };

@@ -11,8 +11,8 @@
 //! the request's one deadline; when the repl dies part way, what was read is kept.
 
 use auspex_domain::inspect::origin::{
-    Field, Origin, parse_definitions, parse_files, parse_meta, parse_roots, parse_state,
-    parse_values,
+    Field, Origin, parse_definitions, parse_entry, parse_files, parse_meta, parse_roots,
+    parse_state, parse_values,
 };
 use auspex_domain::inspect::{HIDDEN_ERROR, Segment, secret_path};
 use tokio::time::Instant;
@@ -23,13 +23,16 @@ use super::{Broken, Job, Repl, clean, name_expr, unquote};
 /// The definitions every question uses; one repl line each, none evaluated until used.
 ///
 /// `__auspex_find` gives the nearest option on the way to a path, `__auspex_raw` every
-/// definition of it with its priority. A repl binding cannot name itself, so a recursive one is
+/// definition of it with its priority. `__auspex_entry` goes on below an option whose type
+/// settles the priority entry by entry (`attrsOf`, `lazyAttrsOf`, a freeform type), giving each
+/// definition of the entry with the priority it had at every level; `null` where it cannot. A repl binding cannot name itself, so a recursive one is
 /// a `let`.
 pub(super) const DEFINITIONS: &str = r#"__auspex_bump = r: if r == null then null else r // { used = r.used + 1; }
 __auspex_inner = let __auspex_inner = meta: rest: if meta ? configuration && meta.configuration ? options then { scope = meta.configuration; inherit rest; used = 0; } else if rest == [ ] then null else let h = builtins.head rest; in if meta ? attrs && builtins.isString h && meta.attrs ? ${h} then __auspex_bump (__auspex_inner meta.attrs.${h} (builtins.tail rest)) else if meta ? list && builtins.isInt h && h < builtins.length meta.list then __auspex_bump (__auspex_inner (builtins.elemAt meta.list h) (builtins.tail rest)) else null; in __auspex_inner
-__auspex_go = let __auspex_go = scope: node: rel: rest: used: last: sub: if node._type or null == "option" then let here = { inherit scope rel used sub; opt = node; }; inner = if rest == [ ] then null else __auspex_inner (node.valueMeta or { }) rest; in if inner == null then here else __auspex_go inner.scope inner.scope.options [ ] inner.rest (used + inner.used) here true else if rest != [ ] && builtins.isString (builtins.head rest) && builtins.isAttrs node && node ? ${builtins.head rest} then __auspex_go scope node.${builtins.head rest} (rel ++ [ (builtins.head rest) ]) (builtins.tail rest) (used + 1) last sub else last; in __auspex_go
+__auspex_go = let __auspex_go = scope: node: rel: rest: used: last: sub: if node._type or null == "option" then let here = { inherit scope rel used sub; opt = node; }; inner = if rest == [ ] || node ? apply then null else __auspex_inner (node.valueMeta or { }) rest; in if inner == null then here else __auspex_go inner.scope inner.scope.options [ ] inner.rest (used + inner.used) here true else if rest != [ ] && builtins.isString (builtins.head rest) && builtins.isAttrs node && node ? ${builtins.head rest} then __auspex_go scope node.${builtins.head rest} (rel ++ [ (builtins.head rest) ]) (builtins.tail rest) (used + 1) last sub else last; in __auspex_go
 __auspex_find = path: __auspex_go __auspex_m __auspex_m.options [ ] path 0 null false
-__auspex_meta = o: builtins.toJSON (if o == null then { none = true; } else { used = o.used; sub = o.sub; loc = map builtins.toString o.opt.loc; type = o.opt.type.description or null; hasDefault = o.opt ? default; hasDefaultText = o.opt ? defaultText; decl = if o.opt ? declarationPositions then map (d: { file = builtins.toString d.file; line = d.line or null; }) o.opt.declarationPositions else map (f: { file = builtins.toString f; line = null; }) o.opt.declarations; })
+__auspex_group = path: builtins.foldl' (n: s: if n != false && builtins.isString s && n ? ${s} then n.${s} else false) __auspex_m.options path != false
+__auspex_meta = path: o: builtins.toJSON (if o == null then { none = true; group = __auspex_group path; } else { used = o.used; sub = o.sub; hasApply = o.opt ? apply; loc = map builtins.toString o.opt.loc; type = o.opt.type.description or null; hasDefault = o.opt ? default; hasDefaultText = o.opt ? defaultText; decl = if o.opt ? declarationPositions then map (d: { file = builtins.toString d.file; line = d.line or null; }) o.opt.declarationPositions else map (f: { file = builtins.toString f; line = null; }) o.opt.declarations; })
 __auspex_cut = n: s: if builtins.stringLength s > n then builtins.substring 0 n s + "…" else s
 __auspex_b = v: let t = builtins.typeOf v; in if t == "set" && v ? type && (builtins.tryEval (v.type == "derivation")).value then "«derivation " + (if v ? name then builtins.toString v.name else "?") + "»" else if t == "set" then "{ " + builtins.toString (builtins.length (builtins.attrNames v)) + " attributes }" else if t == "list" then "[ " + builtins.toString (builtins.length v) + " items ]" else if t == "lambda" then "«function»" else if t == "string" then "\"" + __auspex_cut 200 v + "\"" else if t == "path" then __auspex_cut 200 (builtins.toString v) else builtins.toJSON v
 __auspex_one = s: builtins.toString (builtins.stringLength s) + "\n" + s
@@ -39,7 +42,11 @@ __auspex_roots = x: let file = __auspex_f.outPath + "/flake.lock"; nodes = if bu
 __auspex_mods = s: let l = __auspex_m.lib or __auspex_m.pkgs.lib; t = s.type or s._module.args.moduleType; sa = t.functor.payload.specialArgs or { }; r = l.modules.collectModules (sa.modulesPath or "") t.getSubModules ({ lib = l; options = s.options; specialArgs = sa; _class = s.class or null; _prefix = [ ]; config = s.config // { _module = s._module; }; } // sa); in if builtins.isList r then r else r.modules
 __auspex_mm = __auspex_mods __auspex_m
 __auspex_strip = let __auspex_strip = file: v: if v._type or null == "definition" then __auspex_strip (builtins.toString v.file) v.value else if v._type or null == "order" then __auspex_strip file v.content else if v._type or null == "override" then { inherit file; prio = v.priority; value = (__auspex_strip file v.content).value; } else { inherit file; prio = 100; value = v; }; in __auspex_strip
-__auspex_raw = o: let l = __auspex_m.lib or __auspex_m.pkgs.lib; start = map (m: { file = builtins.toString m._file; value = m.config; }) (if o.sub then __auspex_mods o.scope else __auspex_mm); step = ds: n: builtins.concatMap (d: builtins.concatMap (c: if builtins.isAttrs c && c ? ${n} then [ { inherit (d) file; value = c.${n}; } ] else [ ]) (l.modules.pushDownProperties d.value)) ds; in builtins.concatMap (d: map (__auspex_strip d.file) (l.modules.dischargeProperties d.value)) (builtins.foldl' step start o.rel)"#;
+__auspex_raw = o: let l = __auspex_m.lib or __auspex_m.pkgs.lib; start = map (m: { file = builtins.toString m._file; value = m.config; }) (if o.sub then __auspex_mods o.scope else __auspex_mm); step = ds: n: builtins.concatMap (d: builtins.concatMap (c: if builtins.isAttrs c && c ? ${n} then [ { inherit (d) file; value = c.${n}; } ] else [ ]) (l.modules.pushDownProperties d.value)) ds; in builtins.concatMap (d: map (__auspex_strip d.file) (l.modules.dischargeProperties d.value)) (builtins.foldl' step start o.rel)
+__auspex_level = cands: h: let l = __auspex_m.lib or __auspex_m.pkgs.lib; parts = map (c: { inherit c; sets = l.modules.pushDownProperties c.value; }) cands; in if builtins.any (p: builtins.any (v: !builtins.isAttrs v) p.sets) parts then null else builtins.concatMap (p: builtins.concatMap (v: if v ? ${h} then map (x: let s = __auspex_strip p.c.file x; in { inherit (s) file value; prios = p.c.prios ++ [ s.prio ]; }) (l.modules.dischargeProperties v.${h}) else [ ]) p.sets) parts
+__auspex_walk = let __auspex_walk = t: cands: rem: if cands == null then null else if rem == [ ] then cands else let n = t.name or null; in if n == "nullOr" then __auspex_walk t.nestedTypes.elemType cands rem else if (n == "attrsOf" || n == "lazyAttrsOf") && builtins.isString (builtins.head rem) then __auspex_walk t.nestedTypes.elemType (__auspex_level cands (builtins.head rem)) (builtins.tail rem) else null; in __auspex_walk
+__auspex_cands = o: map (d: { inherit (d) file value; prios = [ d.prio ]; }) (__auspex_raw o) ++ (if o.opt ? default then [ { file = builtins.toString (builtins.head o.opt.declarations); value = o.opt.default; prios = [ 1500 ]; } ] else [ ])
+__auspex_entry = o: rem: if o == null || o.opt ? apply || rem == [ ] then null else let c = o.opt.valueMeta.configuration or null; free = if c == null then null else c._module.freeformType or null; h = builtins.head rem; in if free != null then (if builtins.isString h && !(c.options ? ${h}) then __auspex_walk free (map (m: { file = builtins.toString m._file; prios = [ ]; value = m.config; }) (__auspex_mods c)) rem else null) else __auspex_walk o.opt.type (__auspex_cands o) rem"#;
 
 const STATE: &str =
     "builtins.toJSON { prio = __auspex_o.opt.highestPrio; defined = __auspex_o.opt.isDefined; }";
@@ -53,6 +60,8 @@ const DEFAULT_TEXT: &str = "let d = __auspex_o.opt.defaultText; in __auspex_one 
 const DESCRIPTION: &str = "let d = __auspex_o.opt.description or null; in __auspex_cut 4000 (if d == null then \"\" else if builtins.isString d then d else d.text or \"\")";
 const ROOTS: &str = "__auspex_roots null";
 const ALL: &str = "builtins.toJSON (map (d: { inherit (d) file prio; }) __auspex_r)";
+const ENTRY: &str = "builtins.toJSON (if __auspex_e == null then null else map (d: { inherit (d) file prios; }) __auspex_e)";
+const ENTRY_VALUES: &str = "__auspex_pack (map (d: d.value) __auspex_e)";
 const LOSER_VALUES: &str = "__auspex_pack (map (d: d.value) (builtins.filter (d: d.prio > __auspex_o.opt.highestPrio) __auspex_r))";
 
 /// The questions of one panel, and why the repl must be ended once one of them killed it.
@@ -130,12 +139,26 @@ pub(super) async fn look(
         hidden,
         ..Origin::default()
     };
+    let names = segments(&job.path);
     let first = format!(
-        "__auspex_o = __auspex_find {}\n__auspex_r = __auspex_raw __auspex_o\n__auspex_meta __auspex_o",
-        segments(&job.path)
+        "__auspex_o = __auspex_find {names}\n__auspex_r = __auspex_raw __auspex_o\n\
+         __auspex_meta {names} __auspex_o"
     );
-    let meta = asking.field(&first, parse_meta).await?;
+    let meta = match asking.field(&first, parse_meta).await? {
+        Ok((found, group)) => {
+            origin.group = group;
+            Ok(found)
+        }
+        Err(why) => Err(why),
+    };
     if let Ok(Some(found)) = &meta {
+        let below = job.path.get(found.used..).unwrap_or_default();
+        let entry = (!below.is_empty() && !found.has_apply).then(|| {
+            format!(
+                "__auspex_e = __auspex_entry __auspex_o {}\n{ENTRY}",
+                segments(below)
+            )
+        });
         let (has_default, has_text) = (found.has_default, found.has_default_text);
         origin.state = Some(asking.field(STATE, parse_state).await?);
         origin.winners = Some(asking.field(WINNERS, parse_files).await?);
@@ -143,7 +166,13 @@ pub(super) async fn look(
         // A failure here only leaves the paths as nix wrote them.
         origin.roots = asking.field(ROOTS, parse_roots).await?.unwrap_or_default();
         origin.all = Some(asking.field(ALL, parse_definitions).await?);
+        if let Some(entry) = entry {
+            origin.entry = Some(asking.field(&entry, parse_entry).await?);
+        }
         if !hidden {
+            if matches!(origin.entry, Some(Ok(Some(_)))) {
+                origin.entry_values = Some(asking.field(ENTRY_VALUES, parse_values).await?);
+            }
             origin.winner_values = Some(asking.field(WINNER_VALUES, parse_values).await?);
             origin.loser_values = Some(asking.field(LOSER_VALUES, parse_values).await?);
             if has_default {

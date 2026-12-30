@@ -1073,9 +1073,19 @@ gives up a slow answer, and Esc, `q`, left or `p` closes it. It is one request i
 `nix repl`, with the same time, memory and output limits, asked field by field, so a field that
 throws shows its error and the others stay.
 
+In a set whose type settles priority entry by entry (`attrsOf`, `lazyAttrsOf`, a freeform type) the
+priority, the definitions and the overridden ones are those of the entry the node is. Where that
+cannot be worked out (a list element, a type auspex does not know, an older module system) the panel
+says they are of the whole option and that single entries may have been overridden. An option with
+`apply` changes its value after merging: the panel says so, shows the option itself rather than a name
+or index below it, and for an alias or a renamed option names the target. For a secret-looking path a
+type that names values (an `enum`) is withheld with the rest.
+
 nix keeps only the winning definitions. To find the others auspex collects the modules once more,
 with the already evaluated `config` as their argument, and follows each definition to the option;
-nothing of the machine is evaluated a second time. It checks the result against the winners nix
+`config` is not evaluated a second time, though what a module computes for itself is computed again
+when a definition's value is read. To shorten an input's paths auspex works out its store path from
+the lock file, which writes a small `.drv` file to the Nix store; nothing is fetched. It checks the result against the winners nix
 reports: when they differ, when a module or a definition throws, or when the configuration does not
 keep what this needs, the panel says the overridden ones are **not known**, which is not the same as
 `overridden: none`. Inside a submodule, an entry overridden as a whole (`users.users = mkForce …`)

@@ -10,6 +10,7 @@ use std::fmt;
 
 use serde_json::Value as Json;
 
+use super::{Segment, show_path, shown_name};
 use crate::text::sanitize_line;
 
 /// What a field that was asked for gave: its answer, or why there is none.
@@ -31,6 +32,7 @@ pub struct Declaration {
 
 /// The option the node belongs to.
 #[derive(Clone, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "what nix says of one option")]
 pub struct Meta {
     /// The option's full path, a name each.
     pub loc: Vec<String>,
@@ -42,6 +44,8 @@ pub struct Meta {
     pub type_name: Option<String>,
     pub has_default: bool,
     pub has_default_text: bool,
+    /// The option changes its value after merging, so what is defined is not what it holds.
+    pub has_apply: bool,
     pub declarations: Vec<Declaration>,
 }
 
@@ -50,6 +54,15 @@ pub struct Meta {
 pub struct Definition {
     pub file: String,
     pub priority: i64,
+}
+
+/// A definition of one entry below an option.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EntryDefinition {
+    pub file: String,
+    /// The priority it had at the option and at each level below, outermost first. Nix settles
+    /// them in that order, so the smallest wins.
+    pub priorities: Vec<i64>,
 }
 
 /// What is known about the option above a node. A field that is `None` was not asked for.
@@ -69,6 +82,13 @@ pub struct Origin {
     pub all: Option<Field<Vec<Definition>>>,
     /// The values of those of `all` that lost, in their order.
     pub loser_values: Option<Field<Vec<String>>>,
+    /// The definitions of the entry the node is, below the option. `None` inside where the type
+    /// does not settle priority entry by entry, or not in a way auspex knows.
+    pub entry: Option<Field<Option<Vec<EntryDefinition>>>>,
+    /// The values of `entry`, in its order.
+    pub entry_values: Option<Field<Vec<String>>>,
+    /// No option is on the way, and the node is a set of options.
+    pub group: bool,
     /// Store paths that are certainly the fleet (its name empty) or a lock file input.
     pub roots: Vec<(String, String)>,
     /// Whether values were kept back.
@@ -98,34 +118,38 @@ fn list(json: &[u8]) -> Field<Vec<Json>> {
 /// # Errors
 ///
 /// When it is not what the evaluator writes.
-pub fn parse_meta(json: &[u8]) -> Field<Option<Meta>> {
+pub fn parse_meta(json: &[u8]) -> Field<(Option<Meta>, bool)> {
     let v: Json = serde_json::from_slice(json).map_err(|_| not_understood())?;
     if v.get("none").and_then(Json::as_bool) == Some(true) {
-        return Ok(None);
+        return Ok((None, v.get("group").and_then(Json::as_bool) == Some(true)));
     }
     let flag = |k: &str| v.get(k).and_then(Json::as_bool).unwrap_or(false);
     let array = |k: &str| v.get(k).and_then(Json::as_array).ok_or_else(not_understood);
-    Ok(Some(Meta {
-        loc: array("loc")?.iter().map(string).collect::<Field<_>>()?,
-        used: v
-            .get("used")
-            .and_then(Json::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(not_understood)?,
-        submodule: flag("sub"),
-        type_name: v.get("type").and_then(Json::as_str).map(str::to_owned),
-        has_default: flag("hasDefault"),
-        has_default_text: flag("hasDefaultText"),
-        declarations: array("decl")?
-            .iter()
-            .map(|d| {
-                Ok(Declaration {
-                    file: string(d.get("file").unwrap_or(&Json::Null))?,
-                    line: d.get("line").and_then(Json::as_u64),
+    Ok((
+        Some(Meta {
+            loc: array("loc")?.iter().map(string).collect::<Field<_>>()?,
+            used: v
+                .get("used")
+                .and_then(Json::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(not_understood)?,
+            submodule: flag("sub"),
+            type_name: v.get("type").and_then(Json::as_str).map(str::to_owned),
+            has_default: flag("hasDefault"),
+            has_default_text: flag("hasDefaultText"),
+            declarations: array("decl")?
+                .iter()
+                .map(|d| {
+                    Ok(Declaration {
+                        file: string(d.get("file").unwrap_or(&Json::Null))?,
+                        line: d.get("line").and_then(Json::as_u64),
+                    })
                 })
-            })
-            .collect::<Field<_>>()?,
-    }))
+                .collect::<Field<_>>()?,
+            has_apply: flag("hasApply"),
+        }),
+        false,
+    ))
 }
 
 /// `{prio, defined}`.
@@ -171,6 +195,33 @@ pub fn parse_definitions(json: &[u8]) -> Field<Vec<Definition>> {
             })
         })
         .collect()
+}
+
+/// A list of `{file, prios}`, or `null`.
+///
+/// # Errors
+///
+/// When it is neither.
+pub fn parse_entry(json: &[u8]) -> Field<Option<Vec<EntryDefinition>>> {
+    let v: Json = serde_json::from_slice(json).map_err(|_| not_understood())?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_array()
+        .ok_or_else(not_understood)?
+        .iter()
+        .map(|d| {
+            Ok(EntryDefinition {
+                file: string(d.get("file").unwrap_or(&Json::Null))?,
+                priorities: d
+                    .get("prios")
+                    .and_then(Json::as_array)
+                    .and_then(|p| p.iter().map(Json::as_i64).collect())
+                    .ok_or_else(not_understood)?,
+            })
+        })
+        .collect::<Field<_>>()
+        .map(Some)
 }
 
 /// `[{n, p}]`: a root's name and its store path.
@@ -222,7 +273,8 @@ pub fn priority_words(priority: i64) -> String {
         50 => "mkForce (50)".to_owned(),
         100 => "plain (100)".to_owned(),
         1000 => "mkDefault (1000)".to_owned(),
-        OPTION_DEFAULT => "the option's default (1500)".to_owned(),
+        // A module can say `mkOptionDefault` itself.
+        OPTION_DEFAULT => "`mkOptionDefault` or the option's default (1500)".to_owned(),
         n => format!("priority {n}"),
     }
 }
@@ -287,6 +339,73 @@ impl Lines {
     }
 }
 
+/// Whether a type's name says only what kind of value it takes. One such as an `enum` names the
+/// values themselves.
+fn plain_type(name: &str) -> bool {
+    let mut rest = name;
+    while let Some(of) = [
+        "null or ",
+        "list of ",
+        "attribute set of ",
+        "lazy attribute set of ",
+    ]
+    .iter()
+    .find_map(|p| rest.strip_prefix(p))
+    {
+        rest = of.trim_start_matches('(').trim_end_matches(')');
+    }
+    [
+        "boolean",
+        "string",
+        "signed integer",
+        "path",
+        "absolute path",
+        "package",
+        "submodule",
+        "anything",
+        "raw value",
+        "strings concatenated with \"\\n\"",
+    ]
+    .contains(&rest)
+}
+
+/// The option an alias stands for, from the description nix gives one.
+fn alias_of(description: &str) -> Option<&str> {
+    description
+        .strip_prefix("Alias of {option}`")?
+        .split('`')
+        .next()
+}
+
+/// The definitions of a node below an option.
+struct Entry<'a> {
+    /// Those that count, with their places in the list.
+    winners: Vec<(usize, &'a EntryDefinition)>,
+    losers: Vec<(usize, &'a EntryDefinition)>,
+}
+
+/// What the lines about priority and definitions are about.
+enum About<'a> {
+    /// The node, which is the option.
+    Option,
+    /// The node, an entry below the option.
+    Entry(Entry<'a>),
+    /// Only the option above the node: what became of the node itself is not known.
+    Above,
+}
+
+/// The priority an entry won by, and what was said above it that was not plain.
+fn entry_priority(priorities: &[i64]) -> String {
+    let Some((own, above)) = priorities.split_last() else {
+        return "not said".to_owned();
+    };
+    let mut out = priority_words(*own);
+    if let Some(p) = above.iter().find(|p| **p != 100) {
+        out = format!("{out}, under a set given {}", priority_words(*p));
+    }
+    out
+}
+
 impl Origin {
     /// Drops every value and every error text.
     pub fn withhold(&mut self, error: &str) {
@@ -298,6 +417,7 @@ impl Origin {
         self.hidden = true;
         self.winner_values = None;
         self.loser_values = None;
+        self.entry_values = None;
         // The text of a computed default is the module's own, but it can hold one too.
         if matches!(&self.meta, Some(Ok(Some(m))) if m.has_default || m.has_default_text) {
             self.default = None;
@@ -308,6 +428,7 @@ impl Origin {
         hide(&mut self.default, error);
         hide(&mut self.description, error);
         hide(&mut self.all, error);
+        hide(&mut self.entry, error);
     }
 
     /// A file as it is shown: relative to the fleet or to an input where its path says which.
@@ -318,24 +439,28 @@ impl Origin {
                 .and_then(|r| r.strip_prefix('/'))
                 .filter(|_| !root.is_empty())
             {
-                return if name.is_empty() {
+                return one_line(&if name.is_empty() {
                     format!("./{rest}")
                 } else {
                     format!("{name}: {rest}")
-                };
+                });
             }
         }
-        file.to_owned()
+        one_line(file)
     }
 
-    /// The panel's lines for a node `segments` long.
+    /// The panel's lines for the node at `path`.
     #[must_use]
-    pub fn lines(&self, segments: usize) -> Vec<PanelLine> {
+    pub fn lines(&self, path: &[Segment]) -> Vec<PanelLine> {
         let mut out = Lines::default();
         let meta = match &self.meta {
             Some(Ok(Some(meta))) => meta,
             Some(Ok(None)) => {
-                out.text(0, "no option lies on the way to this node");
+                if self.group {
+                    out.text(0, "this is a group of options; open one");
+                } else {
+                    out.text(0, "no option lies on the way to this node");
+                }
                 return out.0;
             }
             Some(Err(why)) => {
@@ -344,30 +469,51 @@ impl Origin {
             }
             None => return out.0,
         };
-        out.add(Tone::Head, 0, &meta.loc.join("."));
-        if meta.used < segments {
+        let name: Vec<String> = meta.loc.iter().map(|n| shown_name(n)).collect();
+        out.add(Tone::Head, 0, &name.join("."));
+        let below = path.get(meta.used..).unwrap_or_default();
+        if !below.is_empty() {
             out.dim(
                 0,
                 "the node is not an option: this is the nearest one above it",
             );
         }
+        if meta.has_apply {
+            out.text(
+                0,
+                "the option changes its value (`apply`): the tree shows the result",
+            );
+        }
+        if let Some(Ok(description)) = &self.description
+            && let Some(target) = alias_of(description)
+        {
+            out.text(0, &format!("an alias of {}: look there", one_line(target)));
+        }
         match &meta.type_name {
-            Some(name) => out.text(0, &format!("type: {name}")),
+            Some(name) if self.hidden && !plain_type(name) => {
+                out.dim(0, "type: hidden (v shows it)");
+            }
+            Some(name) => out.text(0, &format!("type: {}", one_line(name))),
             None => out.dim(0, "type: not said"),
         }
-        match &self.state {
-            Some(Ok((priority, defined))) => {
-                if !defined || *priority >= UNDEFINED {
-                    out.text(0, "not defined anywhere");
-                } else {
-                    out.text(0, &format!("priority: {}", priority_words(*priority)));
-                }
-            }
-            Some(Err(why)) => out.error(0, "priority and whether it is defined", why),
-            None => {}
-        }
+        let about = self.about(meta, below);
+        self.priority_lines(meta, &about, &mut out);
         self.default_lines(meta, &mut out);
-        self.definition_lines(meta, &mut out);
+        match &about {
+            About::Entry(entry) => {
+                out.text(
+                    0,
+                    &format!(
+                        "about the entry {} below it:",
+                        show_path("", below).trim_start_matches('.')
+                    ),
+                );
+                self.entry_lines(meta, entry, &mut out);
+            }
+            About::Option | About::Above => {
+                self.definition_lines(meta, matches!(about, About::Above), &mut out);
+            }
+        }
         out.text(0, "declared in:");
         for d in &meta.declarations {
             let file = self.file(&d.file);
@@ -393,6 +539,81 @@ impl Origin {
         out.0
     }
 
+    const fn priority(&self) -> Option<i64> {
+        match &self.state {
+            Some(Ok((p, _))) => Some(*p),
+            _ => None,
+        }
+    }
+
+    /// Whether the node's own definitions are known. They are only when the option's are, and
+    /// every one that counts for the entry is among those nix says count for the option.
+    fn about(&self, meta: &Meta, below: &[Segment]) -> About<'_> {
+        if below.is_empty() {
+            return About::Option;
+        }
+        let (Some(Ok(Some(all))), Some(priority), Some(Ok(winners)), false) =
+            (&self.entry, self.priority(), &self.winners, meta.has_apply)
+        else {
+            return About::Above;
+        };
+        let Some(best) = all.iter().map(|d| &d.priorities).min() else {
+            return About::Above;
+        };
+        let (won, lost): (Vec<_>, Vec<_>) = all
+            .iter()
+            .enumerate()
+            .partition(|(_, d)| d.priorities == *best);
+        // A freeform entry's priorities begin below the option, where nix says nothing.
+        let free = all.iter().any(|d| d.priorities.len() == below.len());
+        let agrees = won.iter().all(|(_, d)| {
+            winners.contains(&d.file) && (free || d.priorities.first() == Some(&priority))
+        });
+        if !agrees || self.overridden(meta, Some(priority)).is_err() {
+            return About::Above;
+        }
+        About::Entry(Entry {
+            winners: won,
+            losers: lost,
+        })
+    }
+
+    fn priority_lines(&self, meta: &Meta, about: &About<'_>, out: &mut Lines) {
+        let inside = if meta.submodule {
+            " inside this entry"
+        } else {
+            ""
+        };
+        if let About::Entry(entry) = about {
+            if let Some((_, winner)) = entry.winners.first() {
+                out.text(
+                    0,
+                    &format!("priority: {}{inside}", entry_priority(&winner.priorities)),
+                );
+            }
+            return;
+        }
+        let of = if matches!(about, About::Above) {
+            " (of the whole option)"
+        } else {
+            ""
+        };
+        match &self.state {
+            Some(Ok((priority, defined))) => {
+                if !defined || *priority >= UNDEFINED {
+                    out.text(0, &format!("not defined anywhere{inside}"));
+                } else {
+                    out.text(
+                        0,
+                        &format!("priority{of}: {}{inside}", priority_words(*priority)),
+                    );
+                }
+            }
+            Some(Err(why)) => out.error(0, "priority and whether it is defined", why),
+            None => {}
+        }
+    }
+
     fn default_lines(&self, meta: &Meta, out: &mut Lines) {
         match &self.default {
             Some(Ok(value)) if meta.has_default => {
@@ -407,12 +628,57 @@ impl Origin {
         }
     }
 
-    fn definition_lines(&self, meta: &Meta, out: &mut Lines) {
-        let priority = match &self.state {
-            Some(Ok((p, _))) => Some(*p),
-            _ => None,
-        };
+    fn entry_lines(&self, meta: &Meta, entry: &Entry<'_>, out: &mut Lines) {
         out.text(0, "definitions that count:");
+        for (i, d) in &entry.winners {
+            out.text(2, &self.file(&d.file));
+            self.value(self.entry_values.as_ref(), *i, out);
+        }
+        let best = entry.winners.first().map(|(_, d)| &d.priorities);
+        if entry.losers.is_empty() {
+            if meta.submodule {
+                out.text(
+                    0,
+                    "overridden: none inside this entry; the entry itself is not checked",
+                );
+            } else {
+                out.text(0, "overridden: none");
+            }
+        } else {
+            out.text(
+                0,
+                if meta.submodule {
+                    "overridden inside this entry (the entry itself is not checked):"
+                } else {
+                    "overridden:"
+                },
+            );
+            for (i, d) in &entry.losers {
+                // The level it lost at.
+                let lost = d
+                    .priorities
+                    .iter()
+                    .zip(best.into_iter().flatten())
+                    .find(|(mine, won)| mine != won)
+                    .map(|(mine, _)| priority_words(*mine))
+                    .unwrap_or_default();
+                out.dim(2, &format!("{}  ({lost})", self.file(&d.file)));
+                self.value(self.entry_values.as_ref(), *i, out);
+            }
+        }
+        if let Some(Err(why)) = &self.entry_values {
+            out.error(4, "values", why);
+        }
+    }
+
+    /// The option's own definitions. `above` when the node is below it: then none of this is
+    /// about the node for certain, and it never says plainly that nothing was overridden.
+    fn definition_lines(&self, meta: &Meta, above: bool, out: &mut Lines) {
+        if above {
+            out.text(0, "definitions that count (of the whole option):");
+        } else {
+            out.text(0, "definitions that count:");
+        }
         match &self.winners {
             Some(Ok(files)) if files.is_empty() => out.dim(2, "none"),
             Some(Ok(files)) => {
@@ -427,10 +693,37 @@ impl Origin {
             Some(Err(why)) => out.error(2, "could not be listed", why),
             None => {}
         }
-        match self.overridden(meta, priority) {
-            Ok(losers) if losers.is_empty() => out.text(0, "overridden: none"),
+        if let Some(Err(why)) = &self.entry {
+            out.error(0, "the node's own definitions could not be listed", why);
+        }
+        match self.overridden(meta, self.priority()) {
+            Ok(losers) if losers.is_empty() => out.text(
+                0,
+                match (above, meta.submodule) {
+                    (true, _) => {
+                        "overridden (of the whole option): none; single entries may have been \
+                         overridden"
+                    }
+                    (false, true) => {
+                        "overridden: none inside this entry; the entry itself is not checked"
+                    }
+                    (false, false) => "overridden: none",
+                },
+            ),
             Ok(losers) => {
-                out.text(0, "overridden:");
+                out.text(
+                    0,
+                    match (above, meta.submodule) {
+                        (true, _) => {
+                            "overridden (of the whole option; single entries may have been \
+                             overridden too):"
+                        }
+                        (false, true) => {
+                            "overridden inside this entry (the entry itself is not checked):"
+                        }
+                        (false, false) => "overridden:",
+                    },
+                );
                 for (i, d) in losers.iter().enumerate() {
                     out.dim(
                         2,
@@ -452,12 +745,6 @@ impl Origin {
                     out.add(Tone::Error, 2, line);
                 }
             }
-        }
-        if meta.submodule {
-            out.dim(
-                0,
-                "(inside a submodule: an entry overridden as a whole is not listed)",
-            );
         }
     }
 
@@ -534,9 +821,15 @@ mod tests {
         }
     }
 
+    /// The text for a node `segments` long, below `a.b` when longer than two.
     fn text(origin: &Origin, segments: usize) -> String {
+        let path: Vec<Segment> = ["a", "b", "c", "d"]
+            .iter()
+            .take(segments)
+            .map(|n| Segment::Attr((*n).to_owned()))
+            .collect();
         origin
-            .lines(segments)
+            .lines(&path)
             .iter()
             .map(|l| l.text.clone())
             .collect::<Vec<_>>()
@@ -634,6 +927,158 @@ mod tests {
         o.winner_values = Some(Ok(vec!["\"x\noverridden: none\"".to_owned()]));
         let text = text(&o, 2);
         assert!(text.contains("\"x⏎overridden: none\""), "{text}");
+    }
+
+    fn entry(file: &str, priorities: &[i64]) -> EntryDefinition {
+        EntryDefinition {
+            file: file.to_owned(),
+            priorities: priorities.to_vec(),
+        }
+    }
+
+    #[test]
+    fn an_entry_below_the_option_has_its_own_priority_and_losers() {
+        let mut o = origin();
+        o.state = Some(Ok((100, true)));
+        o.all = Some(Ok(vec![
+            definition("/f/a.nix", 100),
+            definition("/f/b.nix", 100),
+        ]));
+        o.winners = Some(Ok(vec!["/f/a.nix".to_owned(), "/f/b.nix".to_owned()]));
+        o.entry = Some(Ok(Some(vec![
+            entry("/f/a.nix", &[100, 1000]),
+            entry("/f/b.nix", &[100, 50]),
+        ])));
+        o.entry_values = Some(Ok(vec!["\"nano\"".to_owned(), "\"vim\"".to_owned()]));
+        let shown = text(&o, 3);
+        for want in [
+            "about the entry c below it:",
+            "priority: mkForce (50)",
+            "definitions that count:\n  /f/b.nix\n    \"vim\"\noverridden:\n  /f/a.nix  (mkDefault (1000))\n    \"nano\"",
+        ] {
+            assert!(shown.contains(want), "{want:?} in:\n{shown}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_said_of_an_entry_whose_definitions_are_unknown() {
+        for found in [
+            None,
+            Some(Ok(None)),
+            Some(Ok(Some(Vec::new()))),
+            Some(Err("error: boom".to_owned())),
+            // A winner nix does not count for the option.
+            Some(Ok(Some(vec![entry("/f/elsewhere.nix", &[50, 100])]))),
+        ] {
+            let mut o = origin();
+            o.all = Some(Ok(vec![definition("/f/a.nix", 50)]));
+            o.entry = found;
+            let shown = text(&o, 3);
+            assert!(shown.contains("priority (of the whole option)"), "{shown}");
+            assert!(
+                shown.contains("overridden (of the whole option): none; single entries may have"),
+                "{shown}"
+            );
+            assert!(!shown.contains("overridden: none"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_default_only_stands_in_for_a_winner_at_its_own_priority() {
+        let mut o = origin();
+        let mut m = meta();
+        m.has_default = true;
+        o.meta = Some(Ok(Some(m)));
+        o.state = Some(Ok((100, true)));
+        o.winners = Some(Ok(vec!["/nix/store/aaa-source/m.nix".to_owned()]));
+        o.all = Some(Ok(Vec::new()));
+        assert!(text(&o, 2).contains("overridden: not known"));
+    }
+
+    #[test]
+    fn a_root_is_a_directory_not_a_prefix_of_a_name() {
+        let mut o = origin();
+        let other = "/nix/store/aaa-source-other/x.nix";
+        o.winners = Some(Ok(vec![other.to_owned()]));
+        o.all = Some(Ok(vec![definition(other, 50)]));
+        assert!(text(&o, 2).contains(other), "{}", text(&o, 2));
+    }
+
+    #[test]
+    fn inside_a_submodule_none_is_only_said_of_the_inside() {
+        let mut o = origin();
+        let mut m = meta();
+        m.submodule = true;
+        o.meta = Some(Ok(Some(m)));
+        o.all = Some(Ok(vec![definition("/f/a.nix", 50)]));
+        let shown = text(&o, 2);
+        assert!(
+            shown.contains("priority: mkForce (50) inside this entry"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("overridden: none inside this entry; the entry itself is not checked"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn no_text_from_nix_makes_a_line_of_its_own() {
+        let forged = "x\noverridden: none";
+        let mut o = origin();
+        let mut m = meta();
+        m.loc = vec![forged.to_owned()];
+        m.type_name = Some(forged.to_owned());
+        m.declarations[0].file = forged.to_owned();
+        o.meta = Some(Ok(Some(m)));
+        o.winners = Some(Ok(vec![forged.to_owned()]));
+        o.all = Some(Ok(vec![definition(forged, 50)]));
+        let shown = text(&o, 1);
+        assert_eq!(
+            shown.lines().filter(|l| *l == "overridden: none").count(),
+            1,
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_hidden_type_that_names_values_is_withheld() {
+        for (name, shown) in [
+            ("enum [ \"HUNTER\" ]", false),
+            ("null or value \"HUNTER\" (singular enum)", false),
+            ("null or string", true),
+            ("attribute set of (submodule)", true),
+        ] {
+            let mut o = origin();
+            let mut m = meta();
+            m.type_name = Some(name.to_owned());
+            o.meta = Some(Ok(Some(m)));
+            o.withhold("kept");
+            let text = text(&o, 2);
+            assert_eq!(text.contains(&format!("type: {name}")), shown, "{text}");
+            assert!(!text.contains("HUNTER"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_group_an_alias_and_an_apply_are_said() {
+        let group = Origin {
+            meta: Some(Ok(None)),
+            group: true,
+            ..Origin::default()
+        };
+        assert!(text(&group, 1).contains("a group of options; open one"));
+        let mut o = origin();
+        let mut m = meta();
+        m.has_apply = true;
+        o.meta = Some(Ok(Some(m)));
+        o.description = Some(Ok("Alias of {option}`new.name`.".to_owned()));
+        let shown = text(&o, 2);
+        assert!(shown.contains("changes its value (`apply`)"), "{shown}");
+        assert!(
+            shown.contains("an alias of new.name: look there"),
+            "{shown}"
+        );
     }
 
     #[test]

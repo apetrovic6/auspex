@@ -238,6 +238,12 @@ async fn the_panel_beside_the_tree_and_over_it() {
     assert!(wide.contains("domain  null"), "{wide}");
     expect_file("snapshots", "origin_120.txt", &wide);
 
+    // Beside the tree from 100 columns, over it below that.
+    let split = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 100, 40);
+    assert!(split.contains("domain  null"), "{split}");
+    let over = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 99, 40);
+    assert!(!over.contains("domain  null"), "{over}");
+
     // The tree does not move while the panel is open: the same keys scroll the panel.
     v.keys("jjG").await;
     assert_eq!(v.inspector().selected, "config.networking.hostName");

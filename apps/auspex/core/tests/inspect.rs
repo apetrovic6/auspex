@@ -89,3 +89,20 @@ fn leaving_cancels_what_runs_and_not_the_close_itself() {
     assert_eq!(close.operation.op, InspectOp::Close);
     assert!(!shell.cancels.contains(&close.operation.id));
 }
+
+#[test]
+fn r_in_the_panel_asks_the_panel_again() {
+    let (mut shell, mut child) = opened();
+    send(&mut shell, InspectEvent::GiveUp);
+    let _ = (take(&mut shell), &mut child);
+    send(&mut shell, InspectEvent::GiveUp);
+    shell.inspects.clear();
+    send(&mut shell, InspectEvent::Origin);
+    let mut asked = take(&mut shell);
+    assert!(matches!(asked.operation.op, InspectOp::Origin { .. }));
+    shell.resolve(&mut asked, Answer::failed("no"));
+    shell.inspects.clear();
+    send(&mut shell, InspectEvent::Again);
+    let again = take(&mut shell);
+    assert!(matches!(again.operation.op, InspectOp::Origin { .. }));
+}

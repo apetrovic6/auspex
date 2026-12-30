@@ -31,8 +31,8 @@ while IFS= read -r line; do
       printf '\033[35;1m"%s"\033[0m\n' "$m" ;;
     '__auspex_o = '*) asked=$line ;;
     '__auspex_'*' = '*) ;;
-    '__auspex_meta __auspex_o')
-      printf '%s\n' '"{\"used\":1,\"sub\":false,\"loc\":[\"a\"],\"type\":\"string\",\"hasDefault\":true,\"hasDefaultText\":false,\"decl\":[{\"file\":\"/f/o.nix\",\"line\":3}]}"' ;;
+    '__auspex_meta '*' __auspex_o')
+      printf '%s\n' '"{\"used\":1,\"sub\":false,\"loc\":[\"a\"],\"type\":\"string\",\"hasDefault\":true,\"hasDefaultText\":false,\"hasApply\":false,\"decl\":[{\"file\":\"/f/o.nix\",\"line\":3}]}"' ;;
     'builtins.toJSON { prio = '*) printf '%s\n' '"{\"prio\":100,\"defined\":true}"' ;;
     'builtins.toJSON (map (d: builtins.toString d.file)'*) printf '%s\n' '"[\"/f/a.nix\"]"' ;;
     'let d = __auspex_o.opt.description'*)
@@ -44,6 +44,7 @@ while IFS= read -r line; do
     *'inherit (d) file prio; }) __auspex_r)')
       case "$asked" in
         *'"field_hangs"'*) '@sleep@' 150 & echo $! >> '@dir@/pids'; wait ;;
+        *'"field_crashes"'*) echo 'error: stack overflow' >&2; exit 3 ;;
         *) printf '%s\n' '"[{\"file\":\"/f/a.nix\",\"prio\":100},{\"file\":\"/f/b.nix\",\"prio\":1000}]"' ;;
       esac ;;
     '__auspex_pack (map (d: d.value) __auspex_o'*) printf '%s\n' '"6\n\"HUNT\""' ;;
@@ -164,7 +165,7 @@ impl Fake {
             panic!("no panel: {answer:?}");
         };
         found
-            .lines(1)
+            .lines(&[Segment::Attr("a".to_owned())])
             .iter()
             .map(|l| l.text.clone())
             .collect::<Vec<_>>()
@@ -407,15 +408,31 @@ async fn a_panel_is_answered_field_by_field() {
 }
 
 #[tokio::test]
-async fn a_hanging_field_keeps_the_others_and_ends_the_repl() {
+async fn a_field_that_kills_the_repl_keeps_the_others() {
+    let Some(f) = fake(PATIENT) else { return };
+    let shown = f.shown("field_crashes", true).await;
+    for want in [
+        "priority: plain (100)",
+        "stack overflow",
+        "overridden: not known",
+    ] {
+        assert!(shown.contains(want), "{want:?} in:\n{shown}");
+    }
+    assert_eq!(f.ask("normal").await.node, seven());
+    assert_eq!(f.pids(2).len(), 2, "a new repl");
+    f.end().await;
+}
+
+/// Whatever the time limit allows before the hang: only that it ends and leaves nothing.
+#[tokio::test]
+async fn a_hanging_field_ends_the_repl() {
     let Some(f) = fake(Duration::from_secs(5)) else {
         return;
     };
-    let shown = f.shown("field_hangs", true).await;
-    assert!(shown.contains("priority: plain (100)"), "{shown}");
-    assert!(shown.contains("timed out"), "{shown}");
-    assert!(shown.contains("overridden: not known"), "{shown}");
-    let pids = f.pids(2);
+    let (_cancel, answer) = f.panel("field_hangs", true);
+    let answer = answer.await.unwrap().unwrap();
+    assert!(format!("{answer:?}").starts_with("Answer("), "{answer:?}");
+    let pids = f.pids(1);
     assert_eq!(still_alive_within(&pids, PATIENT), [0i32; 0]);
     assert_eq!(f.ask("normal").await.node, seven());
     f.end().await;
