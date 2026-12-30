@@ -328,7 +328,7 @@ fn question(model: &Model, confirm: &Confirm) -> String {
     match confirm {
         Confirm::Act => "turn on act mode? updates will be possible. y/N".to_owned(),
         Confirm::Checking { machine, .. } => {
-            format!("checking {machine} before the update… any key cancels")
+            format!("checking {machine} before the update (and asking what it has)… any key cancels")
         }
         Confirm::Update {
             machine,
@@ -702,6 +702,12 @@ pub(super) fn review(model: &Model, machine: &str, answer: &PreflightAnswer) -> 
         .config
         .as_ref()
         .is_some_and(|c| c.public_machines.contains(machine));
+    // What the machine said it has counts as much as what its running system is known to hold.
+    let has = answer.present.as_ref().map(|present| {
+        let running = deployed.into_iter().flatten();
+        present.iter().chain(running).cloned().collect()
+    });
+    let deployed = has.as_ref().or(deployed);
     preflight(&Facts {
         machine,
         tree: answer.tree.as_ref().map_err(String::as_str),

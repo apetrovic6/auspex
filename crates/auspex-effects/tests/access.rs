@@ -467,7 +467,7 @@ async fn an_answer_names_its_tree_only_when_that_was_clean_and_did_not_move() {
     let moving = format!(
         "case \"$*\" in *status*) printf '## main\\0' ;; *config*) ;; \
          *'rev-parse --verify HEAD'*) \
-         if [ -e '@dir@/seen' ]; then echo moved; else echo {ID}; : > '@dir@/seen'; fi ;; \
+         if [ -e '@dir@/seen' ]; then echo 89abcdef0123456789abcdef0123456789abcdef; else echo {ID}; : > '@dir@/seen'; fi ;; \
          *) echo {ID} ;; esac"
     );
     assert_eq!(tree(&moving).await, None);
@@ -506,17 +506,19 @@ async fn both_sides_run_under_one_time_budget() {
     assert!(why.contains("pending configuration timed out"), "{why}");
 }
 
-/// The git calls share it too: each within the limit, together over it.
+/// The git calls before the evaluations share their budget.
 #[tokio::test]
 async fn the_git_calls_count_against_the_same_budget() {
     let Some(t) = tools(&["cat", "sleep"]) else {
         return;
     };
-    // Five calls sleep: the lookup and two in each look. A quarter each leaves the evaluations
-    // time, and is more than the budget together.
-    let budget = common::scaled(Duration::from_secs(8));
-    let step = (budget / 4).as_secs_f64();
-    let slow = format!("case \"$*\" in *config*) ;; *) @sleep@ {step} ;; esac; {HAS_IT}");
+    let budget = common::scaled(Duration::from_secs(4));
+    let lookup = (budget * 3 / 4).as_secs_f64();
+    // The lookup uses most of it, and the look after it never returns.
+    let slow = format!(
+        "case \"$*\" in *rev-parse*--verify*) @sleep@ {lookup} ;; *status*) @sleep@ 150 ;; esac; \
+         {HAS_IT}"
+    );
     let f = fakes(&t, &slow, "@cat@ '@dir@/answer'");
     let started = std::time::Instant::now();
     let why = ask_with(&f, "box", ID, budget, &CancellationToken::new())
@@ -524,7 +526,61 @@ async fn the_git_calls_count_against_the_same_budget() {
         .unwrap()
         .unwrap_err();
     assert!(why.contains("timed out"), "{why}");
-    assert!(started.elapsed() < budget + common::slack(), "{why}");
+    // Each with the whole budget would take one and three quarters of it.
+    let spent = started.elapsed();
+    assert!(
+        spent < budget + auspex_effects::access::LAST_LOOK + common::slack(),
+        "{spent:?}"
+    );
+}
+
+/// Both sides are read: a late look costs the word on the tree, not the comparison.
+#[tokio::test]
+async fn a_last_look_that_fails_keeps_the_comparison_and_says_so() {
+    let Some(t) = tools(&["cat", "sleep"]) else {
+        return;
+    };
+    for last in ["@sleep@ 150", "exit 1"] {
+        let git = format!(
+            "case \"$*\" in *status*) [ -e '@dir@/looked' ] && {{ {last}; }}; \
+             : > '@dir@/looked' ;; esac; {HAS_IT}"
+        );
+        let f = fakes(&t, &git, "@cat@ '@dir@/answer'");
+        let (old, new, tree) = ask_with(
+            &f,
+            "box",
+            ID,
+            common::scaled(Duration::from_secs(3)),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!old.tree_unsure && new.tree_unsure, "{last}");
+        assert_eq!(tree.as_deref(), Some(ID), "{last}");
+    }
+    let f = fakes(&t, HAS_IT, "@cat@ '@dir@/answer'");
+    assert!(!ask(&f, ID).await.unwrap().1.tree_unsure);
+}
+
+/// The last look has its own few seconds, whatever the evaluations left.
+#[tokio::test]
+async fn the_last_look_has_time_of_its_own() {
+    let Some(t) = tools(&["cat", "sleep"]) else {
+        return;
+    };
+    let budget = common::scaled(Duration::from_secs(4));
+    let side = (budget * 2 / 5).as_secs_f64();
+    let git = format!(
+        "case \"$*\" in *status*) [ -e '@dir@/looked' ] && @sleep@ 2; : > '@dir@/looked' ;; esac; \
+         {HAS_IT}"
+    );
+    let f = fakes(&t, &git, &format!("@sleep@ {side}; @cat@ '@dir@/answer'"));
+    let (_, new, _) = ask_with(&f, "box", ID, budget, &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!new.tree_unsure);
 }
 
 /// A configuration the option names do not fit is not a configuration with no change.

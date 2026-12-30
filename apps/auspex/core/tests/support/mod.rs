@@ -675,6 +675,7 @@ pub fn clean_preflight() -> auspex_core::PreflightAnswer {
             edits: auspex_domain::preflight::Edits::None,
         }),
         closure: sized(2 << 30),
+        present: None,
     }
 }
 

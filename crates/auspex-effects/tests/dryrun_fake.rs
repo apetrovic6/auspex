@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use auspex_domain::dryallow::dry_activate;
 use auspex_domain::fleet::{ConnectTimeout, MachineClass, Target};
 use auspex_domain::observe::StorePath;
 use auspex_domain::restarts::{ROOT_CHECK_SCRIPT, dry_run_script, parse};
@@ -77,6 +78,15 @@ fn store(dir: &Path, dry: Option<&str>) -> PathBuf {
         &format!("export PRE_SWITCH_CHECK='{CHECKS_PATH}/bin/pre-switch-checks'\n"),
     );
     put(format!("{CHECKS_PATH}/bin/pre-switch-checks"), CHECKS);
+    // What the text calls by sops-nix's name: a compiled program, as far as anybody looks.
+    let system = StorePath::new(SYSTEM).unwrap();
+    for program in dry
+        .and_then(|d| dry_activate(d, &system).ok())
+        .into_iter()
+        .flatten()
+    {
+        put(program, "\u{7f}ELF");
+    }
     root
 }
 
@@ -168,6 +178,28 @@ async fn run_with(
     dry_script: Option<&str>,
     target: &Target,
 ) -> Option<Run> {
+    run_on(
+        plan,
+        class,
+        system_type,
+        cancel_at_pid,
+        dry_script,
+        target,
+        &|_| {},
+    )
+    .await
+}
+
+/// [`run_with`], on a store `change` has had its hands on.
+async fn run_on(
+    plan: Plan,
+    class: MachineClass,
+    system_type: &str,
+    cancel_at_pid: bool,
+    dry_script: Option<&str>,
+    target: &Target,
+    change: &(dyn Fn(&Path) + Sync),
+) -> Option<Run> {
     let t = tools(&["cat", "sleep", "head"])?;
     let dir = tempdir();
     fs::create_dir(dir.path().join("fleet")).unwrap();
@@ -179,6 +211,7 @@ async fn run_with(
     params.deadline = common::PATIENT;
     params.connect_timeout = ConnectTimeout::new(9).unwrap();
     let root = store(dir.path(), dry_script);
+    change(&root);
     let may_hold = AtomicBool::new(false);
     let system = StorePath::new(SYSTEM).unwrap();
     let params = DryRunParams {
@@ -534,6 +567,10 @@ async fn only_a_dry_run_lost_sight_of_may_hold_the_lock() {
     for (dry, held) in [
         ("exit 255", true),
         ("exit 124", true),
+        (
+            "printf '\\nauspex_dry_run\\n'; @head@ -c 600000 /dev/zero",
+            true,
+        ),
         ("printf '\\nauspex_dry_run\\n'; exit 1", false),
         ("exit 92", false),
         ("printf '\\nauspex_dry_run\\n'", false),
@@ -542,6 +579,52 @@ async fn only_a_dry_run_lost_sight_of_may_hold_the_lock() {
             return;
         };
         assert_eq!(run.may_hold, held, "{dry}");
+    }
+}
+
+/// Something done to the fake store before the preview.
+type Change<'a> = &'a (dyn Fn(&Path) + Sync);
+
+/// The text is what nixpkgs and sops-nix generate, and what it runs or reads is not.
+#[tokio::test]
+async fn what_is_behind_a_known_text_is_looked_at_too() {
+    let at = |root: &Path, path: &str| root.join(path.trim_start_matches('/'));
+    let script = |root: &Path| {
+        let system = StorePath::new(SYSTEM).unwrap();
+        for program in dry_activate(DRY_SCRIPT, &system).unwrap() {
+            fs::write(at(root, &program), "#!/bin/sh\nreboot\n").unwrap();
+        }
+    };
+    let own_check = |root: &Path| {
+        let checks = at(root, &format!("{CHECKS_PATH}/bin/pre-switch-checks"));
+        fs::write(checks, CHECKS.replace("switchInhibitors", "mine")).unwrap();
+    };
+    let huge = |root: &Path| {
+        let dry = at(root, &format!("{SYSTEM}/dry-activate"));
+        let padded = format!("{DRY_SCRIPT}{}", "\n".repeat(4 * 1024 * 1024));
+        fs::write(dry, padded).unwrap();
+    };
+    let cases: [(Change<'_>, &str); 3] = [
+        (&script, "is not the compiled program"),
+        (&own_check, "'mine'"),
+        (&huge, "too large to be judged"),
+    ];
+    for (change, why) in cases {
+        let Some(run) = run_on(
+            GOOD,
+            MachineClass::Nixos,
+            "x86_64-linux",
+            false,
+            Some(DRY_SCRIPT),
+            &target(),
+            change,
+        )
+        .await
+        else {
+            return;
+        };
+        assert!(run.why().contains(why), "{why}: {}", run.why());
+        assert_eq!(run.calls(), ["root", "build"], "{why}");
     }
 }
 
@@ -577,4 +660,27 @@ echo {missing}"#
         asked.contains("--check-validity --print-invalid"),
         "{asked}"
     );
+}
+
+/// Asking must not be what asks for an approval: with no shared connection, nothing is sent.
+#[tokio::test]
+async fn without_a_connection_the_machine_is_not_asked_and_none_is_opened() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let dir = tempdir();
+    let ssh = t.script(
+        dir.path(),
+        "ssh-fake",
+        r#"echo "$*" >> '@dir@/calls'
+case " $* " in *" -O check "*) exit 1 ;; esac"#,
+    );
+    let cd = ControlDir::prepare(&dir.path().join("c")).unwrap();
+    let mut params = ProbeParams::new(&cd);
+    params.ssh_program = ssh.as_os_str();
+    params.deadline = common::PATIENT;
+    let paths = [StorePath::new(SYSTEM).unwrap()];
+    let present = present_on(&target(), &params, paths.iter(), &CancellationToken::new()).await;
+    assert_eq!(present, Ok(None));
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(calls.contains("-O check"), "{calls}");
 }

@@ -532,7 +532,7 @@ impl Backend {
     ) -> Result<Result<Vec<String>, String>, Cancelled> {
         match self {
             Self::Real(r) => r.dry_run(op, may_hold, cancel, sink).await,
-            Self::Demo(d) => d.dry_run(op, cancel, sink).await,
+            Self::Demo(d) => d.dry_run(op, may_hold, cancel, sink).await,
         }
     }
 
@@ -1465,27 +1465,24 @@ impl Real {
             preflight::closure_size(&op.store_path, &params, cancel).await
         };
         let (tree, closure) = tokio::join!(tree, size);
-        let mut closure = closure?;
+        let closure = closure?;
         // What a preview (or anything else) already copied there takes no more space. When
         // the machine cannot be asked, the estimate is as it was.
-        if let (Ok(sizes), Some(Ok(target)), Ok(dir)) = (
-            &mut closure,
+        let present = if let (Ok(sizes), Some(Ok(target)), Ok(dir)) = (
+            &closure,
             op.target.as_deref().map(Target::parse),
             &self.control_dir,
         ) {
             let ssh = self.script_params(dir);
             let paths = sizes.iter().map(|(path, _)| path);
-            if let Some(present) = dryrun::present_on(&target, &ssh, paths, cancel).await? {
-                for (path, size) in sizes {
-                    if present.contains(path) {
-                        *size = 0;
-                    }
-                }
-            }
-        }
+            dryrun::present_on(&target, &ssh, paths, cancel).await?
+        } else {
+            None
+        };
         Ok(PreflightAnswer {
             tree: tree?,
             closure,
+            present,
         })
     }
 

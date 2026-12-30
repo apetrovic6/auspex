@@ -620,3 +620,64 @@ fn another_machines_answer_does_not_bring_an_old_comparison_into_the_dialog() {
     );
     assert_eq!(texts(&now(&s)), checking);
 }
+
+#[expect(clippy::unnecessary_wraps, reason = "what the shell answers")]
+fn unsure(sides: Sides) -> Sides {
+    let Ok((old, mut new, tree)) = sides else {
+        unreachable!()
+    };
+    new.tree_unsure = true;
+    Ok((old, new, tree))
+}
+
+/// A lockout that was found still asks for the name when the tree could not be looked at
+/// again, and the comparison is not kept.
+#[test]
+fn an_unsure_tree_keeps_the_lockout_and_says_so() {
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    answer(&mut s, unsure(lockout()));
+    let c = now(&s);
+    assert_eq!(c.kind, ConfirmKind::UpdateTyped);
+    assert_eq!(
+        texts(&c),
+        [
+            "lockout risk: ssh ports 22 → 2222",
+            "the tree may have changed (it could not be looked at again)"
+        ]
+    );
+    assert!(s.accesses.is_empty(), "not asked for again");
+    close(&mut s);
+    dialog(&mut s);
+    assert_eq!(s.accesses.len(), 1, "not kept");
+}
+
+/// The tree a dialog looked at is that dialog's: once it is closed, the fleet's counts again.
+#[test]
+fn the_dialogs_tree_does_not_outlive_the_dialog() {
+    let mut s = ready(config(&[]));
+    dialog(&mut s);
+    answer(&mut s, harmless());
+    close(&mut s);
+    s.send(Event::MoveDown(1));
+    s.send(Event::AccessViewOpened);
+    s.send(Event::MoveUp(1));
+    s.send(Event::UpdateSelected);
+    let mut look = clean_preflight();
+    if let Ok(tree) = &mut look.tree {
+        tree.head = Some(HEAD_B.to_owned());
+    }
+    preflight_in(&mut s, look);
+    close(&mut s);
+    let at = s
+        .accesses
+        .iter()
+        .position(|r| r.operation.machine == "sol")
+        .expect("sol's is still out");
+    let mut sol = s.accesses.remove(at);
+    s.resolve(&mut sol, harmless());
+    s.send(Event::AccessViewOpened);
+    let view = s.view().access.expect("a section");
+    assert_eq!(view.machine, "luna");
+    assert!(!view.lines[0].checking, "{:?}", view.lines[0].text);
+}

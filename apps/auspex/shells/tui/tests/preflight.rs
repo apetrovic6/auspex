@@ -51,6 +51,7 @@ fn dirty_and_unpushed() -> PreflightAnswer {
             edits: Edits::Digest(DIGEST.to_owned()),
         }),
         closure: Ok(vec![(StorePath::new(GLIBC).unwrap(), 2_469_606_195)]),
+        present: None,
     }
 }
 
@@ -322,6 +323,7 @@ async fn the_real_backend_answers_both_checks_from_git_and_nix_and_runs_exactly_
                 (StorePath::new(GLIBC).unwrap(), 1000),
                 (StorePath::new(SYSTEM).unwrap(), 2000)
             ]),
+            present: None,
         }
     );
     // git: one status, in the fleet directory.

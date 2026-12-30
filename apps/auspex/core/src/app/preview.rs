@@ -465,6 +465,7 @@ mod tests {
                 edits: auspex_domain::preflight::Edits::None,
             }),
             closure: Ok(Vec::new()),
+            present: None,
         };
         assert_eq!(why_not(&model, "luna", &clean), None);
         let row = &mut model.rows[0];
@@ -488,6 +489,7 @@ mod tests {
             answer: Box::new(PreflightAnswer {
                 tree: Err("not read".to_owned()),
                 closure: Ok(Vec::new()),
+                present: None,
             }),
             review: auspex_domain::preflight::Preflight::default(),
             typed: None,

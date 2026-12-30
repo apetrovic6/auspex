@@ -19,7 +19,7 @@ fn system() -> StorePath {
 }
 
 fn judge(text: &str) -> Result<(), String> {
-    dry_activate(text, &system())
+    dry_activate(text, &system()).map(|_| ())
 }
 
 #[test]
@@ -130,4 +130,56 @@ fn both_switch_scripts_name_their_checks() {
         assert_eq!(pre_switch_path(&switch).unwrap().as_str(), path);
     }
     assert_eq!(pre_switch_path("#!/bin/sh\n"), None);
+}
+
+/// The names are all the text says of these; the caller reads them.
+#[test]
+fn the_installer_programs_are_named_for_the_caller() {
+    for text in [SOPS, SOPS_ENV] {
+        let programs = dry_activate(text, &system()).unwrap();
+        assert_ne!(programs, Vec::<String>::new());
+        assert!(
+            programs
+                .iter()
+                .all(|p| p.ends_with("/bin/sops-install-secrets")),
+            "{programs:?}"
+        );
+    }
+    assert_eq!(dry_activate(PLAIN, &system()), Ok(Vec::new()));
+}
+
+#[test]
+fn what_nix_cannot_make_and_what_changes_the_run_is_refused() {
+    for (text, from, to) in [
+        (SOPS_ENV, "export GNUPGHOME=", "export LD_PRELOAD="),
+        (
+            SOPS,
+            "/nix/store/h5806ip00421n3581f016d7pydvfcdfr-sops",
+            "/nix/store/H5806ip00421n3581f016d7pydvfcdfr-sops",
+        ),
+        (
+            SOPS,
+            "-sops-install-secrets-0.0.1/bin",
+            "-sops-install-secrets-0$(reboot)/bin",
+        ),
+    ] {
+        assert!(text.contains(from), "{from}");
+        let why = judge(&text.replace(from, to)).unwrap_err();
+        assert!(why.contains("does not know it"), "{to}: {why}");
+    }
+}
+
+/// A check that begins as nixpkgs' does, leaves its own subshell and goes on: what follows
+/// runs in a dry run.
+#[test]
+fn a_check_that_closes_its_own_subshell_is_refused() {
+    for way in [
+        "    ;;\nesac\n); reboot; (\n",
+        "    ;;\nesac\n  ) >&2\nreboot\n(\n",
+    ] {
+        let changed = CHECKS.replacen("    ;;\nesac\n", way, 1);
+        assert_ne!(changed, CHECKS);
+        let why = pre_switch(&changed).unwrap_err();
+        assert!(why.contains("'switchInhibitors'"), "{why}");
+    }
 }

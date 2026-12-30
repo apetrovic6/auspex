@@ -1956,3 +1956,26 @@ fn changes_that_cannot_be_fingerprinted_at_the_y_refuse_when_the_dialog_could() 
     assert!(said.contains("could not be checked"), "{said}");
     assert_eq!(s.unlocks.len(), 1, "the lock is let go of");
 }
+
+/// What the machine says it has is not counted, and is not told as new to it.
+#[test]
+fn what_the_machine_says_it_has_is_not_counted() {
+    let present: BTreeSet<auspex_domain::observe::StorePath> =
+        [store_path('g', "huge-library-1.0")].into();
+    let said = |free| {
+        let mut s = luna_with_a_preview(false, free);
+        dialog(
+            &mut s,
+            PreflightAnswer {
+                present: Some(present.clone()),
+                ..sized_closure()
+            },
+        )
+    };
+    assert_eq!(said(3).refusals, Vec::<String>::new());
+    let refused = said(1).refusals.remove(0);
+    assert!(
+        refused.contains("being the 3 of the closure's 4 paths the machine does not have yet"),
+        "{refused}"
+    );
+}

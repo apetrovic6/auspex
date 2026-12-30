@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use auspex_core::{ConfirmKind, Event, PreviewView};
 use auspex_domain::restarts::{Change, DryRun};
+use auspex_tui::demo::Demo;
 use auspex_tui::input::{Input, Screen};
 use auspex_tui::keymap::{Key, Keymap};
 use auspex_tui::ui::Ui;
-use common::{elapse, expect_file, render, settled_demo, type_keys_seen};
+use common::{elapse, expect_file, render, settled_demo, settled_demo_with, type_keys_seen};
 use crossterm::event::KeyCode;
 
 #[tokio::test(start_paused = true)]
@@ -180,5 +181,95 @@ async fn a_preview_that_just_opened_or_opens_over_a_prompt_takes_no_key() {
     assert!(
         events.iter().all(|e| matches!(e, Event::Search(_))),
         "{events:?}"
+    );
+}
+
+/// A preview that lost sight of its dry run: the shell tells the core of the lock, and tells it
+/// again when it must be free.
+#[tokio::test(start_paused = true)]
+async fn a_lost_preview_holds_the_machine_until_the_lock_must_be_free() {
+    let shell = settled_demo_with(Demo {
+        lose_preview: true,
+        ..Demo::default()
+    })
+    .await;
+    let (mut ui, km) = (Ui::default(), Keymap::defaults());
+    type_keys_seen(&shell, &mut ui, &km, "A");
+    type_keys_seen(&shell, &mut ui, &km, "y/luna\nu");
+    while shell.view().confirm.as_ref().map(|c| c.kind) == Some(ConfirmKind::Checking) {
+        shell.changed().await;
+    }
+    render(&shell.view(), &mut ui, &km, &[], 80, 24);
+    elapse(Duration::from_secs(1));
+    type_keys_seen(&shell, &mut ui, &km, "\t");
+    render(&shell.view(), &mut ui, &km, &[], 80, 24);
+    elapse(Duration::from_secs(1));
+    type_keys_seen(&shell, &mut ui, &km, "y");
+    // Paused time: a shell that never tells the core runs this out at once.
+    let told = tokio::time::timeout(Duration::from_secs(60), async {
+        while !shell
+            .view()
+            .notice
+            .is_some_and(|n| n.contains("wait until"))
+        {
+            shell.changed().await;
+        }
+    });
+    told.await.expect("the core is told of the hold");
+    shell.send(Event::UpdateSelected);
+    assert!(shell.view().confirm.is_none(), "held");
+    tokio::time::sleep(Duration::from_secs(131)).await;
+    shell.send(Event::UpdateSelected);
+    assert!(shell.view().confirm.is_some(), "{:?}", shell.view().notice);
+}
+
+/// A question takes the keyboard: the `g` typed before it is not half of a `gg` after it.
+#[test]
+fn a_question_over_the_inspector_forgets_half_a_binding() {
+    let km = Keymap::defaults();
+    let inspector = Screen {
+        inspector: true,
+        ..screen(None)
+    };
+    for (kind, key) in [
+        (ConfirmKind::Update, Key::char('n')),
+        (ConfirmKind::Update, Key::plain(KeyCode::Tab)),
+        (ConfirmKind::UpdateTyped, Key::char('a')),
+    ] {
+        let mut input = Input::default();
+        assert!(input.key(Key::char('g'), inspector, &km, "").is_empty());
+        input.key(key, screen(Some(kind)), &km, "");
+        let after = input.key(Key::char('g'), inspector, &km, "");
+        assert!(after.is_empty(), "{kind:?}: {after:?}");
+    }
+}
+
+/// The preview is over the inspector and its panel: neither gets a key.
+#[test]
+fn the_preview_takes_the_keys_from_the_inspectors_panel() {
+    let km = Keymap::defaults();
+    let mut input = Input::default();
+    let open = Screen {
+        preview: true,
+        inspector: true,
+        panel: true,
+        ..screen(None)
+    };
+    let mut feed = |key| {
+        input
+            .key(key, open, &km, "")
+            .iter()
+            .map(|e| format!("{e:?}"))
+            .collect::<Vec<_>>()
+    };
+    let update = Event::UpdatePreviewed {
+        machine: String::new(),
+    };
+    assert_eq!(feed(Key::char('u')), [format!("{update:?}")]);
+    assert_eq!(feed(Key::plain(KeyCode::Tab)), Vec::<String>::new());
+    assert_eq!(feed(Key::char('p')), Vec::<String>::new());
+    assert_eq!(
+        feed(Key::char('q')),
+        [format!("{:?}", Event::PreviewClosed)]
     );
 }

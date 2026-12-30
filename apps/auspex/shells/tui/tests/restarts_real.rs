@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use auspex_core::effects::{ActionKind, ActionRequest, RequestId};
+use auspex_domain::dryallow::dry_activate;
 use auspex_domain::fleet::MachineClass;
 use auspex_domain::observe::StorePath;
 use auspex_effects::CancellationToken;
@@ -47,6 +48,14 @@ async fn the_real_backend_previews_with_the_programs_it_was_given() {
         let at = root.join(path.trim_start_matches('/'));
         fs::create_dir_all(at.parent().unwrap()).unwrap();
         fs::write(at, text).unwrap();
+    }
+    let system = StorePath::new(SYSTEM).unwrap();
+    let sops =
+        include_str!("../../../../../crates/auspex-domain/tests/fixtures/dry-activate/sops.sh");
+    for program in dry_activate(sops, &system).unwrap() {
+        let at = root.join(program.trim_start_matches('/'));
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, "\u{7f}ELF").unwrap();
     }
     let fleet = dir.path().join("fleet");
     fs::create_dir(&fleet).unwrap();

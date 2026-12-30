@@ -537,6 +537,10 @@ impl VarsRuns {
 /// The script. `Demo::default()` is what `--demo` runs; the fields exist for the shell's
 /// own tests, to make the evaluator or Alertmanager misbehave in ways the shell must not hide.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent knobs of the script, each set by its own tests"
+)]
 pub struct Demo {
     /// Run the config inspector's real adapter (with a fake `nix`) instead of the demo's tree.
     pub inspect_with: Option<auspex_effects::inspect::Params>,
@@ -548,6 +552,8 @@ pub struct Demo {
     pub hang_alerts: Option<Arc<AtomicBool>>,
     /// Counts of commits behind never answer, as with a hung `git`; counts those started.
     pub hang_behind: Option<Arc<AtomicUsize>>,
+    /// A preview loses the machine with the dry run out.
+    pub lose_preview: bool,
     /// The listings of a machine's files never answer and ignore their cancel.
     pub hang_files: bool,
     /// The vars fetches take a while to stop when cancelled, as a process takes to be reaped;
@@ -965,6 +971,7 @@ impl Demo {
                     .into_iter()
                     .map(|p| (p, 32 << 20))
                     .collect()),
+                present: None,
             }))
     }
 }
@@ -1008,6 +1015,7 @@ impl Demo {
     pub(crate) async fn dry_run(
         &self,
         op: &auspex_core::effects::ActionRequest,
+        may_hold: &AtomicBool,
         cancel: &CancellationToken,
         sink: &(dyn Fn(Stream, &str) + Sync),
     ) -> Result<Result<Vec<String>, String>, Cancelled> {
@@ -1019,6 +1027,10 @@ impl Demo {
             ),
         );
         after(900, cancel).await?;
+        if self.lose_preview {
+            may_hold.store(true, Ordering::SeqCst);
+            return Ok(Err("the connection was lost".to_owned()));
+        }
         if script(&op.machine).is_some_and(|s| matches!(s.probe, Probe::Unreachable(_))) {
             return Ok(Err("the machine cannot be reached".to_owned()));
         }

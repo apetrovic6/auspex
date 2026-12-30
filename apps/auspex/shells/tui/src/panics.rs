@@ -434,6 +434,7 @@ impl Internal for auspex_core::effects::PreflightAnswer {
         Self {
             tree: Err(internal_error(why)),
             closure: Err(internal_error(why)),
+            present: None,
         }
     }
 }

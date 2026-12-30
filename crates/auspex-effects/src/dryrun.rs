@@ -34,7 +34,7 @@ use crate::act::build_argv;
 use crate::clan::{ClanError, ClanLine, ClanRun, RunParams, Stream, apply_run_environment, stream};
 use crate::nix::FlakeRef;
 use crate::process::{End, Limits, OnExit, command, run, spawn, spawn_error};
-use crate::ssh::{ProbeParams, SshStartError, connect, probe_argv};
+use crate::ssh::{ProbeParams, SshStartError, connect, connected, probe_argv};
 use crate::text::{last_line, lossy};
 
 /// The most the dry run may print. Past it there is no preview: a cut list reads as a short one.
@@ -191,7 +191,19 @@ fn allowed(root: &Path, system: &StorePath) -> Result<(), String> {
         Ok(text)
     };
     let system_path = system.as_str();
-    dryallow::dry_activate(&read(format!("{system_path}/dry-activate"))?, system)?;
+    let script = read(format!("{system_path}/dry-activate"))?;
+    for program in dryallow::dry_activate(&script, system)? {
+        // sops-nix's is compiled. A script of the same name could do anything.
+        let mut magic = [0; 4];
+        File::open(root.join(program.trim_start_matches('/')))
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .map_err(|e| format!("{program} cannot be read ({e})"))?;
+        if magic != *b"\x7fELF" {
+            return Err(format!(
+                "{program} is not the compiled program sops-nix installs secrets with"
+            ));
+        }
+    }
     let switch = read(format!("{system_path}/bin/switch-to-configuration"))?;
     let checks = dryallow::pre_switch_path(&switch)
         .ok_or_else(|| "its switch script does not name its pre-switch checks".to_owned())?;
@@ -210,7 +222,8 @@ pub async fn present_on<'a>(
     paths: impl Iterator<Item = &'a StorePath> + Clone,
     cancel: &CancellationToken,
 ) -> Result<Option<BTreeSet<StorePath>>, Cancelled> {
-    if connect(target, ssh, cancel).await?.is_some() {
+    // No connection of its own: that could ask for an approval just for this.
+    if !connected(target, ssh, cancel).await? {
         return Ok(None);
     }
     let script = invalid_paths_script(paths.clone());

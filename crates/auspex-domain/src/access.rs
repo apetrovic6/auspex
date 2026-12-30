@@ -327,6 +327,8 @@ pub struct AccessConfig {
     /// What is shown of each inline key, by user and identity. Not part of what is compared:
     /// a key moved into a key file, where only its identity is known, is the same key.
     shown: Shown,
+    /// The fleet could not be looked at again after this side was read from it.
+    pub tree_unsure: bool,
 }
 
 type Shown = BTreeMap<String, BTreeMap<String, String>>;
@@ -358,7 +360,11 @@ pub fn parse_config(json: &str) -> Result<AccessConfig, String> {
         };
         items.insert(*name, item);
     }
-    Ok(AccessConfig { items, shown })
+    Ok(AccessConfig {
+        items,
+        shown,
+        tree_unsure: false,
+    })
 }
 
 /// Each user's keys as `{keys: [identity], files: [what was not read into identities]}`,
@@ -531,6 +537,8 @@ pub struct AccessDiff {
     pub warnings: Vec<String>,
     /// Options that could not be evaluated on a side.
     pub unreadable: Vec<String>,
+    /// The tree may have changed while the pending side was read.
+    pub tree_unsure: bool,
 }
 
 /// The most changes kept for the view.
@@ -541,7 +549,10 @@ const MAX_SHOWN: usize = 160;
 /// Every difference between `old` (deployed) and `new` (pending), and the lockout rules.
 #[must_use]
 pub fn compare(old: &AccessConfig, new: &AccessConfig, login: Login<'_>) -> AccessDiff {
-    let mut out = AccessDiff::default();
+    let mut out = AccessDiff {
+        tree_unsure: new.tree_unsure,
+        ..AccessDiff::default()
+    };
     for (name, _) in OPTIONS {
         let (a, b) = (old.items.get(name), new.items.get(name));
         if a == Some(&Item::Failed) || b == Some(&Item::Failed) {
@@ -1386,6 +1397,8 @@ fn unreadable_line(diff: &AccessDiff) -> String {
     )
 }
 
+const UNSURE_LINE: &str = "the tree may have changed (it could not be looked at again)";
+
 const fn plain(text: String) -> Notice {
     Notice {
         text,
@@ -1423,6 +1436,9 @@ pub fn dialog_lines(state: State<'_>) -> Vec<Notice> {
                     if count == 1 { "" } else { "s" }
                 )));
             }
+            if diff.tree_unsure {
+                out.push(plain(UNSURE_LINE.to_owned()));
+            }
             out
         }
     }
@@ -1446,6 +1462,9 @@ pub fn view_lines(state: State<'_>) -> Vec<Notice> {
     }
     if !diff.unreadable.is_empty() {
         out.push(plain(unreadable_line(diff)));
+    }
+    if diff.tree_unsure {
+        out.push(plain(UNSURE_LINE.to_owned()));
     }
     if out.is_empty() {
         out.push(plain("no change in the compared options".to_owned()));

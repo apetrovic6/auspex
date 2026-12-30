@@ -173,7 +173,9 @@ says how many machines were not compared.
 It costs two `nix eval` runs, only when the dialog or `d` asks, under `timeouts.diff` and
 `eval.max_memory_mb`. Answers from a clean tree are reused while the tree is unchanged. The
 dialog never shows an answer about another tree than the one it looked at: it asks once more,
-then says the fleet keeps changing.
+then says the fleet keeps changing. The look at the tree after the two evaluations has at least
+5 s of its own; if it fails all the same, what was found still counts (a lockout asks for the
+name), the dialog says the tree may have changed, and the answer is not reused.
 
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
 not there, and nix may build nothing. An input that is not in the store is "cannot compare".
@@ -215,7 +217,9 @@ never runs by itself, from `U`, `--json` or a refresh.
    and nixpkgs' `switchInhibitors` and `no-nix-channel` pre-switch checks. Anything else is no
    preview, naming it. In particular clan's `password-store` and `age` secret backends are refused:
    their installers call themselves dry-activatable and replace the live secrets. So are snippets
-   and checks your fleet defines.
+   and checks your fleet defines, and a `sops-install-secrets` that is not a compiled program.
+   Of `bin/switch-to-configuration` only the line naming its checks is read: a fleet that
+   replaces that script is not noticed.
 4. `nix copy --to ssh-ng://[user@]host --no-check-sigs --substitute-on-destination <system>`, with
    `BatchMode=yes`, no control master, and the target's port and options in `NIX_SSHOPTS`.
 5. The dry run, limited to 120 s **on the machine** by `timeout`.
@@ -257,7 +261,9 @@ The preview is an action: one at a time, under the fleet's lock, stopped by quit
 the Log tab. The action log records it as a `build`, with "preview" in its detail.
 
 The disk check of `u` asks the machine which paths of the pending closure it has already (one
-`nix-store --check-validity`), so that what a preview copied is not counted twice.
+`nix-store --check-validity`), so that what a preview copied is not counted twice. It asks only
+over a shared ssh connection that is already there, never opening one for this; without one the
+estimate is as if nothing had been asked.
 
 ## Rebooting a machine: `X`
 

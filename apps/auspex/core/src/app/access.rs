@@ -216,7 +216,10 @@ pub(super) fn cached_lockouts(model: &Model, machine: &str) -> Vec<String> {
 
 /// Whether `machine` has a comparison of this tree with everything in it read.
 pub(super) fn is_compared(model: &Model, machine: &str) -> bool {
-    matches!(status(model, machine), Status::Compared(d) if d.unreadable.is_empty())
+    matches!(
+        status(model, machine),
+        Status::Compared(d) if d.unreadable.is_empty() && !d.tree_unsure
+    )
 }
 
 /// The dialog's lines; none when the check is off.
@@ -294,11 +297,16 @@ pub(super) fn answered(
             }
         }
         Ok((old, new, tree)) => {
+            // Not kept past whoever is looking, and no word on where the fleet stands.
+            let tree = tree.filter(|_| !new.tree_unsure);
+            let looked_again = !new.tree_unsure;
             model.access.cache.retain(|e| e.key != key);
             if model.access.cache.len() >= CACHE_CAP {
                 model.access.cache.remove(0);
             }
-            model.access.tree.clone_from(&tree);
+            if looked_again {
+                model.access.tree.clone_from(&tree);
+            }
             model.access.cache.push(Entry {
                 key,
                 tree,

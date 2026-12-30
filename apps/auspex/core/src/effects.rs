@@ -619,6 +619,8 @@ pub struct PreflightAnswer {
     /// known. The core leaves out the paths the machine already has (when it knows its closure)
     /// and sums the rest.
     pub closure: Result<Vec<(StorePath, u64)>, String>,
+    /// The paths of the closure the machine itself said it has, when it could be asked.
+    pub present: Option<std::collections::BTreeSet<StorePath>>,
 }
 
 impl Operation for PreflightRequest {
