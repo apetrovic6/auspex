@@ -58,7 +58,7 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::nix::FlakeRef;
-use crate::process::{End, Limits, OnExit, PIPE_GRACE, Spawned, command, run as run_child, spawn};
+use crate::process::{OnExit, PIPE_GRACE, Spawned, command, spawn};
 use crate::{Cancelled, deployed, offline};
 
 /// The most one request may print on stdout.
@@ -513,63 +513,34 @@ async fn reference(
         .map_err(|why| sanitize_line(&why)))
 }
 
-/// Whether the deployed commit's lock file has all its inputs ([`deployed::UNLOCKED`]), asked
-/// of `nix flake metadata`: the repl cannot be told to refuse. Any other failure of nix is said
-/// in its own words.
+/// [`deployed::locks_all`], a failure in the inspector's words: the repl cannot be told to
+/// refuse.
 async fn locks_all(
     params: &Params,
     reference: &str,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Result<(), String>, Cancelled> {
-    let mut cmd = match command(&params.program) {
-        Ok(cmd) => cmd,
-        Err(e) => {
-            let program = params.program.to_string_lossy();
-            return Ok(Err(format!("cannot run {program}: {e}")));
+    let locked = deployed::locks_all(
+        &params.program,
+        reference,
+        params.max_memory_mib,
+        None,
+        deadline,
+        cancel,
+    )
+    .await?;
+    Ok(locked.map_err(|why| match why {
+        deployed::NotLocked::Spawn(e) => {
+            format!("cannot run {}: {e}", params.program.to_string_lossy())
         }
-    };
-    cmd.args([
-        "--extra-experimental-features",
-        "nix-command flakes",
-        "--option",
-        "accept-flake-config",
-        "false",
-        "flake",
-        "metadata",
-    ])
-    .args(offline::ARGS)
-    .args([deployed::LOCKED_ONLY, "--", reference])
-    .current_dir("/")
-    .env(
-        "GC_MAXIMUM_HEAP_SIZE",
-        (u64::from(params.max_memory_mib.max(1)) << 20).to_string(),
-    );
-    let _no_hg = match offline::env(&mut cmd) {
-        Ok(guard) => guard,
-        Err(e) => return Ok(Err(format!("nix was not started: {e}"))),
-    };
-    let limits = Limits {
-        stdout: ANSWER_CAP,
-        stderr: STDERR_KEPT,
-        memory: None,
-    };
-    let ran = match run_child(cmd, None, OnExit::KillGroup, limits, deadline, cancel).await {
-        Ok(ran) => ran,
-        Err(e) => return Ok(Err(format!("cannot start nix: {e}"))),
-    };
-    Ok(match ran.end {
-        End::Cancelled => return Err(Cancelled),
-        End::TimedOut => Err("the evaluation timed out".to_owned()),
-        End::Overflow => Err("nix printed too much about the deployed commit".to_owned()),
-        End::Exited(status) if status.success() => Ok(()),
-        End::Exited(_) if deployed::unlocked(&ran.stderr) => Err(deployed::UNLOCKED.to_owned()),
-        End::Exited(status) => {
-            let mut why = clean::error_text(&ran.stderr, status.code().is_none());
+        deployed::NotLocked::Refused(why) => why.to_owned(),
+        deployed::NotLocked::Failed(status, stderr) => {
+            let mut why = clean::error_text(&stderr, status.code().is_none());
             compare::explain(&mut why);
-            Err(why)
+            why
         }
-    })
+    }))
 }
 
 /// The first and the last step of `D`: with a commit, that it can be read; then which state the

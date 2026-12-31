@@ -59,7 +59,12 @@ fn fakes(t: &Tools, git_body: &str, nix_body: &str) -> Fakes {
     let nix = t.script(
         dir.path(),
         "nix",
-        &format!("printf '%s\\n' \"$@\" >> '@dir@/nix-argv'\n{nix_body}"),
+        // The lock question succeeds unless a test writes what it does into `metadata`.
+        &format!(
+            "printf '%s\\n' \"$@\" >> '@dir@/nix-argv'\n\
+             case \"$*\" in *'flake metadata'*) \
+             [ -e '@dir@/metadata' ] && . '@dir@/metadata'; exit 0 ;; esac\n{nix_body}"
+        ),
     );
     let flake = FlakeRef::new(dir.path().join("fleet").to_str().unwrap()).unwrap();
     assert!(flake.is_git(), "{flake:?}");
@@ -112,10 +117,11 @@ async fn one_offline_eval_per_side_at_the_commit_and_as_the_fleet_is() {
     assert!(installables[0].contains(&format!("rev={ID}#nixosConfigurations.\"box\"")));
     assert!(!installables[1].contains("rev="), "{installables:?}");
     for (flag, times) in [
-        ("--offline", 2),
+        // The two evaluations and the lock question before them.
+        ("--offline", 3),
         ("--json", 2),
         // The deployed side takes the lock file as it is; the pending one writes none.
-        ("--no-update-lock-file", 1),
+        ("--no-update-lock-file", 2),
         ("--no-write-lock-file", 1),
     ] {
         assert_eq!(argv.lines().filter(|l| *l == flag).count(), times, "{flag}");
@@ -698,18 +704,53 @@ async fn real_nix_makes_no_request_for_an_input_that_is_not_in_the_store() {
     }
 }
 
-/// Only the deployed side refuses: the checkout is evaluated as it was before.
+const WARNING: &str = "echo \"warning: not writing lock file of flake 'git+file:///x' because it \
+    has an unlocked input ('git+file:///dep')\" >&2";
+
+/// The lock question refuses, also where nix only warns and succeeds, and nothing is evaluated.
 #[tokio::test]
 async fn a_deployed_commit_that_does_not_lock_its_inputs_cannot_be_compared() {
     let Some(t) = tools(&["cat"]) else { return };
-    let f = fakes(
-        &t,
-        HAS_IT,
-        "case \"$*\" in *rev=*) echo \"error: flake 'git+file:///x' requires lock file changes but \
-         they're not allowed due to '--no-update-lock-file'\" >&2; exit 1;; *) @cat@ '@dir@/answer';; esac",
+    let stale = "echo \"error: flake 'git+file:///x' requires lock file changes but they're not \
+        allowed due to '--no-update-lock-file'\" >&2; exit 1";
+    // Only the end of stderr is kept: a warning before that much is not seen.
+    let flood = format!(
+        "{WARNING}; i=0; while [ $i -lt 1500 ]; do \
+         echo 'trace: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done"
     );
-    let why = ask(&f, ID).await.unwrap_err();
-    assert_eq!(why, "the deployed commit does not lock all its inputs");
+    for (metadata, words) in [
+        (WARNING, "the deployed commit does not lock all its inputs"),
+        (
+            stale,
+            "the deployed commit's lock file is not up to date with its flake.nix",
+        ),
+        (
+            flood.as_str(),
+            "nix printed too much to tell what the deployed commit locks",
+        ),
+    ] {
+        let f = fakes(&t, HAS_IT, "@cat@ '@dir@/answer'");
+        fs::write(f.dir.path().join("metadata"), metadata).unwrap();
+        assert_eq!(ask(&f, ID).await.unwrap_err(), words);
+        let argv = fs::read_to_string(f.dir.path().join("nix-argv")).unwrap();
+        assert!(!argv.lines().any(|l| l == "eval"), "{argv}");
+        assert!(argv.contains("warn-dirty\ntrue\n"), "{argv}");
+    }
+}
+
+/// A `nix` with flakes on, as a user's `nix.conf` has them, and with `warn-dirty` off, which
+/// hides the warning the lock question looks for unless auspex turns it on again.
+fn quiet_nix(t: &Tools, dir: &Path, nix: &std::ffi::OsStr) -> PathBuf {
+    let program = find_on_path(nix.to_str().unwrap()).unwrap();
+    t.script(
+        dir,
+        "nix",
+        &format!(
+            "exec '{}' --extra-experimental-features 'nix-command flakes' \
+             --option warn-dirty false \"$@\"",
+            program.display()
+        ),
+    )
 }
 
 /// The real `nix`: an input of this computer that moved on would be read as it is today.
@@ -752,15 +793,7 @@ async fn real_nix_refuses_a_deployed_commit_that_does_not_lock_its_inputs() {
     commit(dep.path());
 
     let bin = tempdir();
-    let program = find_on_path(nix.to_str().unwrap()).unwrap();
-    let flakes = t.script(
-        bin.path(),
-        "nix",
-        &format!(
-            "exec '{}' --extra-experimental-features 'nix-command flakes' \"$@\"",
-            program.display()
-        ),
-    );
+    let flakes = quiet_nix(&t, bin.path(), &nix);
     let params = AccessParams {
         nix: flakes.as_os_str(),
         git: "git".as_ref(),
@@ -777,12 +810,29 @@ async fn real_nix_refuses_a_deployed_commit_that_does_not_lock_its_inputs() {
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(why, "the deployed commit does not lock all its inputs");
+    assert_eq!(
+        why,
+        "the deployed commit's lock file is not up to date with its flake.nix"
+    );
     assert_eq!(
         git(repo.path(), &["status", "--porcelain"]),
         "",
         "nothing written"
     );
+
+    // An input with uncommitted changes cannot be locked: nix only warns and succeeds.
+    fs::write(dep.path().join("v"), "dirty").unwrap();
+    let why = access(
+        &params,
+        &FlakeRef::new(repo.path().to_str().unwrap()).unwrap(),
+        "box",
+        &DeployedCommit::parse(&deployed).unwrap(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(why, "the deployed commit does not lock all its inputs");
 }
 
 /// A shallow checkout is read as one; a `git` that cannot say refuses, with its reason.

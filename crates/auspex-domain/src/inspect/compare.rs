@@ -456,7 +456,6 @@ impl Compare {
             if deployment.commit.is_some() {
                 deployment.refused = None;
             }
-            deployment.unknown = false;
             deployment.before = None;
             deployment.seen = None;
             deployment.looked_after = false;
@@ -558,6 +557,10 @@ impl Compare {
         });
         let found = match &machine.state {
             State::Waiting if at >= self.limit => return (Verdict::NotAsked, None),
+            // A group where the deployed side is one: the run stopped, nothing is asked.
+            State::Waiting if self.group && self.deployment.is_some() => {
+                return (Verdict::NotAsked, None);
+            }
             State::Waiting => return (Verdict::Waiting, None),
             _ if self.changed => {
                 let why = match &self.deployment {
@@ -1393,6 +1396,36 @@ mod tests {
         assert_eq!(view.rows[1].value, "boom");
         let c = both(Ok(Compared::NoOption), Ok(value("2")));
         assert_eq!(c.verdict(1).1, Some("the deployed side has no such option"));
+    }
+
+    #[test]
+    fn a_group_on_the_deployed_side_leaves_no_row_waiting() {
+        let mut c = d("a");
+        step(&mut c, Ok(Compared::Looked), Some("a"));
+        step(&mut c, Ok(Compared::Group), Some("old"));
+        assert!(c.next_request().is_none());
+        assert_eq!(c.verdict(1).0, Verdict::NotAsked);
+    }
+
+    #[test]
+    fn a_skipped_second_look_says_the_state_is_not_known_until_r() {
+        let mut c = d("a");
+        step(&mut c, Ok(Compared::Looked), Some("a"));
+        step(&mut c, Ok(value("1")), Some("old"));
+        step(&mut c, Ok(value("1")), Some("a"));
+        assert!(c.next_request().expect("the second look").look);
+        c.skip();
+        let why = "the checkout's state is not known";
+        assert_eq!(c.verdict(1).1, Some(why));
+        assert!(c.view().note.unwrap().starts_with(why));
+        c.again();
+        assert_eq!(c.view().note, None);
+        // The next run's own look says what happened then.
+        step(&mut c, Ok(Compared::Looked), Some("a"));
+        step(&mut c, Ok(value("1")), Some("old"));
+        step(&mut c, Ok(value("1")), Some("a"));
+        step(&mut c, Ok(Compared::Looked), Some("b"));
+        assert_eq!(c.verdict(1).1, Some("the checkout changed during the run"));
     }
 
     #[test]

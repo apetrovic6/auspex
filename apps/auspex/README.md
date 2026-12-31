@@ -178,8 +178,10 @@ then says the fleet keeps changing. The look at the tree after the two evaluatio
 5 s of its own; if it fails all the same, what was found still counts (a lockout asks for the
 name), the dialog says the tree may have changed, and the answer is not reused.
 
-The deployed commit's lock file has to have all its inputs, or it is "cannot compare": nix would
-read a missing one as it is today.
+The deployed commit's lock file has to have all its inputs and be up to date with its
+`flake.nix`, or it is "cannot compare": nix would read a missing one as it is today. auspex asks
+`nix flake metadata` for this before the two evaluations (see `D` in the config inspector for
+which lock files that refuses).
 
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
 not there, and nix may build nothing. Mercurial is not run: the `hg` nix finds is one of auspex's
@@ -1243,11 +1245,15 @@ The verdicts are those of the comparison, with these additions:
   and the reason. So does a fleet that is not a local git repository. It is never "no change", and
   nothing is guessed from the closure.
 - A deployed commit whose lock file does not have all its inputs shows `cannot compare`: nix
-  would take the missing ones as they are today. (nix says the same of a lock file with an input
-  that `flake.nix` no longer has.)
+  would take the missing ones as they are today. So does one with an input that cannot be locked,
+  such as a repository with uncommitted changes.
+- So does a lock file that is not up to date with its `flake.nix`, as nix sees it: one with an
+  input `flake.nix` no longer has, or (as far as is known) a relative `path:` input as an older
+  nix wrote it, though nothing is missing from either.
 - In a shallow checkout the number of commits (`self.revCount`) is not known to nix, on either
   side. In any other checkout the deployed side has the count of its commit; a tree with
-  uncommitted changes has none.
+  uncommitted changes has none. So in a shallow checkout with uncommitted changes
+  `self.revCount or 0` is 0 on both sides, and `equal`.
 - Each side has its own copy of the fleet in the store, and its own lock file. A value that names
   its own copy (`toString ./file`) is compared with that path replaced: if the two are then alike
   it is `not known: same place in the source, maybe other content`. A derivation made from a file

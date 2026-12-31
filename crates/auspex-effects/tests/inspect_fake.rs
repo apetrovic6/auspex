@@ -26,7 +26,7 @@ printf '%s\n' "$*" >> '@dir@/argv'
 printf '%s\n' "$GC_MAXIMUM_HEAP_SIZE" >> '@dir@/heap'
 printf '%s %s\n' "${http_proxy:-none}" "${GIT_ALLOW_PROTOCOL:-none}" >> '@dir@/env'
 case "$*" in
-  *'flake metadata'*) [ -e '@dir@/boom' ] && { echo 'error: boom' >&2; exit 1; }; exit 0 ;;
+  *'flake metadata'*) [ -e '@dir@/metadata' ] && . '@dir@/metadata'; exit 0 ;;
 esac
 echo 'Nix fake' >&2
 while IFS= read -r line; do
@@ -873,9 +873,24 @@ async fn the_deployed_side_is_the_flake_at_the_commit_and_offline() {
         "{argv}"
     );
     // Any other failure of that question is said in nix's words, and nothing is compared.
-    std::fs::write(f.dir.path().join("boom"), "").unwrap();
-    let look = f.at(flake, What::Source, Some(&head), "one").await;
-    assert_eq!(look.node, Err("error: boom".to_owned()));
+    // It runs under the comparison's rules.
+    let asked = argv.lines().find(|l| l.contains("flake metadata")).unwrap();
+    assert!(
+        asked.contains("--offline --download-attempts 1 --max-jobs 0 --builders  "),
+        "{asked}"
+    );
+    for (metadata, words) in [
+        ("echo 'error: boom' >&2; exit 1", "error: boom"),
+        (
+            "echo \"warning: not writing lock file of flake 'x' because it has an unlocked input \
+             ('y')\" >&2",
+            "the deployed commit does not lock all its inputs",
+        ),
+    ] {
+        std::fs::write(f.dir.path().join("metadata"), metadata).unwrap();
+        let look = f.at(flake, What::Source, Some(&head), "one").await;
+        assert_eq!(look.node, Err(words.to_owned()));
+    }
     assert!(
         f.read("env")
             .lines()
@@ -884,4 +899,25 @@ async fn the_deployed_side_is_the_flake_at_the_commit_and_offline() {
         f.read("env")
     );
     f.end().await;
+}
+
+/// A lock question that gets no answer is not one that said yes.
+#[tokio::test]
+async fn a_lock_question_that_times_out_refuses() {
+    if tools(&["git"]).is_none() {
+        return;
+    }
+    let Some(f) = fake(common::scaled(Duration::from_secs(3))) else {
+        return;
+    };
+    let (repo, head) = repo();
+    let sleep = common::find_on_path("sleep").unwrap();
+    let metadata = format!("exec '{}' 150", sleep.display());
+    std::fs::write(f.dir.path().join("metadata"), metadata).unwrap();
+    let flake = repo.path().to_str().unwrap();
+    let look = f.at(flake, What::Source, Some(&head), "one").await;
+    assert_eq!(
+        look.node,
+        Err("asking what the deployed commit locks timed out".to_owned())
+    );
 }

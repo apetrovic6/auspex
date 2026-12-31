@@ -16,7 +16,7 @@ use auspex_domain::inspect::compare::Verdict::{Differs, Equal, Hidden, NotKnown,
 use auspex_domain::inspect::compare::{Compare, CompareView, Verdict};
 use auspex_domain::inspect::files::What;
 use auspex_effects::inspect::{Job, Params, session};
-use common::{find_on_path, tempdir};
+use common::{find_on_path, tempdir, tools};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -413,12 +413,33 @@ async fn a_commit_that_does_not_lock_its_inputs_is_refused_with_a_real_nix_repl(
     std::fs::write(dep.path().join("v"), "two").unwrap();
     commit(dep.path(), "two");
 
-    for deployed in [unlocked, lacking] {
-        let (got, view) = d(&nix, at, &deployed, "same", false, || {}).await;
+    for deployed in [&unlocked, &lacking] {
+        let (got, view) = d(&nix, at, deployed, "same", false, || {}).await;
         assert_eq!(got.len(), 0, "{:?}", view.rows);
         assert_eq!(
             view.detail,
-            ["the deployed commit does not lock all its inputs"]
+            ["the deployed commit's lock file is not up to date with its flake.nix"]
         );
     }
+
+    // An input with uncommitted changes cannot be locked, so nix only warns and succeeds: also
+    // where the user's nix.conf turns the warning off.
+    std::fs::write(dep.path().join("v"), "dirty").unwrap();
+    let Some(t) = tools(&[]) else { return };
+    let quiet = tempdir();
+    let program = find_on_path(nix.to_str().unwrap()).unwrap();
+    let quiet_nix = t.script(
+        quiet.path(),
+        "nix",
+        &format!(
+            "exec '{}' --option warn-dirty false \"$@\"",
+            program.display()
+        ),
+    );
+    let (got, view) = d(quiet_nix.as_os_str(), at, &unlocked, "same", false, || {}).await;
+    assert_eq!(got.len(), 0, "{:?}", view.rows);
+    assert_eq!(
+        view.detail,
+        ["the deployed commit does not lock all its inputs"]
+    );
 }

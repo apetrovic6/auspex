@@ -141,6 +141,9 @@ pub async fn access(
     git.program = params.git;
     git.timeout = left(deadline);
     let before = clean_head(&git, &dir, cancel).await?.ok().flatten();
+    if let Err(why) = locked(params, &reference, deadline, cancel).await? {
+        return Ok(Err(why));
+    }
     let old = installable(&reference, machine);
     let new = installable(flake.as_str(), machine);
     let old = match side(params, "deployed", &old, deadline, cancel).await? {
@@ -165,6 +168,45 @@ pub async fn access(
         before
     };
     Ok(Ok((old, new, tree)))
+}
+
+fn not_in_the_store(which: &str) -> String {
+    format!(
+        "an input of the {which} configuration is no longer in the store, \
+         and auspex does not fetch"
+    )
+}
+
+/// Refuses a deployed commit whose lock file misses an input: nix would read it as it is today.
+async fn locked(
+    params: &AccessParams<'_>,
+    reference: &str,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Result<(), String>, Cancelled> {
+    let what = "reading the deployed commit's lock file";
+    let memory = address_space_limit(params.max_memory_mib);
+    let locked = deployed::locks_all(
+        params.nix,
+        reference,
+        params.max_memory_mib,
+        memory,
+        deadline,
+        cancel,
+    )
+    .await?;
+    Ok(locked.map_err(|why| match why {
+        deployed::NotLocked::Spawn(e) => clip(&spawn_error(what, params.nix, &e)),
+        deployed::NotLocked::Refused(why) => why.to_owned(),
+        deployed::NotLocked::Failed(status, stderr) => {
+            if offline::wanted_the_network(&lossy(&stderr)) {
+                not_in_the_store("deployed")
+            } else {
+                let why = reason(&stderr, status.code().is_none());
+                clip(&format!("{what} {}: {why}", describe_status(Some(status))))
+            }
+        }
+    }))
 }
 
 async fn side(
@@ -195,14 +237,8 @@ async fn side(
     };
     let failed = |how: String| {
         let stderr = lossy(&ran.stderr);
-        if which == "deployed" && deployed::unlocked(&ran.stderr) {
-            return Err(deployed::UNLOCKED.to_owned());
-        }
         if offline::wanted_the_network(&stderr) {
-            return Err(format!(
-                "an input of the {which} configuration is no longer in the store, \
-                 and auspex does not fetch"
-            ));
+            return Err(not_in_the_store(which));
         }
         // Killed by a signal, a trace line may be where it stopped and not an error.
         let died = matches!(&ran.end, End::Exited(s) if s.code().is_none());
