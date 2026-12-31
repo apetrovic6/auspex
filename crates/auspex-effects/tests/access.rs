@@ -111,8 +111,14 @@ async fn one_offline_eval_per_side_at_the_commit_and_as_the_fleet_is() {
     assert_eq!(installables.len(), 2, "{argv}");
     assert!(installables[0].contains(&format!("rev={ID}#nixosConfigurations.\"box\"")));
     assert!(!installables[1].contains("rev="), "{installables:?}");
-    for flag in ["--offline", "--no-write-lock-file", "--json"] {
-        assert_eq!(argv.lines().filter(|l| *l == flag).count(), 2, "{flag}");
+    for (flag, times) in [
+        ("--offline", 2),
+        ("--json", 2),
+        // The deployed side takes the lock file as it is; the pending one writes none.
+        ("--no-update-lock-file", 1),
+        ("--no-write-lock-file", 1),
+    ] {
+        assert_eq!(argv.lines().filter(|l| *l == flag).count(), times, "{flag}");
     }
     let git = fs::read_to_string(f.dir.path().join("git-argv")).unwrap();
     // The commit, then the tree before and after the two evaluations.
@@ -690,6 +696,93 @@ async fn real_nix_makes_no_request_for_an_input_that_is_not_in_the_store() {
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{input}: {why}");
         assert!(why.contains("no longer in the store"), "{input}: {why}");
     }
+}
+
+/// Only the deployed side refuses: the checkout is evaluated as it was before.
+#[tokio::test]
+async fn a_deployed_commit_that_does_not_lock_its_inputs_cannot_be_compared() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let f = fakes(
+        &t,
+        HAS_IT,
+        "case \"$*\" in *rev=*) echo \"error: flake 'git+file:///x' requires lock file changes but \
+         they're not allowed due to '--no-update-lock-file'\" >&2; exit 1;; *) @cat@ '@dir@/answer';; esac",
+    );
+    let why = ask(&f, ID).await.unwrap_err();
+    assert_eq!(why, "the deployed commit does not lock all its inputs");
+}
+
+/// The real `nix`: an input of this computer that moved on would be read as it is today.
+#[tokio::test]
+async fn real_nix_refuses_a_deployed_commit_that_does_not_lock_its_inputs() {
+    let Some((nix, required)) = common::real_nix() else {
+        eprintln!("SKIPPED: nix is not on PATH");
+        return;
+    };
+    if find_on_path("git").is_none() {
+        assert!(!required, "git is not on PATH");
+        eprintln!("SKIPPED: git is not on PATH");
+        return;
+    }
+    // The comparison relies on the user's nix.conf for flakes; the check's nix has none.
+    let Some(t) = tools(&[]) else { return };
+    let dep = tempdir();
+    git(dep.path(), &["init", "-q", "-b", "main"]);
+    let commit = |dir: &Path| {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "c"]);
+        git(dir, &["rev-parse", "HEAD"])
+    };
+    fs::write(dep.path().join("v"), "22").unwrap();
+    commit(dep.path());
+    let repo = tempdir();
+    git(repo.path(), &["init", "-q", "-b", "main"]);
+    let text = flake(22, &[]).replace(
+        "  outputs = _: {",
+        &format!(
+            "  inputs.dep = {{ url = \"git+file://{}\"; flake = false; }};\n  outputs = _: {{",
+            dep.path().display()
+        ),
+    );
+    fs::write(repo.path().join("flake.nix"), text).unwrap();
+    fs::create_dir_all(repo.path().join("keys/me")).unwrap();
+    fs::write(repo.path().join("keys/me/root.pub"), "").unwrap();
+    let deployed = commit(repo.path());
+    fs::write(dep.path().join("v"), "2222").unwrap();
+    commit(dep.path());
+
+    let bin = tempdir();
+    let program = find_on_path(nix.to_str().unwrap()).unwrap();
+    let flakes = t.script(
+        bin.path(),
+        "nix",
+        &format!(
+            "exec '{}' --extra-experimental-features 'nix-command flakes' \"$@\"",
+            program.display()
+        ),
+    );
+    let params = AccessParams {
+        nix: flakes.as_os_str(),
+        git: "git".as_ref(),
+        timeout: Duration::from_secs(600),
+        max_memory_mib: 4096,
+    };
+    let why = access(
+        &params,
+        &FlakeRef::new(repo.path().to_str().unwrap()).unwrap(),
+        "box",
+        &DeployedCommit::parse(&deployed).unwrap(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(why, "the deployed commit does not lock all its inputs");
+    assert_eq!(
+        git(repo.path(), &["status", "--porcelain"]),
+        "",
+        "nothing written"
+    );
 }
 
 /// A shallow checkout is read as one; a `git` that cannot say refuses, with its reason.

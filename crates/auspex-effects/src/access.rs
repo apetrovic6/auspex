@@ -76,21 +76,21 @@ fn reason(stderr: &[u8], died: bool) -> String {
     first.strip_prefix("error: ").unwrap_or(first).to_owned()
 }
 
-/// The exact argv (after the program) of one side's evaluation.
+/// The exact argv (after the program) of one side's evaluation. The deployed one (`locked`)
+/// takes its inputs from the commit's lock file or fails; the other writes no lock file.
 #[must_use]
-pub fn eval_argv(installable: &str) -> Vec<String> {
+pub fn eval_argv(installable: &str, locked: bool) -> Vec<String> {
     let mut argv = vec!["eval".to_owned(), "--json".to_owned()];
     argv.extend(offline::ARGS.map(str::to_owned));
-    argv.extend(
-        [
-            "--no-write-lock-file",
-            "--apply",
-            &nix_apply(),
-            "--",
-            installable,
-        ]
-        .map(str::to_owned),
+    argv.push(
+        if locked {
+            deployed::LOCKED_ONLY
+        } else {
+            "--no-write-lock-file"
+        }
+        .to_owned(),
     );
+    argv.extend(["--apply", &nix_apply(), "--", installable].map(str::to_owned));
     argv
 }
 
@@ -179,7 +179,7 @@ async fn side(
         Ok(c) => c,
         Err(e) => return Ok(Err(clip(&spawn_error(&what, params.nix, &e)))),
     };
-    cmd.args(eval_argv(installable));
+    cmd.args(eval_argv(installable, which == "deployed"));
     let _no_hg = match offline::env(&mut cmd) {
         Ok(guard) => guard,
         Err(e) => return Ok(Err(clip(&format!("{what} was not started: {e}")))),
@@ -195,6 +195,9 @@ async fn side(
     };
     let failed = |how: String| {
         let stderr = lossy(&ran.stderr);
+        if which == "deployed" && deployed::unlocked(&ran.stderr) {
+            return Err(deployed::UNLOCKED.to_owned());
+        }
         if offline::wanted_the_network(&stderr) {
             return Err(format!(
                 "an input of the {which} configuration is no longer in the store, \

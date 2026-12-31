@@ -178,6 +178,9 @@ then says the fleet keeps changing. The look at the tree after the two evaluatio
 5 s of its own; if it fails all the same, what was found still counts (a lockout asks for the
 name), the dialog says the tree may have changed, and the answer is not reused.
 
+The deployed commit's lock file has to have all its inputs, or it is "cannot compare": nix would
+read a missing one as it is today.
+
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
 not there, and nix may build nothing. Mercurial is not run: the `hg` nix finds is one of auspex's
 that only fails, and where that one cannot be run (a temporary directory mounted `noexec`) nix is
