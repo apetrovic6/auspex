@@ -25,6 +25,9 @@ const REPL: &str = r#"echo $$ >> '@dir@/pids'
 printf '%s\n' "$*" >> '@dir@/argv'
 printf '%s\n' "$GC_MAXIMUM_HEAP_SIZE" >> '@dir@/heap'
 printf '%s %s\n' "${http_proxy:-none}" "${GIT_ALLOW_PROTOCOL:-none}" >> '@dir@/env'
+case "$*" in
+  *'flake metadata'*) [ -e '@dir@/boom' ] && { echo 'error: boom' >&2; exit 1; }; exit 0 ;;
+esac
 echo 'Nix fake' >&2
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '@dir@/lines'
@@ -861,10 +864,18 @@ async fn the_deployed_side_is_the_flake_at_the_commit_and_offline() {
     let side = f.at(flake, What::Compare, Some(&head), "one").await;
     assert!(side.node.is_ok(), "{side:?}");
     let lines = f.read("lines");
+    // Not a shallow checkout, so not read as one.
+    assert!(lines.contains(&format!("?rev={head}\"")), "{lines}");
+    let argv = f.read("argv");
     assert!(
-        lines.contains(&format!("?shallow=1&rev={head}\"")),
-        "{lines}"
+        argv.lines()
+            .any(|l| l.contains("flake metadata") && l.contains("--no-update-lock-file")),
+        "{argv}"
     );
+    // Any other failure of that question is said in nix's words, and nothing is compared.
+    std::fs::write(f.dir.path().join("boom"), "").unwrap();
+    let look = f.at(flake, What::Source, Some(&head), "one").await;
+    assert_eq!(look.node, Err("error: boom".to_owned()));
     assert!(
         f.read("env")
             .lines()

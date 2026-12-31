@@ -26,7 +26,7 @@ const FLAKE: &str = r#"{
   outputs = { self, dep, gone }: {
     nixosConfigurations.box = (import @lib@).evalModules {
       modules = [ ./options.nix ./box.nix ];
-      specialArgs = { inherit dep gone; };
+      specialArgs = { inherit dep gone self; };
     };
   };
 }
@@ -35,7 +35,7 @@ const FLAKE: &str = r#"{
 const OPTIONS: &str = r#"{ lib, ... }:
 let any = lib.mkOption { type = lib.types.raw; }; in
 {
-  options = lib.genAttrs [ "same" "changed" "own" "ownMoved" "input" "fromGone" "unset" "fn" "password" ] (_: any);
+  options = lib.genAttrs [ "count" "same" "changed" "own" "ownMoved" "input" "fromGone" "unset" "fn" "password" ] (_: any);
 }
 "#;
 
@@ -218,7 +218,7 @@ async fn deployed_against_pending_with_a_real_nix_repl() {
     let write = |name: &str, text: &str| std::fs::write(at.join(name), text).unwrap();
     let conf = |changed: &str, extra: &str| {
         format!(
-            "{{ dep, gone, ... }}: {{\n same = [ 1 2 ];\n changed = {changed};\n \
+            "{{ dep, gone, self, ... }}: {{\n count = self.revCount or 0;\n same = [ 1 2 ];\n changed = {changed};\n \
              own = \"${{toString ./data}}\";\n ownMoved = \"${{toString ./data}}{changed}\";\n \
              input = builtins.readFile (dep + \"/v\");\n fn = x: x;\n password = \"HUNTER{changed}\";\n \
              {extra}\n}}\n"
@@ -246,7 +246,12 @@ async fn deployed_against_pending_with_a_real_nix_repl() {
         &conf("2", "fromGone = \"here\";\n added = 1;\n unset = 3;"),
     );
     write("flake.lock", &prefetch());
-    commit(at, "new");
+    let new = commit(at, "new");
+
+    // The clean tree the machine runs: the same `revCount` on both sides.
+    let (got, view) = d(&nix, at, &new, "count", false, || {}).await;
+    assert_eq!(got, [Reference, Equal], "{:?}", view.rows);
+    assert_eq!(view.rows[1].value, "2");
 
     let nothing = || {};
     for (path, expected) in [
@@ -294,6 +299,16 @@ async fn deployed_against_pending_with_a_real_nix_repl() {
         (got, view.rows[1].value.as_str()),
         (vec![Reference, Differs], "7")
     );
+    // A dirty tree has no `revCount`; the commit keeps its own.
+    let (got, view) = d(&nix, at, &old, "count", false, || {}).await;
+    assert_eq!(
+        (
+            got,
+            view.rows[0].value.as_str(),
+            view.rows[1].value.as_str()
+        ),
+        (vec![Reference, Differs], "1", "0")
+    );
     // One that changes during the run says nothing.
     let edit = || write("data", "edited while the run went on");
     let (got, view) = d(&nix, at, &old, "same", false, edit).await;
@@ -333,4 +348,77 @@ async fn deployed_against_pending_with_a_real_nix_repl() {
             &old[..8]
         )]
     );
+}
+
+/// The reviewer's case: nix would lock the missing input as it is today and call it deployed.
+#[tokio::test]
+async fn a_commit_that_does_not_lock_its_inputs_is_refused_with_a_real_nix_repl() {
+    let Some((nix, required)) = common::real_nix() else {
+        eprintln!("SKIPPED: nix is not on PATH");
+        return;
+    };
+    if find_on_path("git").is_none() {
+        assert!(!required, "git is not on PATH");
+        eprintln!("SKIPPED: git is not on PATH");
+        return;
+    }
+    let Some(lib) = nixpkgs_lib(&nix) else {
+        assert!(!required, "the check gave no nixpkgs lib");
+        eprintln!("SKIPPED: no nixpkgs at hand without fetching one");
+        return;
+    };
+    let dep = tempdir();
+    run(dep.path(), "git", &["init", "-q"]);
+    std::fs::write(dep.path().join("v"), "one").unwrap();
+    commit(dep.path(), "one");
+    let flake = |inputs: &str| {
+        format!(
+            "{{ {inputs} outputs = a: {{ nixosConfigurations.box = (import {lib}).evalModules {{ \
+             modules = [ {{ options.same = (import {lib}).mkOption {{ }}; \
+             config.same = if a ? dep then builtins.readFile (a.dep + \"/v\") else \"none\"; }} ]; }}; }}; }}"
+        )
+    };
+    let input = |name: &str| {
+        format!(
+            "inputs.{name} = {{ url = \"git+file://{}\"; flake = false; }};",
+            dep.path().display()
+        )
+    };
+    let repo = tempdir();
+    let at = repo.path();
+    run(at, "git", &["init", "-q"]);
+
+    // No inputs and no lock file: nothing to lock.
+    std::fs::write(at.join("flake.nix"), flake("")).unwrap();
+    let bare = commit(at, "no inputs");
+    let (got, view) = d(&nix, at, &bare, "same", false, || {}).await;
+    assert_eq!(got, [Reference, Equal], "{:?}", view.detail);
+
+    // An input and no lock file; then a lock file that lacks another one.
+    std::fs::write(at.join("flake.nix"), flake(&input("dep"))).unwrap();
+    let unlocked = commit(at, "no lock");
+    run(
+        at,
+        &nix,
+        &[
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "flake",
+            "lock",
+            "--offline",
+        ],
+    );
+    std::fs::write(at.join("flake.nix"), flake(&(input("dep") + &input("two")))).unwrap();
+    let lacking = commit(at, "lock lacks one");
+    std::fs::write(dep.path().join("v"), "two").unwrap();
+    commit(dep.path(), "two");
+
+    for deployed in [unlocked, lacking] {
+        let (got, view) = d(&nix, at, &deployed, "same", false, || {}).await;
+        assert_eq!(got.len(), 0, "{:?}", view.rows);
+        assert_eq!(
+            view.detail,
+            ["the deployed commit does not lock all its inputs"]
+        );
+    }
 }

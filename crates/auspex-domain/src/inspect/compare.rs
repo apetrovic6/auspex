@@ -202,6 +202,8 @@ struct Deployment {
     looked_after: bool,
     /// Why nothing can be compared.
     refused: Option<String>,
+    /// A look or the pending side gave no state, so nothing says whether the checkout changed.
+    unknown: bool,
 }
 
 /// One run.
@@ -282,6 +284,7 @@ impl Compare {
             seen: None,
             looked_after: false,
             refused,
+            unknown: false,
         });
         new
     }
@@ -369,6 +372,9 @@ impl Compare {
                 }
                 LAST_LOOK => {
                     deployment.looked_after = true;
+                    deployment.unknown = deployment.before.as_ref().is_none_or(|b| b.0.is_none())
+                        || deployment.seen.is_none()
+                        || print.is_none();
                     let same = deployment.before.as_ref().is_some_and(|before| {
                         before.0.is_some() && before.0 == deployment.seen && before.0 == print
                     });
@@ -431,6 +437,7 @@ impl Compare {
             // Without it nothing says the checkout stayed as it was.
             (LAST_LOOK, Some(deployment)) => {
                 deployment.looked_after = true;
+                deployment.unknown = true;
                 self.changed = true;
             }
             _ => {
@@ -445,9 +452,11 @@ impl Compare {
     /// `r`: the machines not asked yet, or when there are none, all of them again.
     pub fn again(&mut self) {
         if let Some(deployment) = &mut self.deployment {
-            if deployment.refused.as_deref() == Some("skipped") {
+            // What the first look refused may have been mended; what the probe says has not.
+            if deployment.commit.is_some() {
                 deployment.refused = None;
             }
+            deployment.unknown = false;
             deployment.before = None;
             deployment.seen = None;
             deployment.looked_after = false;
@@ -490,7 +499,9 @@ impl Compare {
 
     /// `v`: asks again with secret values sent, or forgets them.
     pub fn toggle_reveal(&mut self) {
-        if !self.reveal && !self.can_reveal() {
+        // After a change of the checkout nothing more of `D` is asked, until `r`.
+        let stopped = self.deployment.is_some() && self.changed;
+        if !self.reveal && (stopped || !self.can_reveal()) {
             return;
         }
         // The one out was asked the other way.
@@ -549,15 +560,15 @@ impl Compare {
             State::Waiting if at >= self.limit => return (Verdict::NotAsked, None),
             State::Waiting => return (Verdict::Waiting, None),
             _ if self.changed => {
-                return (
-                    Verdict::NotKnown,
-                    Some(if self.deployment.is_some() {
-                        "the checkout changed during the run"
-                    } else {
-                        "the flake changed during the run"
-                    }),
-                );
+                let why = match &self.deployment {
+                    Some(d) if d.unknown => "the checkout's state is not known",
+                    Some(_) => "the checkout changed during the run",
+                    None => "the flake changed during the run",
+                };
+                return (Verdict::NotKnown, Some(why));
             }
+            // Nothing is said of the pending side before the second look.
+            State::Done(_) if at == PENDING && unsettled => return (Verdict::Waiting, None),
             State::Failed(why) => return (Verdict::NotKnown, Some(why)),
             State::Done(found) => found,
         };
@@ -576,7 +587,6 @@ impl Compare {
                 );
             }
             Compared::Value { .. } if at == 0 => Verdict::Reference,
-            Compared::Value { .. } if unsettled => Verdict::Waiting,
             Compared::Value { text, rootless, .. } => match &self.machines[0].state {
                 State::Done(Compared::Value { text: first, .. }) if first == text => Verdict::Equal,
                 State::Done(Compared::Value {
@@ -724,7 +734,12 @@ impl Compare {
             _ => view.evaluating,
         };
         if self.changed {
-            view.note = Some("the checkout changed during the run: r runs it again".to_owned());
+            let what = if deployment.unknown {
+                "the checkout's state is not known"
+            } else {
+                "the checkout changed during the run"
+            };
+            view.note = Some(format!("{what}: r runs it again"));
         }
         view
     }
@@ -1359,7 +1374,7 @@ mod tests {
                 "{before:?} {seen:?} {after:?}"
             );
             let view = c.view();
-            assert!(view.note.unwrap().contains("checkout changed"));
+            assert!(view.note.unwrap().ends_with(": r runs it again"));
             assert!(view.rows.iter().all(|r| !r.value.contains('1')));
         }
     }
@@ -1381,6 +1396,85 @@ mod tests {
     }
 
     #[test]
+    fn a_state_that_is_missing_is_not_called_a_change() {
+        for (before, seen, after, why) in [
+            (
+                Some("a"),
+                Some("a"),
+                None,
+                "the checkout's state is not known",
+            ),
+            (
+                None,
+                Some("a"),
+                Some("a"),
+                "the checkout's state is not known",
+            ),
+            (
+                Some("a"),
+                Some("b"),
+                Some("a"),
+                "the checkout changed during the run",
+            ),
+        ] {
+            let mut c = d("a");
+            step(&mut c, Ok(Compared::Looked), before);
+            step(&mut c, Ok(value("1")), Some("old"));
+            step(&mut c, Ok(value("1")), seen);
+            step(&mut c, Ok(Compared::Looked), after);
+            assert_eq!(c.verdict(1).1, Some(why));
+            assert!(c.view().note.unwrap().starts_with(why));
+        }
+    }
+
+    #[test]
+    fn r_asks_again_what_the_first_look_refused_and_nothing_else() {
+        let mut c = d("a");
+        step(&mut c, Err("git timed out"), None);
+        assert!(c.next_request().is_none());
+        c.again();
+        assert!(c.next_request().expect("asked again").look);
+        let mut c = Compare::deployed(
+            attrs("a"),
+            "luna".to_owned(),
+            MachineClass::Nixos,
+            Err("no revision".to_owned()),
+        );
+        c.again();
+        assert!(c.next_request().is_none());
+        assert_eq!(c.view().detail, ["no revision"]);
+    }
+
+    #[test]
+    fn v_after_a_change_leaves_nothing_waiting() {
+        let mut c = d("a");
+        step(&mut c, Ok(Compared::Looked), Some("a"));
+        step(&mut c, Ok(Compared::Hidden), Some("old"));
+        step(&mut c, Ok(Compared::Hidden), Some("a"));
+        step(&mut c, Ok(Compared::Looked), Some("b"));
+        c.toggle_reveal();
+        assert_eq!(verdicts(&c), [Verdict::NotKnown, Verdict::NotKnown]);
+        assert!(c.next_request().is_none());
+    }
+
+    #[test]
+    fn the_pending_side_has_no_verdict_before_the_second_look() {
+        for pending in [
+            Compared::NotSet,
+            Compared::NoOption,
+            Compared::NotThere,
+            Compared::Hidden,
+            value("1"),
+        ] {
+            let mut c = d("a");
+            step(&mut c, Ok(Compared::Looked), Some("a"));
+            step(&mut c, Ok(value("1")), Some("old"));
+            step(&mut c, Ok(pending), Some("a"));
+            assert_eq!(verdicts(&c), [Verdict::Reference, Verdict::Waiting]);
+        }
+    }
+
+    #[test]
     fn a_refusal_asks_nothing_and_says_why() {
         for mut c in [
             Compare::deployed(
@@ -1395,7 +1489,6 @@ mod tests {
                 c
             },
         ] {
-            c.again();
             assert!(c.next_request().is_none());
             let view = c.view();
             assert_eq!(view.rows.len(), 0);

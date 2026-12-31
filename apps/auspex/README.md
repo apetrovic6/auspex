@@ -1217,7 +1217,7 @@ there is a value, not what it is.
 
 Each machine is evaluated by a `nix repl` of its own, one after the other, with the inspector's time
 and memory limits, so a run takes about as long as loading the flake once per machine. These repls
-**neither fetch nor build** (the rules of the option diff, `D`): a machine that would need either is
+**neither fetch nor build** (the rules of the option diff of the update question and `d`): a machine that would need either is
 `not known`. Neither runs Mercurial: `nix` finds an `hg` of auspex's that only fails, so a flake that
 needs `hg` run (an `hg` flake input or `fetchMercurial` that is not in the store yet, or a fleet that
 is itself an `hg` repository) cannot be compared. The tree's own repl is not under those rules. If the flake changes during a run every
@@ -1239,16 +1239,24 @@ The verdicts are those of the comparison, with these additions:
   checkout (auspex does not fetch it; a shallow clone lacks the older ones) shows `cannot compare`
   and the reason. So does a fleet that is not a local git repository. It is never "no change", and
   nothing is guessed from the closure.
+- A deployed commit whose lock file does not have all its inputs shows `cannot compare`: nix
+  would take the missing ones as they are today. (nix says the same of a lock file with an input
+  that `flake.nix` no longer has.)
+- In a shallow checkout the number of commits (`self.revCount`) is not known to nix, on either
+  side. In any other checkout the deployed side has the count of its commit; a tree with
+  uncommitted changes has none.
 - Each side has its own copy of the fleet in the store, and its own lock file. A value that names
   its own copy (`toString ./file`) is compared with that path replaced: if the two are then alike
-  it is `not known: same place in the source, maybe other content`.
+  it is `not known: same place in the source, maybe other content`. A derivation made from a file
+  of the fleet, or a text like `baseNameOf ./.`, `differs` whenever the source does, as for nix.
 - If one side fails, its row says why, the other keeps its value, and there is no verdict.
 - The checkout is looked at before the two sides and after them; if it changed in between, both
   rows are `not known`. A pending value has no verdict until that second look.
 - `v` does not carry over from the machines to `D`, nor back.
 
 It asks `nix` four times, one after the other (the checkout, the two sides, the checkout again),
-under the comparison's rules: no fetching, no building, no `hg`.
+under the comparison's rules: no fetching, no building, no `hg`. The first look also asks
+`nix flake metadata` of the deployed commit, for its lock file.
 
 **Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
 token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,

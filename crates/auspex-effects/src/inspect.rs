@@ -58,7 +58,7 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::nix::FlakeRef;
-use crate::process::{OnExit, PIPE_GRACE, Spawned, command, spawn};
+use crate::process::{End, Limits, OnExit, PIPE_GRACE, Spawned, command, run as run_child, spawn};
 use crate::{Cancelled, deployed, offline};
 
 /// The most one request may print on stdout.
@@ -513,6 +513,65 @@ async fn reference(
         .map_err(|why| sanitize_line(&why)))
 }
 
+/// Whether the deployed commit's lock file has all its inputs ([`deployed::UNLOCKED`]), asked
+/// of `nix flake metadata`: the repl cannot be told to refuse. Any other failure of nix is said
+/// in its own words.
+async fn locks_all(
+    params: &Params,
+    reference: &str,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Result<(), String>, Cancelled> {
+    let mut cmd = match command(&params.program) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            let program = params.program.to_string_lossy();
+            return Ok(Err(format!("cannot run {program}: {e}")));
+        }
+    };
+    cmd.args([
+        "--extra-experimental-features",
+        "nix-command flakes",
+        "--option",
+        "accept-flake-config",
+        "false",
+        "flake",
+        "metadata",
+    ])
+    .args(offline::ARGS)
+    .args([deployed::LOCKED_ONLY, "--", reference])
+    .current_dir("/")
+    .env(
+        "GC_MAXIMUM_HEAP_SIZE",
+        (u64::from(params.max_memory_mib.max(1)) << 20).to_string(),
+    );
+    let _no_hg = match offline::env(&mut cmd) {
+        Ok(guard) => guard,
+        Err(e) => return Ok(Err(format!("nix was not started: {e}"))),
+    };
+    let limits = Limits {
+        stdout: ANSWER_CAP,
+        stderr: STDERR_KEPT,
+        memory: None,
+    };
+    let ran = match run_child(cmd, None, OnExit::KillGroup, limits, deadline, cancel).await {
+        Ok(ran) => ran,
+        Err(e) => return Ok(Err(format!("cannot start nix: {e}"))),
+    };
+    Ok(match ran.end {
+        End::Cancelled => return Err(Cancelled),
+        End::TimedOut => Err("the evaluation timed out".to_owned()),
+        End::Overflow => Err("nix printed too much about the deployed commit".to_owned()),
+        End::Exited(status) if status.success() => Ok(()),
+        End::Exited(_) if deployed::unlocked(&ran.stderr) => Err(deployed::UNLOCKED.to_owned()),
+        End::Exited(status) => {
+            let mut why = clean::error_text(&ran.stderr, status.code().is_none());
+            compare::explain(&mut why);
+            Err(why)
+        }
+    })
+}
+
 /// The first and the last step of `D`: with a commit, that it can be read; then which state the
 /// checkout is in. A checkout that does not load has no state, and its own side says why.
 async fn source(
@@ -523,11 +582,19 @@ async fn source(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Answer, Broken> {
-    if let Err(why) = reference(params, job, deadline, cancel)
+    let cancelled = |Cancelled| Broken::Cancelled;
+    match reference(params, job, deadline, cancel)
         .await
-        .map_err(|Cancelled| Broken::Cancelled)?
+        .map_err(cancelled)?
     {
-        return Ok(Answer::failed(why));
+        Err(why) => return Ok(Answer::failed(why)),
+        Ok(deployed) if job.at.is_some() => {
+            let locked = locks_all(params, &deployed, deadline, cancel).await;
+            if let Err(why) = locked.map_err(cancelled)? {
+                return Ok(Answer::failed(why));
+            }
+        }
+        Ok(_) => {}
     }
     *started += 1;
     let mut new = Repl::start(params, job, &job.flake, *started).map_err(Broken::Failed)?;

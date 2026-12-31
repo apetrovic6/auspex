@@ -395,3 +395,46 @@ fn d_outside_a_comparison_does_nothing_and_closing_cancels_it() {
     send(&mut shell, InspectEvent::Close);
     assert!(shell.cancels.contains(&look.operation.id));
 }
+
+#[test]
+fn d_refuses_a_mac() {
+    let mut shell = Shell::new();
+    shell.start_with(
+        bare_config(),
+        r#"{
+          "luna": {"deploy": {"targetHost": "root@192.168.1.11"}},
+          "mini": {"machineClass": "darwin", "deploy": {"targetHost": "root@192.168.1.13"}}
+        }"#,
+    );
+    for m in ["luna", "mini"] {
+        shell.probe(
+            m,
+            observed(
+                &path('a', "nixos-system-old"),
+                &format!("configuration_revision={REVISION}\n"),
+            ),
+        );
+    }
+    send(&mut shell, InspectEvent::Open);
+    let mut root = take(&mut shell);
+    shell.resolve(
+        &mut root,
+        Answer {
+            source: None,
+            node: Ok(Value::Set {
+                total: 1,
+                names: vec!["a".to_owned()],
+            }),
+            loaded: None,
+        },
+    );
+    send(&mut shell, InspectEvent::Move(1));
+    send(&mut shell, InspectEvent::Compare);
+    shell.inspects.clear();
+    send(&mut shell, InspectEvent::Move(1));
+    send(&mut shell, InspectEvent::Deployed);
+    let view = shell.view().inspector.unwrap().compare.unwrap();
+    assert!(view.title.starts_with("mini:"), "{}", view.title);
+    assert_eq!(view.detail, ["nix-darwin machines are not supported"]);
+    assert_eq!(shell.inspects.len(), 0, "nothing is asked of a Mac");
+}

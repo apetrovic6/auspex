@@ -73,7 +73,7 @@ fn fakes(t: &Tools, git_body: &str, nix_body: &str) -> Fakes {
 
 /// Has [`ID`], which is also `HEAD`, with a clean tree.
 const HAS_IT: &str = "case \"$*\" in *status*) printf '## main\\0' ;; *config*) ;; \
-     *) echo 0123456789abcdef0123456789abcdef01234567 ;; esac";
+     *is-shallow*) echo false ;; *) echo 0123456789abcdef0123456789abcdef01234567 ;; esac";
 
 async fn ask_with(
     f: &Fakes,
@@ -116,7 +116,7 @@ async fn one_offline_eval_per_side_at_the_commit_and_as_the_fleet_is() {
     }
     let git = fs::read_to_string(f.dir.path().join("git-argv")).unwrap();
     // The commit, then the tree before and after the two evaluations.
-    assert_eq!(git.lines().count(), 7, "{git}");
+    assert_eq!(git.lines().count(), 8, "{git}");
     assert!(git.contains("rev-parse --verify"), "{git}");
     assert!(!git.contains("fetch"), "{git}");
 }
@@ -474,13 +474,13 @@ async fn an_answer_names_its_tree_only_when_that_was_clean_and_did_not_move() {
     assert_eq!(tree(HAS_IT).await.as_deref(), Some(ID));
     let dirty = format!(
         "case \"$*\" in *status*) printf '## main\\0 M flake.nix\\0' ;; *config*) ;; \
-         *) echo {ID} ;; esac"
+         *is-shallow*) echo false ;; *) echo {ID} ;; esac"
     );
     assert_eq!(tree(&dirty).await, None);
     // `HEAD` is another commit the second time it is read.
     let moving = format!(
         "case \"$*\" in *status*) printf '## main\\0' ;; *config*) ;; \
-         *'rev-parse --verify HEAD'*) \
+         *is-shallow*) echo false ;; *'rev-parse --verify HEAD'*) \
          if [ -e '@dir@/seen' ]; then echo 89abcdef0123456789abcdef0123456789abcdef; else echo {ID}; : > '@dir@/seen'; fi ;; \
          *) echo {ID} ;; esac"
     );
@@ -689,5 +689,26 @@ async fn real_nix_makes_no_request_for_an_input_that_is_not_in_the_store() {
         .unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{input}: {why}");
         assert!(why.contains("no longer in the store"), "{input}: {why}");
+    }
+}
+
+/// A shallow checkout is read as one; a `git` that cannot say refuses, with its reason.
+#[tokio::test]
+async fn whether_the_checkout_is_shallow_is_asked_of_git() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let git =
+        |answer: &str| format!("case \"$*\" in *is-shallow*) {answer}; exit ;; esac; {HAS_IT}");
+    for (answer, shallow) in [("echo true", true), ("echo false", false)] {
+        let f = fakes(&t, &git(answer), "@cat@ '@dir@/answer'");
+        ask(&f, ID).await.unwrap();
+        let argv = fs::read_to_string(f.dir.path().join("nix-argv")).unwrap();
+        let deployed = argv.lines().find(|l| l.contains("rev=")).unwrap();
+        assert_eq!(deployed.contains("shallow=1"), shallow, "{deployed}");
+    }
+    for answer in ["echo perhaps", "echo 'fatal: odd' >&2; exit 128"] {
+        let f = fakes(&t, &git(answer), "@cat@ '@dir@/answer'");
+        let why = ask(&f, ID).await.unwrap_err();
+        assert!(why.contains("whether the checkout is shallow"), "{why}");
+        assert!(!f.dir.path().join("nix-argv").exists(), "{why}");
     }
 }
