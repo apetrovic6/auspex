@@ -38,6 +38,7 @@ use auspex_domain::fleet::{Machine, MachineClass, Target};
 use auspex_domain::history::{Generations, Timeline};
 pub use auspex_domain::inspect::Answer as InspectAnswer;
 use auspex_domain::journal::{Journal, UnitName};
+use auspex_domain::journals::{Found, Since};
 use auspex_domain::observe::{ProbeOutcome, PromSample, StorePath};
 use auspex_domain::preflight::TreeState;
 pub use auspex_domain::rollback::Chosen;
@@ -439,6 +440,31 @@ pub type JournalAnswer = Result<Journal, String>;
 
 impl Operation for JournalRequest {
     type Output = JournalAnswer;
+}
+
+/// One machine's part of `:journal` ([`auspex_domain::journals`]). Asked only for the command,
+/// and cancelled with its view. The shell runs at most six at a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitJournalRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The machine, for logging.
+    pub machine: String,
+    /// The resolved, already-validated target.
+    pub target: Target,
+    /// The unit, already validated: the only form in which its name reaches a shell.
+    pub unit: UnitName,
+    /// How far back to look.
+    pub since: Since,
+    /// The bound on the whole request, approval phase included, from when it has its turn.
+    pub timeout_seconds: u64,
+}
+
+/// What the machine's journal has, or why it could not be read.
+pub type UnitJournalAnswer = Result<Found, String>;
+
+impl Operation for UnitJournalRequest {
+    type Output = UnitJournalAnswer;
 }
 
 /// The newest rows of this computer's action log for a machine. Asked only when the operator
@@ -1329,6 +1355,8 @@ pub enum Effect {
     PendingClosure(PendingClosureRequest),
     /// [`JournalRequest`]: a failed unit's journal.
     Journal(JournalRequest),
+    /// [`UnitJournalRequest`]: one machine's part of a unit's journal across the fleet.
+    UnitJournal(UnitJournalRequest),
     /// [`TimelineRequest`]: a machine's rows of the action log.
     Timeline(TimelineRequest),
     /// [`GenerationsRequest`]: a machine's system generations.

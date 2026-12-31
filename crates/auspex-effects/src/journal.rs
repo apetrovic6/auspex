@@ -1,4 +1,4 @@
-//! A failed unit's journal, read over ssh.
+//! A unit's journal, read over ssh: a failed unit's (`J`), or one machine's part of `:journal`.
 //!
 //! The same ssh as the deployed-closure query: the probe's argv and approval phase, so a warm
 //! control master costs no new prompt, and the domain's script on stdin to `/bin/sh -s`. The
@@ -14,6 +14,7 @@ use auspex_domain::fleet::Target;
 use auspex_domain::journal::{
     Journal, UnitName, journal_script, parse_journal, permission_refused,
 };
+use auspex_domain::journals::{self, Found, Since};
 use auspex_domain::observe::ProbeOutcome;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -43,8 +44,97 @@ pub async fn unit_journal(
     params: &ProbeParams<'_>,
     cancel: &CancellationToken,
 ) -> Result<JournalAnswer, Cancelled> {
-    const WHAT: &str = "journal query";
-    let failed = |why: String| Ok(Err(format!("{WHAT}: {why}")));
+    Ok(
+        match query(target, journal_script(unit), params, cancel).await? {
+            Ran::Denied => Ok(Journal::Denied),
+            Ran::Failed(why) => Err(why),
+            Ran::Printed {
+                stdout,
+                stderr,
+                head_cut,
+            } => parse_journal(&stdout, &stderr, head_cut).map_err(|why| format!("{WHAT}: {why}")),
+        },
+    )
+}
+
+/// What one machine's journal has of `unit` in the last `since`, or one line saying why that
+/// could not be read. Serves the core's `Effect::UnitJournal`.
+///
+/// The same ssh, script shape and rights as [`unit_journal`]. When the window holds nothing, a
+/// second query asks for the newest entry of all: "nothing lately" and "no line of this unit"
+/// are different answers.
+///
+/// # Errors
+///
+/// [`Cancelled`] when `cancel` fired; ssh's process group has been killed and reaped.
+pub async fn merged_journal(
+    target: &Target,
+    unit: &UnitName,
+    since: Since,
+    params: &ProbeParams<'_>,
+    cancel: &CancellationToken,
+) -> Result<Result<Found, String>, Cancelled> {
+    let found = match window(target, unit, Some(since), params, cancel).await? {
+        Ok(Some(found)) => return Ok(Ok(found)),
+        Ok(None) => window(target, unit, None, params, cancel).await?,
+        Err(why) => return Ok(Err(why)),
+    };
+    Ok(match found {
+        Ok(Some(Found::Entries { .. })) => Ok(Found::Quiet),
+        Ok(Some(found)) => Ok(found),
+        Ok(None) => Ok(Found::Lacks),
+        // What was seen: the window was empty, and whether there is anything older is unknown.
+        Err(why) => Err(format!(
+            "no lines in the window, and asking for any line at all failed: {why}"
+        )),
+    })
+}
+
+async fn window(
+    target: &Target,
+    unit: &UnitName,
+    since: Option<Since>,
+    params: &ProbeParams<'_>,
+    cancel: &CancellationToken,
+) -> Result<Result<Option<Found>, String>, Cancelled> {
+    Ok(
+        match query(target, journals::script(unit, since), params, cancel).await? {
+            Ran::Denied => Ok(Some(Found::Denied)),
+            Ran::Failed(why) => Err(why),
+            Ran::Printed {
+                stdout,
+                stderr,
+                head_cut,
+            } => {
+                journals::parse(&stdout, &stderr, head_cut).map_err(|why| format!("{WHAT}: {why}"))
+            }
+        },
+    )
+}
+
+const WHAT: &str = "journal query";
+
+/// How one journal script ran.
+enum Ran {
+    /// It exited 0.
+    Printed {
+        stdout: String,
+        stderr: String,
+        head_cut: bool,
+    },
+    /// journalctl refused for lack of rights.
+    Denied,
+    /// Anything else, in one line.
+    Failed(String),
+}
+
+async fn query(
+    target: &Target,
+    script: String,
+    params: &ProbeParams<'_>,
+    cancel: &CancellationToken,
+) -> Result<Ran, Cancelled> {
+    let failed = |why: String| Ok(Ran::Failed(format!("{WHAT}: {why}")));
     if let Some(outcome) = connect(target, params, cancel).await? {
         return failed(match outcome {
             ProbeOutcome::Unreachable { reason } | ProbeOutcome::Failed { reason } => reason,
@@ -57,7 +147,7 @@ pub async fn unit_journal(
         Err(why) => return failed(why),
     };
     let cannot_run = |e: &std::io::Error| {
-        Ok(Err(spawn_error(
+        Ok(Ran::Failed(spawn_error(
             "cannot read the journal",
             params.ssh_program,
             e,
@@ -80,7 +170,7 @@ pub async fn unit_journal(
     // `LeaveGroup`, as for the probe: see `ssh::probe`.
     let ran = match run_tail(
         cmd,
-        Some(journal_script(unit).into_bytes()),
+        Some(script.into_bytes()),
         OnExit::LeaveGroup,
         limits,
         deadline,
@@ -98,27 +188,30 @@ pub async fn unit_journal(
     };
     Ok(match ran.end {
         End::Cancelled => return Err(Cancelled),
-        End::TimedOut => Err(with_stderr(format!(
+        End::TimedOut => Ran::Failed(with_stderr(format!(
             "{WHAT} timed out after {:?}",
             params.deadline
         ))),
         // `run_tail` keeps reading past its cap.
-        End::Overflow => Err(format!("{WHAT} printed too much")),
+        End::Overflow => Ran::Failed(format!("{WHAT} printed too much")),
         End::Exited(status) if !status.success() => {
             // 255 is ssh's own failure, whatever its stderr says.
             if status.code() != Some(255) && permission_refused(&stderr) {
-                Ok(Journal::Denied)
+                Ran::Denied
             } else {
-                Err(with_stderr(format!(
+                Ran::Failed(with_stderr(format!(
                     "{WHAT} {}",
                     describe_status(Some(status))
                 )))
             }
         }
-        End::Exited(_) if !ran.stdout_eof => Err(format!(
+        End::Exited(_) if !ran.stdout_eof => Ran::Failed(format!(
             "{WHAT} exited, but its output was not read to the end (something still held it open)"
         )),
-        End::Exited(_) => parse_journal(&lossy(&ran.stdout), &stderr, ran.stdout_truncated)
-            .map_err(|why| format!("{WHAT}: {why}")),
+        End::Exited(_) => Ran::Printed {
+            stdout: lossy(&ran.stdout),
+            stderr,
+            head_cut: ran.stdout_truncated,
+        },
     })
 }

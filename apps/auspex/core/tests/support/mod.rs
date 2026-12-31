@@ -174,6 +174,7 @@ pub struct Shell {
     pub caches: Vec<Request<CacheRequest>>,
     pub resolves: Vec<Request<ResolveRequest>>,
     pub journals: Vec<Request<JournalRequest>>,
+    pub unit_journals: Vec<Request<auspex_core::UnitJournalRequest>>,
     pub watches: Vec<Request<WatchRequest>>,
     pub baselines: Vec<Request<BaselineRequest>>,
     /// The id of every action request, in order.
@@ -253,6 +254,7 @@ impl Shell {
             caches: Vec::new(),
             resolves: Vec::new(),
             journals: Vec::new(),
+            unit_journals: Vec::new(),
             watches: Vec::new(),
             baselines: Vec::new(),
             issued_actions: Vec::new(),
@@ -357,6 +359,10 @@ impl Shell {
                 Effect::ResolveAddresses(r) => {
                     self.issued.push(r.operation.id);
                     self.resolves.push(r);
+                }
+                Effect::UnitJournal(r) => {
+                    self.issued.push(r.operation.id);
+                    self.unit_journals.push(r);
                 }
                 Effect::Journal(r) => {
                     self.issued.push(r.operation.id);

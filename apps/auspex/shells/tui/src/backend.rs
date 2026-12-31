@@ -17,7 +17,8 @@ use auspex_core::effects::{
     GenerationsRequest, InventoryAnswer, InventoryRequest, JournalAnswer, JournalRequest,
     KubeAnswer, KubeOp, KubeReply, KubeRequest, PendingClosureRequest, PreflightAnswer,
     PreflightRequest, ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
-    RunnersRequest, ShellRequest, TreeRequest, VarsAnswer, VarsRequest,
+    RunnersRequest, ShellRequest, TreeRequest, UnitJournalAnswer, UnitJournalRequest, VarsAnswer,
+    VarsRequest,
 };
 use auspex_domain::behind::{BehindAnswer, BehindUnknown};
 use auspex_domain::files::{FilesAnswer, FilesUnknown};
@@ -391,6 +392,23 @@ impl Backend {
         match self {
             Self::Real(r) => r.access(op, cancel).await,
             Self::Demo(d) => d.access(op, cancel).await,
+        }
+    }
+
+    /// `Effect::UnitJournal`: one machine's part of `:journal`.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn unit_journal(
+        &self,
+        op: &UnitJournalRequest,
+        cancel: &CancellationToken,
+        on_approval: &(dyn Fn(bool) + Sync),
+    ) -> Result<UnitJournalAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.unit_journal(op, cancel, on_approval).await,
+            Self::Demo(d) => d.unit_journal(op, cancel).await,
         }
     }
 
@@ -1386,6 +1404,27 @@ impl Real {
         params.on_approval = Some(on_approval);
         params.deadline = Duration::from_secs(op.timeout_seconds);
         closure::deployed(&op.target, &params, cancel).await
+    }
+
+    async fn unit_journal(
+        &self,
+        op: &UnitJournalRequest,
+        cancel: &CancellationToken,
+        on_approval: &(dyn Fn(bool) + Sync),
+    ) -> Result<UnitJournalAnswer, Cancelled> {
+        let control_dir = match &self.control_dir {
+            Ok(d) => d,
+            Err(why) => return Ok(Err(format!("cannot read the journal: {why}"))),
+        };
+        // As for the journal: the probe's ssh, so a warm master is reused.
+        let mut params = ProbeParams::new(control_dir);
+        params.ssh_program = &self.ssh;
+        params.connect_timeout = self.connect_timeout;
+        params.control_persist = self.control_persist;
+        params.approval_deadline = self.approval_deadline;
+        params.on_approval = Some(on_approval);
+        params.deadline = Duration::from_secs(op.timeout_seconds);
+        journal::merged_journal(&op.target, &op.unit, op.since, &params, cancel).await
     }
 
     async fn journal(

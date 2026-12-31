@@ -39,7 +39,8 @@ use auspex_core::effects::{
     BaselineRequest, DeployedNote, EndResult, EvalAnswer, Generation, GenerationsAnswer,
     GenerationsRequest, JournalAnswer, JournalRequest, KubeOp, KubeReply, KubeRequest,
     LoadFreezesAnswer, LogOp, LogRequest, ProbeRequest, RequestId, SaveFreezeAnswer, ShellEnd,
-    ShellRequest, TimelineAnswer, TimelineRequest, WatchAnswer, WatchRequest,
+    ShellRequest, TimelineAnswer, TimelineRequest, UnitJournalAnswer, UnitJournalRequest,
+    WatchAnswer, WatchRequest,
 };
 use auspex_core::{ActionEnd, ActionKind, ActionResult, Auspex, Core, Effect, Event, ViewModel};
 use auspex_domain::fleet::MachineClass;
@@ -79,6 +80,9 @@ use crate::panics::{self, Internal, Panicked, guarded, internal_error};
 /// descriptors and fail the evaluator and git with it (review C2). Fleet-wide calls (the list,
 /// the evaluation, Prometheus, DNS) are not limited: they must not queue behind hung probes.
 pub const MAX_CONCURRENT: usize = 32;
+
+/// How many of `:journal`'s ssh run at once.
+pub const MAX_UNIT_JOURNALS: usize = 6;
 
 /// How many package-preview queries may run at once: 8.
 ///
@@ -224,6 +228,9 @@ pub struct Shell {
     /// Held by the one ssh a view (`J`, `H`) has running: the next starts when it has been
     /// killed and reaped, so two never ask for an approval at once.
     view_ssh: Semaphore,
+    /// `:journal`'s queries, one machine each: [`MAX_UNIT_JOURNALS`] at a time, so that a slow
+    /// or dead machine holds one place and nobody else.
+    unit_journals: Arc<Semaphore>,
     /// What the exit found still cordoned or left cordoned: said loudly after the terminal is back.
     exit_report: Mutex<Vec<String>>,
     /// The last resort ran (once per shell: a second [`Shell::shutdown`] has nothing to add).
@@ -284,6 +291,7 @@ impl Shell {
             at_the_log: Arc::default(),
             made: Mutex::new(HashMap::new()),
             view_ssh: Semaphore::new(1),
+            unit_journals: Arc::new(Semaphore::new(MAX_UNIT_JOURNALS)),
             exit_report: Mutex::new(Vec::new()),
             gave_back: AtomicBool::new(false),
             last_resort_bound: Mutex::new(LAST_RESORT_BOUND),
@@ -765,6 +773,16 @@ impl Shell {
                     shell.journal_answer(&op, &token).await
                 });
             }
+            Effect::UnitJournal(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                let gate = Self::acquire(Arc::clone(&self.unit_journals), &token);
+                self.one_shot(op.id, request, async move {
+                    let _permit = gate.await?;
+                    shell.unit_journal_answer(&op, &token).await
+                });
+            }
             Effect::Timeline(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);
@@ -879,6 +897,27 @@ impl Shell {
                 shell
                     .backend
                     .journal(&op, &token, &|waiting| shell.approval(waiting))
+                    .await
+            }
+        })
+        .await
+    }
+
+    /// `Effect::UnitJournal`'s answer, once it has its turn. The request's timeout bounds the
+    /// whole of it, both queries and ssh's approval.
+    async fn unit_journal_answer(
+        self: &Arc<Self>,
+        op: &UnitJournalRequest,
+        token: &CancellationToken,
+    ) -> Result<UnitJournalAnswer, Cancelled> {
+        let timeout = Duration::from_secs(op.timeout_seconds);
+        within(token, timeout, "journal query", |token| {
+            let shell = Arc::clone(self);
+            let op = op.clone();
+            async move {
+                shell
+                    .backend
+                    .unit_journal(&op, &token, &|waiting| shell.approval(waiting))
                     .await
             }
         })

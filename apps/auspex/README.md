@@ -74,6 +74,7 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s`, `X` and `B
 | `f` | Freezes the machine: `u` refuses it from then on (`luna is frozen; f to unfreeze`) and a later `U` will skip it. Shows `❄` in the list and `frozen` in the detail panel. **Needs no act mode**, because it only prevents changes. On a frozen machine `f` asks `unfreeze luna? updates to it will be possible again. y/N` (answered like every question: only once it could be read). A freeze is kept across restarts, per fleet, in `$XDG_STATE_HOME/auspex/state.toml` (see *Freezing* below), and every freeze and unfreeze is a row in the action log. |
 | `L` | The Log tab: the streamed output of the current and last action, standard error in its own colour, the last 10 000 lines of each, following the tail until you scroll up (`k`, `Ctrl-u`, `gg`; `G` follows again). `Tab` switches to the adapters' notes. |
 | `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
+| `:journal <unit> [2h]` | One unit's journal from every machine, as one stream (see *One unit's journal across machines*). Read-only. |
 | `H` | The machine's history (see *A machine's history* below): timeline and generations. Read-only, no act mode. |
 | `v` | The Vars tab (see *Clan vars* below): each vars generator of the selected machine and its status. Read-only; `r` asks again, `q` or `Esc` closes it. Remappable as `vars`. |
 | `i` | The machine's evaluated configuration as a tree (see *The config inspector* below). Read-only, no act mode. |
@@ -1067,6 +1068,36 @@ units could not be read; not probed yet; unreachable; the probe failed; a Mac (n
 nothing is asked); this login may not read the journal (journalctl opened no file for lack of
 permission, or printed only its "not seeing messages from other users" hint: log in as root or
 join `systemd-journal`); or what else failed.
+
+## One unit's journal across machines: `:journal`
+
+`:journal caddy.service` opens that unit's journal from every NixOS machine as one stream in
+order of time, each line with its machine's name. `:journal caddy` means the service. A second
+word sets how far back: `90s`, `15m`, `2h`, `7d` (one hour by default, 30 days at most). Times
+are UTC. A unit name with anything outside systemd's characters is refused before any ssh.
+
+**The order is only as good as the machines' clocks**: each line carries the time its own
+machine gave it, and a clock that is off puts its lines in the wrong place among the others.
+Lines of the same time are ordered by machine name, and one machine's stay as its journal had
+them.
+
+Above the stream is a line for each state: waiting, answered, no lines in that time, no such
+unit or it never logged (the journal holds no line of it at all; `journalctl` cannot tell the
+two apart), may not read the journal, not waited for, partial (the login does not see every
+message), and failed, with each machine's reason. A Mac, and a machine the probe saw with no
+installed system, are not asked and are listed as left out.
+
+The query is `J`'s `journalctl` over the same ssh with the same rights (no sudo), with `--utc`,
+`--output=short-iso-precise` and `--since`. Where that prints nothing, it is run once more for
+the newest line of all. At most six ssh run at a time, each machine has 60 seconds once it has
+its turn, and the newest 500 lines and 256 KiB of each are kept, 2000 lines and 1 MiB in all. A
+line says where a machine's older lines were left out. Nothing is written to a log or to
+`--json`.
+
+The keys are `J`'s where they mean the same (`j`/`k`, `ctrl-d`/`ctrl-u`, `gg`/`G`, `q`/Esc).
+`r` asks every machine again, `x` stops waiting for those that have not answered. At the newest
+line the view follows lines as they come in; once you scroll, the line at the top stays put.
+Closing ends every ssh.
 
 ## A machine's history: `H`
 

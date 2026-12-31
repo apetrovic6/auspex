@@ -86,7 +86,7 @@ async fn the_help_shows_every_key_at_80_by_24_and_120_by_40() {
             "unreachable",
             "eval error",
             "frozen",
-            ":filter :group)",
+            ":filter :group",
         ] {
             assert!(frame.contains(badge), "{width}x{height} {badge}: {frame}");
         }

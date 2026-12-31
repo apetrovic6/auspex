@@ -1,9 +1,11 @@
 //! What a shell draws, and the pure view state behind it: selection, search, help, quit.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use auspex_domain::history::{Generations, Timeline};
 use auspex_domain::journal::Journal;
+use auspex_domain::journals::{MergedLine, Since};
 use auspex_domain::listing::ListRow;
 use auspex_domain::report::FleetReport;
 use auspex_domain::vars::VarsReport;
@@ -65,6 +67,8 @@ pub struct ViewModel {
     pub help_open: bool,
     /// The journal view (`J`), while it is open.
     pub journal: Option<JournalView>,
+    /// One unit's journal across the fleet (`:journal`), while it is open.
+    pub unit_journal: Option<UnitJournalView>,
     /// The history view (`H`), while it is open.
     pub history: Option<HistoryView>,
     /// The vars tab (`v`), while it is open.
@@ -324,6 +328,56 @@ pub enum JournalState {
     Mac,
     /// The unit's name may not be sent to a shell: why. Nothing is asked.
     Refused(String),
+}
+
+/// One unit's journal across the fleet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitJournalView {
+    /// The unit.
+    pub unit: String,
+    /// How far back.
+    pub since: Since,
+    /// Every machine listed, in the list's order, and what it said.
+    pub hosts: Vec<HostJournal>,
+    /// The answers so far, as one stream.
+    pub lines: Arc<Vec<MergedLine>>,
+    /// Which asking this is: it changes when everything is asked again.
+    pub asked: u64,
+}
+
+/// One machine in [`UnitJournalView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostJournal {
+    /// The machine.
+    pub machine: String,
+    /// What it said.
+    pub state: HostState,
+}
+
+/// What one machine said, or why it was not asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostState {
+    /// Asked, no answer yet.
+    Waiting,
+    /// It answered with lines.
+    Lines {
+        /// This login does not see every message there.
+        partial: bool,
+    },
+    /// No line within the window.
+    Quiet,
+    /// No line of the unit at all.
+    Lacks,
+    /// This login may not read the journal.
+    Denied,
+    /// No answer to read: why, in one line.
+    Failed(String),
+    /// The operator stopped waiting for it.
+    NotWaited,
+    /// Left out: a Mac.
+    Mac,
+    /// Left out: the probe saw no installed system.
+    NotInstalled,
 }
 
 /// Which machines are frozen: what the report's `frozen` flags and `f` are drawn from.

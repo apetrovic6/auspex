@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use auspex_core::{
     ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView,
-    HistoryView, JournalView, Mode, Phase, PreviewView, SourceStatus, VarsView, ViewModel,
+    HistoryView, HostState, JournalView, Mode, Phase, PreviewView, SourceStatus, UnitJournalView,
+    VarsView, ViewModel,
 };
 use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
@@ -304,6 +305,9 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     }
     if let Some(journal) = &view.journal {
         draw_journal(frame, main, journal, ui, ctx);
+    }
+    if let Some(journal) = &view.unit_journal {
+        draw_unit_journal(frame, main, journal, ui, ctx);
     }
     if let Some(history) = &view.history {
         draw_history(frame, main, history, ui, ctx);
@@ -2085,6 +2089,80 @@ fn draw_journal(
             Line::from(vec![
                 Span::styled(mark, theme.style(Role::Dim)),
                 Span::styled(text, theme.style(role)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
+}
+
+/// `:journal`'s view: a line per state, and every machine's lines in order of time.
+fn draw_unit_journal(
+    frame: &mut Frame,
+    area: Rect,
+    journal: &UnitJournalView,
+    ui: &mut Ui,
+    ctx: &Context<'_>,
+) {
+    use crate::unit_journal::{self, Kind as UKind};
+    let theme = ctx.theme;
+    let rect = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    frame.render_widget(Clear, rect);
+    let width = usize::from(rect.width.saturating_sub(2)).max(1);
+    let height = usize::from(rect.height.saturating_sub(2));
+    let window = unit_journal::window(journal, &mut ui.input.unit_journal, width, height, wrap);
+    let position = window
+        .position
+        .map_or_else(String::new, |(from, to, of)| format!(" {from}–{to}/{of} "));
+    let keys = |action| ctx.keymap.keys_for(action);
+    let close = keys(Action::Quit)
+        .into_iter()
+        .find(|k| k == "q")
+        .map_or_else(|| "esc".to_owned(), |_| "q/esc".to_owned());
+    let again = keys(Action::Refresh)
+        .into_iter()
+        .next()
+        .map_or_else(String::new, |k| format!("{k} again  "));
+    let waiting = journal.hosts.iter().any(|h| h.state == HostState::Waiting);
+    let stop = if waiting && !ctx.keymap.binds(Key::char('x')) {
+        "x stop waiting  "
+    } else {
+        ""
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            cut(
+                &format!(" {} ", unit_journal::title(journal, rect.width >= 80)),
+                usize::from(rect.width.saturating_sub(4)),
+            ),
+            theme.style(Role::Title),
+        ))
+        .title_bottom(Span::styled(
+            format!("{position}{again}{stop}{close} close "),
+            theme.style(Role::Dim),
+        ))
+        .border_style(theme.style(Role::Dim))
+        .style(theme.base());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let shown: Vec<Line> = window
+        .above
+        .into_iter()
+        .chain(window.rows)
+        .map(|row| {
+            let role = match row.kind {
+                UKind::Entry => Role::Text,
+                UKind::Note => Role::Dim,
+                UKind::Trouble => Role::Warning,
+            };
+            Line::from(vec![
+                Span::styled(row.lead, theme.style(Role::Dim)),
+                Span::styled(row.text, theme.style(role)),
             ])
         })
         .collect();

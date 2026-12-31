@@ -428,7 +428,7 @@ part 4 is `D` in the compare view: one machine's option at the deployed commit b
 - `/` tag filter and grouping. *Done* (AUS-57): `:filter`, `:group` and `/tag=…`; see the README.
 - Parallel updates outside rolling mode.
 - A command run across a tag.
-- A cross-machine journal for one unit.
+- A cross-machine journal for one unit. *Done* (AUS-58): `:journal`, see the auspex README.
 - Wake-on-LAN.
 - Reading omatheme's active theme.
 - Handing a failed unit's journal plus config to a coding agent in herdr.

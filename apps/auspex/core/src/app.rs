@@ -64,6 +64,7 @@ mod freeze;
 mod history;
 mod inspect;
 mod journal;
+mod journals;
 mod listing;
 mod notify;
 mod preview;
@@ -83,6 +84,8 @@ use auspex_domain::diff::{DiffState, PackageDiff, diff_closures};
 use auspex_domain::eval::{EvalFailure, EvalOutcome};
 use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::{Machine, ResolveError, ResolvedTarget, resolve_target, shared_ips};
+use auspex_domain::journal::UnitName;
+use auspex_domain::journals::Since;
 use auspex_domain::observe::{Health, ProbeOutcome, PromSample, StorePath, merge_health};
 use auspex_domain::report::{
     FleetError, FleetErrorKind, FleetFacts, MachineReport, fleet_report, machine_report,
@@ -103,7 +106,7 @@ use crate::effects::{
     Generation, GenerationsAnswer, InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer,
     LoadFreezesAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
     PrometheusRequest, RequestId, ResolveRequest, RunnersRequest, SaveFreezeAnswer, ShellEnd,
-    TimelineAnswer, VarsAnswer, WatchAnswer,
+    TimelineAnswer, UnitJournalAnswer, VarsAnswer, WatchAnswer,
 };
 use crate::view::{FreezeView, Phase, RefreshView, SearchView, SourceStatus, ViewModel, ViewState};
 
@@ -380,6 +383,26 @@ pub enum Event {
     Journal,
     /// Close the journal view, cancelling what it waits for.
     JournalClose,
+    /// `:journal`: one unit's journal from every NixOS machine. See `app/journals.rs`.
+    UnitJournal {
+        /// The unit.
+        unit: UnitName,
+        /// How far back.
+        since: Since,
+    },
+    /// Ask every machine again.
+    UnitJournalAgain,
+    /// Stop waiting for the machines that have not answered.
+    UnitJournalStop,
+    /// Close the view, cancelling what it waits for.
+    UnitJournalClose,
+    /// [`UnitJournalRequest`](crate::effects::UnitJournalRequest) answered. Built by the core.
+    UnitJournalAnswered {
+        /// The request.
+        id: RequestId,
+        /// What came back.
+        answer: UnitJournalAnswer,
+    },
     /// Show the selected machine's history (`H`): its timeline and its generations; again
     /// while it is open, read both again. See `app/history.rs`.
     History,
@@ -826,6 +849,10 @@ pub struct Model {
     resolution_timed_out: Option<Generation>,
     /// The journal view, while it is open (`app/journal.rs`).
     journal: Option<journal::Open>,
+    /// `:journal`'s view, while it is open (`app/journals.rs`).
+    unit_journal: Option<journals::Open>,
+    /// How many times `:journal` has asked.
+    unit_journals_asked: u64,
     /// The history view, while it is open (`app/history.rs`).
     history: Option<history::Open>,
     /// Machines watched after an update, and what was found (`app/rollback.rs`).
@@ -1013,6 +1040,7 @@ impl Model {
         commands.extend(history::close_commands(self));
         commands.extend(vars::close_commands(self));
         commands.extend(inspect::close_commands(self));
+        commands.extend(journals::close_commands(self));
         commands
     }
 
@@ -1190,6 +1218,7 @@ impl App for Auspex {
             }),
             help_open: model.view.help_open,
             journal: journal::view(model),
+            unit_journal: journals::view(model),
             history: history::view(model),
             vars: vars::view(model),
             inspector: inspect::view(model),
@@ -1365,6 +1394,15 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
         Event::AccessAnswered { id, answer } => access::answered(model, id, answer),
         Event::AccessViewOpened => access::open_view(model),
         Event::AccessViewClosed => access::close_view(model),
+        Event::UnitJournal { unit, since } => journals::open(model, unit, since),
+        Event::UnitJournalAgain => journals::again(model),
+        Event::UnitJournalStop => journals::stop(model),
+        Event::UnitJournalClose => {
+            let mut commands = journals::close_commands(model);
+            commands.push(render());
+            Command::all(commands)
+        }
+        Event::UnitJournalAnswered { id, answer } => journals::answered(model, id, answer),
         Event::JournalClose => {
             let mut commands = journal::close_commands(model);
             commands.push(render());
@@ -2421,6 +2459,11 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::JournalAnswered { .. }
         | Event::Journal
         | Event::JournalClose
+        | Event::UnitJournal { .. }
+        | Event::UnitJournalAgain
+        | Event::UnitJournalStop
+        | Event::UnitJournalClose
+        | Event::UnitJournalAnswered { .. }
         | Event::History
         | Event::HistoryClose
         | Event::TimelineAnswered { .. }
