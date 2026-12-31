@@ -20,7 +20,7 @@ use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
 use auspex_domain::files;
 use auspex_domain::fleet::{Lint, TargetSource};
-use auspex_domain::listing::ListRow;
+use auspex_domain::listing::{ListRow, NO_TAG};
 use auspex_domain::observe::{HealthSource, StorePath};
 use auspex_domain::report::MachineReport;
 use auspex_domain::restarts::LineKind;
@@ -263,10 +263,12 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     let theme = ctx.theme;
     frame.render_widget(Block::default().style(theme.base()), area);
     let offered = offer_lines(view, area, ctx);
+    let refusal = refusal_lines(view, ui, area, ctx);
+    let prompt_height = u16::try_from(refusal.len()).unwrap_or(1).max(1);
     let [main, offer_rows, prompt_row, status_row] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(u16::try_from(offered.len()).unwrap_or(0)),
-        Constraint::Length(1),
+        Constraint::Length(prompt_height),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -277,14 +279,18 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
                 .areas(main);
         draw_list(frame, list, view, ui, theme);
         draw_detail(frame, detail, view, ctx);
-    } else if ui.input.detail_open {
+    } else if ui.input.detail_open && !view.nothing_shown() {
         draw_detail(frame, main, view, ctx);
     } else {
         draw_list(frame, main, view, ui, theme);
     }
 
     frame.render_widget(Paragraph::new(offered), offer_rows);
-    draw_prompt_row(frame, prompt_row, view, ui, ctx);
+    if refusal.is_empty() {
+        draw_prompt_row(frame, prompt_row, view, ui, ctx);
+    } else {
+        frame.render_widget(Paragraph::new(refusal), prompt_row);
+    }
     draw_status(frame, status_row, view, ui, ctx);
 
     if ui.input.log_open {
@@ -347,17 +353,30 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     };
 }
 
+/// The refusal of an unknown tag, wrapped so that every tag there is can be read; empty when
+/// the prompt row says something else. Not under a question, which needs the room itself, and
+/// at most half the screen.
+fn refusal_lines(view: &ViewModel, ui: &Ui, area: Rect, ctx: &Context<'_>) -> Vec<Line<'static>> {
+    let refusal = view.notice.as_ref().filter(|n| {
+        n.starts_with(NO_TAG)
+            && ui.input.prompt.is_none()
+            && ui.input.message.is_none()
+            && view.confirm.is_none()
+    });
+    refusal.map_or_else(Vec::new, |text| {
+        wrap(text, usize::from(area.width).max(1))
+            .into_iter()
+            .take(usize::from(area.height / 2).max(1))
+            .map(|l| Line::from(Span::styled(l, ctx.theme.style(Role::Error))))
+            .collect()
+    })
+}
+
 /// The offers to roll back, above the prompt row: the first one, and how many more there are.
 /// Wrapped, so its key is never cut off, and at most a third of a small pane.
 fn offer_lines(view: &ViewModel, area: Rect, ctx: &Context<'_>) -> Vec<Line<'static>> {
     // One of a shown machine first: the keys act on no other.
-    let hidden = |machine: &str| {
-        !view.list.filter.is_empty()
-            && !view.list.rows.iter().any(|r| {
-                matches!(r, ListRow::Machine(i)
-                    if view.report.machines.get(*i).is_some_and(|m| m.name == machine))
-            })
-    };
+    let hidden = |machine: &str| view.hides(machine);
     let Some(first) = view
         .offers
         .iter()
@@ -404,7 +423,12 @@ fn list_title(view: &ViewModel, cells: usize) -> String {
         .iter()
         .filter(|r| matches!(r, ListRow::Machine(_)))
         .count();
-    let head = format!(" machines ({shown} of {total}, ");
+    // Short of room, `of` becomes a slash and then `machines` goes, before any tag is cut.
+    let heads = [
+        format!(" machines ({shown} of {total}, "),
+        format!(" machines ({shown}/{total}, "),
+        format!(" ({shown}/{total}, "),
+    ];
     let tail = match list.hidden_trouble {
         0 => ") ".to_owned(),
         n => format!("; ⚠{n} hidden) "),
@@ -415,12 +439,10 @@ fn list_title(view: &ViewModel, cells: usize) -> String {
         .map(|t| format!("tag={t}"))
         .collect::<Vec<_>>()
         .join(" ");
-    // Short of room, `of` is a slash before any tag is cut.
-    let head = if head.width() + tags.width() + tail.width() > cells {
-        format!(" machines ({shown}/{total}, ")
-    } else {
-        head
-    };
+    let head = heads
+        .iter()
+        .find(|h| h.width() + tags.width() + tail.width() <= cells)
+        .unwrap_or(&heads[1]);
     let room = cells.saturating_sub(head.width() + tail.width()).max(1);
     format!("{head}{}{tail}", cut(&tags, room))
 }

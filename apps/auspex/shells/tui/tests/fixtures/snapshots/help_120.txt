@@ -25,7 +25,7 @@
 │                               │X B           reboot / roll back (act mode)           │                               │
 │                               │f             freeze the machine (asks to unfreeze)   │                               │
 │                               │r             scan again                              │                               │
-│                               │:             command (:filter :group)                │                               │
+│                               │:             command (:q :refresh :filter :group)    │                               │
 │                               │?             this help                               │                               │
 │                               │q esc ctrl-c  quit                                    │                               │
 │                               │⠋ checking                ⠋ evaluating                │                               │

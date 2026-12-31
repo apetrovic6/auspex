@@ -36,7 +36,12 @@ pub(super) fn shown_names(model: &Model) -> Vec<String> {
 
 /// The filter is on and hides `name`.
 pub(super) fn hides(model: &Model, name: &str) -> bool {
-    !model.view.filter.is_empty() && !shown_names(model).iter().any(|n| n == name)
+    let list = ListView {
+        rows: rows(model),
+        filter: model.view.filter.clone(),
+        hidden_trouble: 0,
+    };
+    list.hides(&model.names(), name)
 }
 
 /// The shown machines whose names match the search, as indices into the report.

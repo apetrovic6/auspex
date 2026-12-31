@@ -1,4 +1,4 @@
-┌ machines (0/18, tag=k8s…; ⚠4 hidden) ┐
+┌ (0/18, tag=k8s tag=base; ⚠4 hidden) ─┐
 │no machine has tag=k8s and tag=base   │
 │(:filter clears)                      │
 │                                      │

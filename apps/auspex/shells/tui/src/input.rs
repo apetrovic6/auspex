@@ -12,7 +12,6 @@
 use std::time::Duration;
 
 use auspex_core::{ConfirmKind, Event, InspectEvent, Mode, Phase, ViewModel};
-use auspex_domain::listing::ListRow;
 use auspex_domain::text::sanitize_line;
 use crossterm::event::KeyCode;
 
@@ -177,18 +176,12 @@ impl Screen {
             inspector: view.inspector.is_some(),
             panel: view.inspector.as_ref().is_some_and(|i| i.panel.is_some()),
             preview: view.preview.is_some(),
-            offer: view.offers.iter().any(|o| {
-                view.list.filter.is_empty()
-                    || view.list.rows.iter().any(|r| {
-                        matches!(r, ListRow::Machine(i)
-                            if view.report.machines.get(*i).is_some_and(|m| m.name == o.machine))
-                    })
-            }),
+            offer: view.offers.iter().any(|o| !view.hides(&o.machine)),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
             rows: view.report.machines.len(),
-            nothing_shown: !view.list.filter.is_empty() && view.list.rows.is_empty(),
+            nothing_shown: view.nothing_shown(),
             act: view.mode == Mode::Act,
             confirm: view.confirm.as_ref().map(|c| c.kind),
         }
@@ -244,6 +237,10 @@ impl Input {
         if screen.inspector && !screen.preview {
             self.inspector.panel = screen.panel;
             return self.inspector_key(key, keymap);
+        }
+        // Nothing is shown, so a detail view opened before is not drawn and not there to close.
+        if screen.nothing_shown {
+            self.detail_open = false;
         }
         if let Some(prompt) = self.prompt.take() {
             return self.prompt_key(prompt, key, screen);
@@ -462,6 +459,8 @@ impl Input {
             }
             Action::Refresh => self.refresh(screen),
             Action::Help => vec![Event::ToggleHelp],
+            // Every other key of one machine is refused by the core, which has none selected.
+            Action::Diff | Action::Detail if screen.nothing_shown => Vec::new(),
             Action::Detail => {
                 self.detail_open = !self.detail_open;
                 Vec::new()
@@ -470,8 +469,6 @@ impl Input {
                 self.log_open = !self.log_open;
                 Vec::new()
             }
-            // Every other key of one machine is refused by the core, which has none selected.
-            Action::Diff if screen.nothing_shown => Vec::new(),
             Action::Diff => {
                 self.diff_open = true;
                 self.diff_scroll = 0;
@@ -966,7 +963,7 @@ impl Input {
                     Some("group") => vec![Event::Group(words.collect())],
                     _ => {
                         self.message = Some(format!(
-                            "not a command in observe mode: :{} (try :q or :refresh)",
+                            "unknown :{} (:q :refresh :filter :group)",
                             sanitize_line(other)
                         ));
                         Vec::new()

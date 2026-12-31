@@ -7,6 +7,10 @@ use std::collections::BTreeSet;
 
 use crate::text::sanitize_line;
 
+/// How the refusal of an unknown tag begins: a shell shows that one whole, on as many lines as
+/// it takes.
+pub const NO_TAG: &str = "no tag ";
+
 /// The heading of the machines that have none of the grouping tags.
 pub const OTHER: &str = "other";
 
@@ -64,9 +68,9 @@ pub fn check_known(asked: &[String], machines: &[&[String]]) -> Result<(), Strin
         .filter(|t| !matches!(*t, "all" | "nixos" | "darwin"))
         .collect();
     Err(if offered.is_empty() {
-        format!("no tag {unknown}: the fleet has no tags")
+        format!("{NO_TAG}{unknown}: the fleet has no tags")
     } else {
-        format!("no tag {unknown}; tags: {}", offered.join(" "))
+        format!("{NO_TAG}{unknown}; tags: {}", offered.join(", "))
     })
 }
 
@@ -76,9 +80,9 @@ fn has(tags: &[String], tag: &str) -> bool {
 
 /// The list's lines for machines with these tags.
 ///
-/// Those that have every tag of `filter`, under the headings of `group`, in its order. A machine is listed once, under the first of
-/// `group` it has, the rest under [`OTHER`]; a heading with nothing under it is left out.
-/// Within a group the caller's order is kept.
+/// Those that have every tag of `filter`, under the headings of `group`, in its order. A
+/// machine is listed once, under the first of `group` it has, the rest under [`OTHER`]; a
+/// heading with nothing under it is left out. Within a group the caller's order is kept.
 #[must_use]
 pub fn arrange(machines: &[&[String]], filter: &[String], group: &[String]) -> Vec<ListRow> {
     let shown: Vec<usize> = (0..machines.len())
@@ -87,11 +91,13 @@ pub fn arrange(machines: &[&[String]], filter: &[String], group: &[String]) -> V
     if group.is_empty() {
         return shown.into_iter().map(ListRow::Machine).collect();
     }
+    // A grouping by a real tag `other` takes the rest under that heading too.
+    let rest = group.iter().position(|t| t == OTHER).unwrap_or(group.len());
     let place = |i: usize| {
         group
             .iter()
             .position(|t| has(machines[i], t))
-            .unwrap_or(group.len())
+            .unwrap_or(rest)
     };
     let mut rows = Vec::new();
     for (at, title) in group.iter().map(String::as_str).chain([OTHER]).enumerate() {
@@ -197,6 +203,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_named_other_shares_the_heading_of_the_rest() {
+        let machines = [s(&["other"]), s(&["base"]), s(&[])];
+        let tags: Vec<&[String]> = machines.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            arrange(&tags, &[], &s(&["other", "base"])),
+            [h(OTHER), M(0), M(2), h("base"), M(1)]
+        );
+    }
+
+    #[test]
     fn filter_words_are_tags() {
         assert_eq!(parse_filter(&[]), Ok(vec![]));
         assert_eq!(
@@ -215,7 +231,7 @@ mod tests {
         assert_eq!(check_known(&s(&["k8s", "base", "all"]), &tags), Ok(()));
         assert_eq!(
             check_known(&s(&["k8s", "gaming"]), &tags),
-            Err("no tag gaming; tags: base k8s".to_owned())
+            Err("no tag gaming; tags: base, k8s".to_owned())
         );
     }
 

@@ -108,6 +108,47 @@ pub struct ListView {
     pub hidden_trouble: usize,
 }
 
+impl ListView {
+    /// The filter hides `machine`, one of `machines` (the report's names, in order). A machine
+    /// that is not among them is not hidden: while the list is read again, or after it failed,
+    /// there are no rows and so nothing is hidden.
+    #[must_use]
+    pub fn hides(&self, machines: &[&str], machine: &str) -> bool {
+        !self.filter.is_empty()
+            && machines
+                .iter()
+                .position(|m| *m == machine)
+                .is_some_and(|i| {
+                    !self
+                        .rows
+                        .iter()
+                        .any(|r| matches!(r, ListRow::Machine(shown) if *shown == i))
+                })
+    }
+}
+
+impl ViewModel {
+    /// [`ListView::hides`] of this view.
+    #[must_use]
+    pub fn hides(&self, machine: &str) -> bool {
+        let names: Vec<&str> = self
+            .report
+            .machines
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        self.list.hides(&names, machine)
+    }
+
+    /// There are machines and the filter shows none of them.
+    #[must_use]
+    pub const fn nothing_shown(&self) -> bool {
+        !self.list.filter.is_empty()
+            && !self.report.machines.is_empty()
+            && self.list.rows.is_empty()
+    }
+}
+
 /// The history view of the selected machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryView {

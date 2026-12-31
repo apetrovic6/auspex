@@ -4,7 +4,10 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use auspex_core::{OfferTrouble, OfferView, ViewModel};
+use auspex_tui::input::Screen as InputScreen;
 use auspex_tui::keymap::Keymap;
 use auspex_tui::shell::Shell;
 use auspex_tui::ui::Ui;
@@ -179,6 +182,93 @@ async fn an_unknown_tag_is_said_and_nothing_changes() {
     let mut s = Screen::new().await;
     s.keys(":filter tag=nope\n");
     let frame = s.frame(120, 30);
-    assert!(frame.contains("no tag nope; tags: base"), "{frame}");
+    assert!(frame.contains("no tag nope; tags: base, dev"), "{frame}");
     assert_eq!(s.shell.view().list.filter.len(), 0);
+    // Every tag there is, at 40 columns too.
+    let narrow = s.frame(40, 24);
+    let words = narrow.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains(
+            "no tag nope; tags: base, dev, gaming, k8s, k8s-base, k8s-master, k8s-server, \
+             laptop, server, workstation"
+        ),
+        "{narrow}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_with_tag_inside_is_still_searched() {
+    let mut s = Screen::new().await;
+    s.keys("/vintage\n");
+    let v = s.shell.view();
+    assert_eq!(v.search.unwrap().query, "vintage");
+    assert_eq!(v.notice, None);
+    assert_eq!(v.list.filter.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn enter_opens_no_detail_on_an_empty_list() {
+    let mut s = Screen::new().await;
+    s.keys(":filter tag=k8s tag=base\n\n");
+    assert!(!s.ui.input.detail_open);
+    assert!(s.frame(80, 24).contains("no machine has"));
+    // Opened before the filter emptied the list: the reason is drawn, not an empty box.
+    s.keys(":filter\n\n:filter tag=k8s tag=base\n");
+    let frame = s.frame(80, 24);
+    assert!(frame.contains("no machine has"), "{frame}");
+}
+
+fn offer(machine: &str) -> OfferView {
+    OfferView {
+        machine: machine.to_owned(),
+        darwin: false,
+        trouble: OfferTrouble::Unreachable,
+        watching: false,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offer_of_a_hidden_machine_says_so_and_a_shown_one_comes_first() {
+    let mut s = Screen::new().await;
+    s.keys(":filter tag=k8s\n");
+    let mut view = s.shell.view();
+    let line = |view: &ViewModel, ui: &mut Ui, km: &Keymap| {
+        let frame = render(view, ui, km, &[], 120, 30);
+        frame.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let hidden = "alfrost: trouble after its update (hidden by the filter)";
+
+    view.offers = vec![offer("alfrost")];
+    assert!(line(&view, &mut s.ui, &s.km).contains(hidden));
+    assert!(!InputScreen::from_view(&view, 20, Duration::ZERO).offer);
+
+    view.offers = vec![offer("alfrost"), offer("mars")];
+    let text = line(&view, &mut s.ui, &s.km);
+    assert!(
+        text.contains("mars") && text.contains("boot menu"),
+        "{text}"
+    );
+    assert!(!text.contains(hidden), "{text}");
+    assert!(InputScreen::from_view(&view, 20, Duration::ZERO).offer);
+
+    // No rows yet (or the list failed): nothing is hidden.
+    view.offers = vec![offer("alfrost")];
+    view.report.machines.clear();
+    view.list.rows.clear();
+    view.selected = None;
+    let text = line(&view, &mut s.ui, &s.km);
+    assert!(!text.contains("hidden by the filter"), "{text}");
+    assert!(text.contains("boot menu"), "{text}");
+    assert!(InputScreen::from_view(&view, 20, Duration::ZERO).offer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_tag_is_readable_beside_a_two_digit_count_at_40_columns() {
+    let mut s = Screen::new().await;
+    s.keys(":filter tag=server\n");
+    let mut view = s.shell.view();
+    view.list.hidden_trouble = 12;
+    let frame = render(&view, &mut s.ui, &s.km, &[], 40, 24);
+    let title = frame.lines().next().unwrap();
+    assert!(title.contains("tag=server; ⚠12 hidden)"), "{title}");
 }

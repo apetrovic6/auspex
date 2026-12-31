@@ -342,14 +342,12 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
                         .names()
                         .filter(|n| super::listing::hides(model, n))
                         .count();
-                    lines.insert(
-                        0,
-                        format!(
-                            "a filter is on: U updates all machines, {hidden} hidden by it {} \
-                             in this plan",
-                            if hidden == 1 { "is" } else { "are" }
-                        ),
-                    );
+                    let are = if hidden == 1 {
+                        "machine is"
+                    } else {
+                        "machines are"
+                    };
+                    lines.insert(0, format!("filter on: {hidden} hidden {are} in this plan"));
                 }
                 lines
             }

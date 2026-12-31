@@ -10,10 +10,10 @@ use support::*;
 
 const FLEET: &str = r#"{
   "alfa":  {"deploy": {"targetHost": "root@192.168.1.10"}, "tags": ["all", "base"]},
-  "bravo": {"deploy": {"targetHost": "root@192.168.1.11"}, "tags": ["k8s", "k8s-server"]},
-  "delta": {"deploy": {"targetHost": "root@192.168.1.12"}, "tags": ["k8s", "k8s-master"]},
+  "bravo": {"deploy": {"targetHost": "root@192.168.1.11"}, "tags": ["all", "k8s", "k8s-server"]},
+  "delta": {"deploy": {"targetHost": "root@192.168.1.12"}, "tags": ["all", "k8s", "k8s-master"]},
   "echo":  {"deploy": {"targetHost": "root@192.168.1.13"}, "tags": ["base"]},
-  "golf":  {"deploy": {"targetHost": "root@192.168.1.14"}, "tags": ["k8s", "k8s-server"]}
+  "golf":  {"deploy": {"targetHost": "root@192.168.1.14"}, "tags": ["all", "k8s", "k8s-server"]}
 }"#;
 const ALL: [&str; 5] = ["alfa", "bravo", "delta", "echo", "golf"];
 
@@ -203,7 +203,7 @@ fn an_unknown_tag_is_refused_and_nothing_changes() {
         s.send(event);
         assert_eq!(
             s.view().notice.as_deref(),
-            Some("no tag nope; tags: base k8s k8s-master k8s-server")
+            Some("no tag nope; tags: base, k8s, k8s-master, k8s-server")
         );
         assert_eq!(listed(&s), before);
         assert_eq!(cursor(&s).as_deref(), Some("golf"));
@@ -305,13 +305,16 @@ fn the_update_of_all_covers_hidden_machines_and_says_how_many() {
     let q = s.view().confirm.expect("the plan");
     assert_eq!(q.kind, ConfirmKind::UpdateAll);
     // alfa, bravo, delta and golf are in the plan (echo does not answer); delta is shown.
-    assert_eq!(
-        q.lines[0],
-        "a filter is on: U updates all machines, 3 hidden by it are in this plan"
-    );
+    assert_eq!(q.lines[0], "filter on: 3 hidden machines are in this plan");
     assert_eq!(q.lines[1], "update 4 machines:");
-    filter(&mut s, "");
-    assert_eq!(s.view().confirm.unwrap().lines[0], "update 4 machines:");
+    for (tags, line) in [
+        ("tag=k8s", "filter on: 1 hidden machine is in this plan"),
+        ("tag=all", "filter on: 0 hidden machines are in this plan"),
+        ("", "update 4 machines:"),
+    ] {
+        filter(&mut s, tags);
+        assert_eq!(s.view().confirm.unwrap().lines[0], line);
+    }
 }
 
 #[test]
