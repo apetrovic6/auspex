@@ -62,7 +62,8 @@ pub async fn unit_journal(
 ///
 /// The same ssh, script shape and rights as [`unit_journal`]. When the window holds nothing, a
 /// second query asks for the newest entry of all: "nothing lately" and "no line of this unit"
-/// are different answers.
+/// are different answers. [`ProbeParams::deadline`] bounds the whole call, ssh's approval and
+/// both queries, so that what the first one saw is still said when the second runs out.
 ///
 /// # Errors
 ///
@@ -74,9 +75,10 @@ pub async fn merged_journal(
     params: &ProbeParams<'_>,
     cancel: &CancellationToken,
 ) -> Result<Result<Found, String>, Cancelled> {
-    let found = match window(target, unit, Some(since), params, cancel).await? {
+    let until = Instant::now() + params.deadline;
+    let found = match window(target, unit, Some(since), params, until, cancel).await? {
         Ok(Some(found)) => return Ok(Ok(found)),
-        Ok(None) => window(target, unit, None, params, cancel).await?,
+        Ok(None) => window(target, unit, None, params, until, cancel).await?,
         Err(why) => return Ok(Err(why)),
     };
     Ok(match found {
@@ -90,26 +92,40 @@ pub async fn merged_journal(
     })
 }
 
+/// One query of [`merged_journal`], cut at `until`.
 async fn window(
     target: &Target,
     unit: &UnitName,
     since: Option<Since>,
     params: &ProbeParams<'_>,
+    until: Instant,
     cancel: &CancellationToken,
 ) -> Result<Result<Option<Found>, String>, Cancelled> {
-    Ok(
-        match query(target, journals::script(unit, since), params, cancel).await? {
-            Ran::Denied => Ok(Some(Found::Denied)),
-            Ran::Failed(why) => Err(why),
-            Ran::Printed {
-                stdout,
-                stderr,
-                head_cut,
-            } => {
-                journals::parse(&stdout, &stderr, head_cut).map_err(|why| format!("{WHAT}: {why}"))
+    let token = cancel.child_token();
+    let work = query(target, journals::script(unit, since), params, &token);
+    tokio::pin!(work);
+    let ran = tokio::select! {
+        ran = &mut work => ran,
+        () = tokio::time::sleep_until(until) => {
+            token.cancel();
+            match work.await {
+                Err(Cancelled) if !cancel.is_cancelled() => Ok(Ran::Failed(format!(
+                    "{WHAT} timed out after {:?}",
+                    params.deadline
+                ))),
+                finished_anyway => finished_anyway,
             }
-        },
-    )
+        }
+    };
+    Ok(match ran? {
+        Ran::Denied => Ok(Some(Found::Denied)),
+        Ran::Failed(why) => Err(why),
+        Ran::Printed {
+            stdout,
+            stderr,
+            head_cut,
+        } => journals::parse(&stdout, &stderr, head_cut).map_err(|why| format!("{WHAT}: {why}")),
+    })
 }
 
 const WHAT: &str = "journal query";

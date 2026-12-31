@@ -124,6 +124,8 @@ pub enum Found {
         cut: bool,
         /// journalctl said this login does not see every message.
         partial: bool,
+        /// How many lines of the output were neither an entry nor a later line of one.
+        unread: usize,
     },
     /// The journal has the unit, but nothing within the window.
     Quiet,
@@ -211,7 +213,8 @@ pub fn parse(stdout: &str, stderr: &str, head_cut: bool) -> Result<Option<Found>
     let partial = permission_hint(stderr);
     let mut entries: Vec<Entry> = Vec::new();
     let mut cut = head_cut;
-    let mut unread = None;
+    let mut unread = 0;
+    let mut first_unread = None;
     for (i, line) in stdout.lines().enumerate() {
         // journalctl's own marks (`-- No entries --`, `-- Boot … --`).
         if line.starts_with("-- ") || (head_cut && i == 0) {
@@ -226,11 +229,21 @@ pub fn parse(stdout: &str, stderr: &str, head_cut: bool) -> Result<Option<Found>
             });
         } else if line.starts_with(' ') || line.starts_with('\t') {
             let (text, _) = shown(line);
-            if let Some(entry) = entries.last_mut().filter(|_| !text.trim().is_empty()) {
-                entry.lines.push(text);
+            if text.trim().is_empty() {
+                continue;
+            }
+            match entries.last_mut() {
+                Some(entry) => entry.lines.push(text),
+                // What is left of an entry the cut went through is said by the cut.
+                None if head_cut => {}
+                None => {
+                    unread += 1;
+                    first_unread.get_or_insert_with(|| sanitize_line(line));
+                }
             }
         } else if !sanitize_line(line).is_empty() {
-            unread.get_or_insert_with(|| sanitize_line(line));
+            unread += 1;
+            first_unread.get_or_insert_with(|| sanitize_line(line));
         }
     }
     if entries.len() > HOST_LINES {
@@ -243,6 +256,7 @@ pub fn parse(stdout: &str, stderr: &str, head_cut: bool) -> Result<Option<Found>
             entries,
             cut,
             partial,
+            unread,
         }));
     }
     if partial {
@@ -251,8 +265,10 @@ pub fn parse(stdout: &str, stderr: &str, head_cut: bool) -> Result<Option<Found>
     if stderr.contains("No journal files were found") {
         return Err(sanitized_tail(stderr, 1).pop().unwrap_or_default());
     }
-    if let Some(line) = unread {
-        return Err(format!("no entry could be read in the output: {line}"));
+    if let Some(line) = first_unread {
+        return Err(format!(
+            "no entry could be read; lines that could not be: {unread}, the first: {line}"
+        ));
     }
     if head_cut {
         return Err("the output was cut and held no whole entry".to_owned());
@@ -367,6 +383,7 @@ mod tests {
                 entries,
                 cut,
                 partial,
+                ..
             }) => (entries, cut, partial),
             other => panic!("{other:?}"),
         }
@@ -517,6 +534,47 @@ mod tests {
         let (got, cut, _) = entries(parse(&out, "", true).unwrap());
         assert_eq!(got, [entry("10:00:00.000000", &["caddy[1]: whole"])]);
         assert!(cut);
+    }
+
+    #[test]
+    fn older_entries_dropped_for_bytes_are_said() {
+        let long = "y".repeat(990);
+        let out: String = (0..300)
+            .map(|i| line(&format!("10:00:00.{i:06}"), &long))
+            .collect();
+        let (got, cut, _) = entries(parse(&out, "", false).unwrap());
+        assert!(got.len() < 300 && cut, "{}", got.len());
+    }
+
+    #[test]
+    fn a_cut_output_with_no_whole_entry_is_not_empty() {
+        assert_eq!(
+            parse("the end of one long line\n", "", true),
+            Err("the output was cut and held no whole entry".to_owned())
+        );
+    }
+
+    #[test]
+    fn lines_that_cannot_be_read_are_counted() {
+        let out = format!(
+            "    before any entry\nnoise\n{}more noise\n-- Boot 1 --\n\n",
+            line("10:00:00.000000", "x")
+        );
+        let Some(Found::Entries { unread, .. }) = parse(&out, "", false).unwrap() else {
+            panic!("entries");
+        };
+        assert_eq!(unread, 3);
+        let why = parse("noise\nmore\n", "", false).unwrap_err();
+        assert!(why.ends_with("could not be: 2, the first: noise"), "{why}");
+    }
+
+    #[test]
+    fn a_lines_number_counts_the_ones_dropped_before_it() {
+        let many: Vec<Entry> = (0..TOTAL_LINES + 3)
+            .map(|i| entry(&format!("2.{i:06}"), &["n"]))
+            .collect();
+        let got = merge(&[("m", &many, false)]);
+        assert_eq!((got[0].text.as_deref(), got[1].at), (None, 3));
     }
 
     fn shown_of(lines: &[MergedLine]) -> Vec<String> {

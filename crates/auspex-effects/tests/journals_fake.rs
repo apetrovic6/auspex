@@ -173,3 +173,38 @@ async fn a_cancelled_query_leaves_no_child() {
     assert_eq!(got, Err(Cancelled));
     assert_eq!(left, Vec::<i32>::new());
 }
+
+/// Said by the second query alone, so it is not taken for "nothing lately".
+#[tokio::test]
+async fn a_refusal_of_the_second_query_is_a_permission() {
+    let refused = "printf 'No journal files were opened due to insufficient permissions.\\n' >&2; \
+                   exit 1";
+    let Some((got, _)) = answer(NONE, refused).await else {
+        return;
+    };
+    assert_eq!(got, Ok(Found::Denied));
+}
+
+/// One limit for both queries: the second has only what the first left, and the answer still
+/// says what the first saw.
+#[tokio::test]
+async fn a_hung_second_query_says_the_window_was_empty() {
+    let Some(t) = tools(&["cat", "sleep"]) else {
+        return;
+    };
+    let dir = tempdir();
+    let hang = format!("exec @sleep@ {OUTLIVES_PATIENT}");
+    // The first query takes most of the limit: a limit of its own for the second would show.
+    let slow = format!("@sleep@ 2; {NONE}");
+    let program = ssh(&t, dir.path(), &slow, &hang);
+    let start = std::time::Instant::now();
+    let why = ask(&program, dir.path(), Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(4500), "{took:?}");
+    assert!(
+        why.starts_with("no lines in the window") && why.ends_with("timed out after 3s"),
+        "{why}"
+    );
+}

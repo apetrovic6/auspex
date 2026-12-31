@@ -1,21 +1,21 @@
 ┌ machines (18) ───────────────────────────────────────────────────────────────┐
 │┌ caddy.service 1h UTC ──────────────────────────────────────────────────────┐│
-││answered 2: cerberus, terra                                                 ││
-││no lines in 1h 1: luna                                                      ││
-││no such unit, or it never logged 10: alfrost, callisto, cypramundi, europa, ││
-││ganymede, io, mechanicus-forge-world-archive-node-01, phobos, titan, vulcan ││
-││may not read the journal 1: sol                                             ││
-││failed 2:                                                                   ││
+││answered: 3 (cerberus, mechanicus-forge-world-archive-node-01, terra)       ││
+││no lines in 1h: 1 (luna)                                                    ││
+││no line of it in this journal: 9 (alfrost, callisto, cypramundi, europa,    ││
+││ganymede, io, phobos, titan, vulcan)                                        ││
+││may not read the journal: 1 (sol)                                           ││
+││failed: 2                                                                   ││
 ││mars: ssh: connect to host 192.168.1.20 port 22: Connection timed out       ││
 ││triton: Host key verification failed.                                       ││
-││left out: deimos (not installed), genetor (a Mac)                           ││
-││terra    09:50:02 systemd[1]: Started caddy.service.                        ││
-││cerberus 09:51:40 caddy.service[2210]: level=error msg="502 Bad Gateway"    ││
-││terra    09:52:00 caddy.service[981]: ready                                 ││
-││cerberus 09:52:10 systemd[1]: caddy.service: Failed with result 'exit-code'.││
-││                                                                            ││
-││                                                                            ││
-││                                                                            ││
+││left out: 2 (deimos: not installed, genetor: a Mac)                         ││
+││terra               09:50:02 systemd[1]: Started caddy.service.             ││
+││mechanicu…e-node-01 09:51:00 caddy.service[77]: ready                       ││
+││cerberus            09:51:40 caddy.service[2210]: level=error msg="502 Bad  ││
+││                             ↪ Gateway"                                     ││
+││terra               09:52:00 caddy.service[981]: ready                      ││
+││cerberus            09:52:10 systemd[1]: caddy.service: Failed with result  ││
+││                             ↪ 'exit-code'.                                 ││
 ││                                                                            ││
 ││                                                                            ││
 ││                                                                            ││

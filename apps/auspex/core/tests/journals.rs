@@ -63,6 +63,7 @@ fn lines(time: &str, text: &str) -> Found {
         }],
         cut: false,
         partial: false,
+        unread: 0,
     }
 }
 
@@ -102,7 +103,13 @@ fn answers_merge_by_time_and_each_state_is_kept() {
     assert_eq!(state(&shell, "luna"), HostState::Waiting);
     shell.resolve(&mut luna, Ok(lines("1", "first")));
     assert_eq!(texts(&shell), ["first", "second"]);
-    assert_eq!(state(&shell, "luna"), HostState::Lines { partial: false });
+    assert_eq!(
+        state(&shell, "luna"),
+        HostState::Lines {
+            partial: false,
+            unread: 0
+        }
+    );
 
     for (answer, expected) in [
         (Ok(Found::Quiet), HostState::Quiet),
@@ -179,4 +186,43 @@ fn an_unreadable_probe_does_not_leave_a_machine_out() {
     );
     shell.send(ask());
     assert_eq!(state(&shell, "terra"), HostState::Waiting);
+}
+
+/// `r`, or the command again, while machines are still waited for: the old ssh must go, or
+/// they keep the six places.
+#[test]
+fn asking_again_cancels_the_run_before_it() {
+    for again in [Event::UnitJournalAgain, ask()] {
+        let mut shell = started();
+        shell.send(ask());
+        let ids: Vec<_> = shell.unit_journals.iter().map(|r| r.operation.id).collect();
+        shell.cancels.clear();
+        shell.send(again);
+        assert_eq!(shell.cancels, ids);
+    }
+}
+
+#[test]
+fn asking_again_keeps_the_unit_and_the_window() {
+    let mut shell = started();
+    let since = Since::parse("2h").unwrap();
+    shell.send(Event::UnitJournal {
+        unit: unit_of_word("a.timer").unwrap(),
+        since,
+    });
+    shell.unit_journals.clear();
+    shell.send(Event::UnitJournalAgain);
+    let op = &shell.unit_journals[0].operation;
+    assert_eq!((op.unit.as_str(), op.since), ("a.timer", since));
+    assert_eq!(view(&shell).since, since);
+}
+
+/// The list's filter is what is shown, not what there is.
+#[test]
+fn a_filter_on_the_list_changes_nothing_here() {
+    let mut shell = started();
+    shell.send(Event::Filter(vec!["tag=nothing-has-this".to_owned()]));
+    shell.send(ask());
+    assert_eq!(shell.unit_journals.len(), 2);
+    assert_eq!(view(&shell).hosts.len(), 5);
 }

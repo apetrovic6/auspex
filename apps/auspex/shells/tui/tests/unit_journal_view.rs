@@ -6,14 +6,15 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use auspex_core::{HostState, UnitJournalView};
-use auspex_tui::keymap::Keymap;
+use auspex_tui::keymap::{Key, Keymap};
 use auspex_tui::shell::Shell;
 use auspex_tui::ui::Ui;
-use common::{expect_file, render, settled_demo, type_keys};
+use common::{elapse, expect_file, press, render, settled_demo, type_keys};
 
 /// The demo answers each query 200 ms after it starts.
 async fn pass(millis: u64) {
@@ -114,4 +115,42 @@ async fn refused_words_ask_nothing() {
         assert_eq!(shell.view().unit_journal, None, "{command}");
         assert!(ui.input.message.is_some(), "{command}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_r_does_not_start_over_and_over() {
+    let (shell, mut ui, km) = opened(":journal caddy\n").await;
+    pass(250).await;
+    for _ in 0..20 {
+        type_keys(&shell, &mut ui, &km, "r");
+        elapse(Duration::from_millis(50));
+    }
+    // Still the first asking: ten are answered and none was started again.
+    assert_eq!(view(&shell).asked, 1);
+    assert_eq!(waiting(&shell), 10);
+    assert!(ui.input.message.is_some());
+    elapse(Duration::from_secs(2));
+    type_keys(&shell, &mut ui, &km, "r");
+    assert_eq!(view(&shell).asked, 2);
+    // With every answer in there is nothing to restart, however soon.
+    pass(700).await;
+    type_keys(&shell, &mut ui, &km, "r");
+    assert_eq!(view(&shell).asked, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ctrl_c_quits_from_the_view() {
+    let (shell, mut ui, km) = opened(":journal caddy\n").await;
+    press(&shell, &mut ui, &km, Key::ctrl('c'));
+    assert!(shell.view().quit);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_x_the_operator_bound_is_theirs() {
+    let shell = settled_demo().await;
+    let mut ui = Ui::default();
+    let overrides = BTreeMap::from([("down".to_owned(), vec!["x".to_owned()])]);
+    let km = Keymap::with_overrides(&overrides, &mut Vec::new()).unwrap();
+    type_keys(&shell, &mut ui, &km, ":journal caddy\nx");
+    assert_eq!(waiting(&shell), 16);
 }

@@ -154,6 +154,7 @@ pub(super) fn answered(
             entries,
             cut,
             partial,
+            unread,
         }) => {
             open.entries[host] = (entries, cut);
             let slices: Vec<(&str, &[Entry], bool)> = open
@@ -164,7 +165,7 @@ pub(super) fn answered(
                 .map(|(h, (entries, cut))| (h.machine.as_str(), entries.as_slice(), *cut))
                 .collect();
             open.view.lines = Arc::new(merge(&slices));
-            HostState::Lines { partial }
+            HostState::Lines { partial, unread }
         }
         Ok(Found::Quiet) => HostState::Quiet,
         Ok(Found::Lacks) => HostState::Lacks,

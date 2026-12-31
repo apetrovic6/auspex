@@ -1081,23 +1081,34 @@ machine gave it, and a clock that is off puts its lines in the wrong place among
 Lines of the same time are ordered by machine name, and one machine's stay as its journal had
 them.
 
-Above the stream is a line for each state: waiting, answered, no lines in that time, no such
-unit or it never logged (the journal holds no line of it at all; `journalctl` cannot tell the
-two apart), may not read the journal, not waited for, partial (the login does not see every
-message), and failed, with each machine's reason. A Mac, and a machine the probe saw with no
-installed system, are not asked and are listed as left out.
+Above the stream is a line for each state, with how many machines are in it and which: waiting,
+answered, no lines in that time, no line of it in this journal, may not read the journal, not
+waited for, failed (with each machine's reason) and left out. Every machine is in exactly one, so
+the numbers add up to the fleet. A Mac, and a machine the probe saw with no installed system, are
+not asked and are left out. A filter or grouping on the list changes nothing here: every NixOS
+machine is asked. Under the states are remarks on machines that answered: a login that does not
+see every message (partial), and lines that could not be read.
+
+**No line of it in this journal** says only what the journal holds now. The unit may not be on
+that machine, may never have logged, or may have logged into a journal that has since been
+rotated, vacuumed or lost at a reboot (a volatile journal). `journalctl` cannot tell these apart.
 
 The query is `J`'s `journalctl` over the same ssh with the same rights (no sudo), with `--utc`,
 `--output=short-iso-precise` and `--since`. Where that prints nothing, it is run once more for
-the newest line of all. At most six ssh run at a time, each machine has 60 seconds once it has
-its turn, and the newest 500 lines and 256 KiB of each are kept, 2000 lines and 1 MiB in all. A
+the newest line of all. At most six ssh run at a time, each machine has 60 seconds for both once it
+has its turn, and the newest 500 lines and 256 KiB of each are kept, 2000 lines and 1 MiB in all. A
 line says where a machine's older lines were left out. Nothing is written to a log or to
 `--json`.
 
 The keys are `J`'s where they mean the same (`j`/`k`, `ctrl-d`/`ctrl-u`, `gg`/`G`, `q`/Esc).
-`r` asks every machine again, `x` stops waiting for those that have not answered. At the newest
-line the view follows lines as they come in; once you scroll, the line at the top stays put.
-Closing ends every ssh.
+`r` asks every machine again (not within two seconds of the last asking while some have not
+answered), `x` stops waiting for those. At the newest line the view follows lines as they come
+in; once you scroll, the line at the top stays put. If the limit on the whole stream drops that
+line, the nearest one in time is shown and the frame says so. Closing ends every ssh.
+
+A systemd much older than the current one may answer `--since` with `--lines` with the *oldest*
+lines of the window rather than the newest (checked on systemd 262 only). On such a machine the
+view shows the start of the window, and the mark for left-out lines is at the wrong end.
 
 ## A machine's history: `H`
 

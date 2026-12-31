@@ -363,6 +363,8 @@ pub enum HostState {
     Lines {
         /// This login does not see every message there.
         partial: bool,
+        /// Lines of the output that could not be read.
+        unread: usize,
     },
     /// No line within the window.
     Quiet,

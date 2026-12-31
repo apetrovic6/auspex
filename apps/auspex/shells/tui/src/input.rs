@@ -140,6 +140,8 @@ pub struct Screen {
     pub journal: Option<ReadFrom>,
     /// The core's `:journal` view is open.
     pub unit_journal: bool,
+    /// How long ago that view last asked, while some machine has not answered.
+    pub unit_asking_for: Option<Duration>,
     /// The core's history view is open.
     pub history: bool,
     /// The core's vars tab is open.
@@ -178,6 +180,8 @@ impl Screen {
             help_open: view.help_open,
             journal: view.journal.as_ref().map(crate::journal::read_from),
             unit_journal: view.unit_journal.is_some(),
+            // Set by the one that knows when it asked ([`crate::ui::Ui::key`]).
+            unit_asking_for: None,
             history: view.history.is_some(),
             vars: view.vars.is_some(),
             inspector: view.inspector.is_some(),
@@ -421,7 +425,7 @@ impl Input {
             return self.journal_action(action, n, half, from == ReadFrom::Top);
         }
         if screen.unit_journal {
-            return self.unit_journal_action(action, n, half);
+            return self.unit_journal_action(action, n, half, screen);
         }
         if screen.history {
             return self.history_action(action, n, half, screen, keymap);
@@ -637,12 +641,25 @@ impl Input {
 
     /// What an action does while `:journal`'s view is open: scroll it, ask again, or close it.
     /// Nothing else reaches what it covers.
-    fn unit_journal_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
+    fn unit_journal_action(
+        &mut self,
+        action: Action,
+        n: usize,
+        half: usize,
+        screen: Screen,
+    ) -> Vec<Event> {
         let rows = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
         let step = rows(n.saturating_mul(half / 2).max(1));
         let scroll = &mut self.unit_journal;
         let by = match action {
             Action::Quit => return vec![Event::UnitJournalClose],
+            // The guard of the list's refresh: a held key would otherwise start and kill six
+            // ssh per repeat, each perhaps asking the agent again.
+            Action::Refresh if screen.unit_asking_for.is_some_and(|d| d < MIN_RESTART) => {
+                self.message =
+                    Some("still asking; press again in a moment to start over".to_owned());
+                return Vec::new();
+            }
             Action::Refresh => return vec![Event::UnitJournalAgain],
             Action::Up => -rows(n),
             Action::Down => rows(n),

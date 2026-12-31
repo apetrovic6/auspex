@@ -79,6 +79,8 @@ pub struct Ui {
     /// The preview the last frame drew (its machine and system), and when a frame first did. It
     /// opens by itself, so it takes no key before [`QUESTION_DWELL`] has passed.
     pub preview_seen: Option<(String, Instant)>,
+    /// Which asking of `:journal` was last seen, and when first.
+    pub unit_asked: Option<(u64, Instant)>,
 }
 
 /// How long a question must have been on screen, whole, before a key may answer it.
@@ -113,7 +115,14 @@ impl Ui {
             .as_ref()
             .map(|s| s.query.clone())
             .unwrap_or_default();
-        let screen = Screen::from_view(view, self.page.max(1), since_refresh);
+        let mut screen = Screen::from_view(view, self.page.max(1), since_refresh);
+        screen.unit_asking_for = view.unit_journal.as_ref().and_then(|j| {
+            let asked = self.seen_asking(j.asked, now);
+            j.hosts
+                .iter()
+                .any(|h| h.state == HostState::Waiting)
+                .then(|| now.saturating_duration_since(asked))
+        });
         self.input.under_cursor = view
             .selected
             .and_then(|i| view.report.machines.get(i))
@@ -122,6 +131,17 @@ impl Ui {
             self.input.inspector.follow(inspector);
         }
         self.input.key(key, screen, keymap, &query)
+    }
+
+    /// When the asking `number` of `:journal` was first seen, by a frame or a key.
+    const fn seen_asking(&mut self, number: u64, now: Instant) -> Instant {
+        match self.unit_asked {
+            Some((seen, since)) if seen == number => since,
+            _ => {
+                self.unit_asked = Some((number, now));
+                now
+            }
+        }
     }
 
     /// Handles pasted text (bracketed paste, so it is not typed): never an answer to a
@@ -307,6 +327,7 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
         draw_journal(frame, main, journal, ui, ctx);
     }
     if let Some(journal) = &view.unit_journal {
+        ui.seen_asking(journal.asked, ctx.now);
         draw_unit_journal(frame, main, journal, ui, ctx);
     }
     if let Some(history) = &view.history {
@@ -2133,15 +2154,23 @@ fn draw_unit_journal(
     } else {
         ""
     };
+    let wide = rect.width >= 80;
+    // Ahead of the title, so that it is the title that gives way when space runs out.
+    let lost = match (window.lost, wide) {
+        (false, _) => "",
+        (true, true) => " [the line at the top was dropped: nearest shown]",
+        (true, false) => " [line dropped]",
+    };
+    let room = usize::from(rect.width.saturating_sub(4)).saturating_sub(lost.len());
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(Span::styled(
-            cut(
-                &format!(" {} ", unit_journal::title(journal, rect.width >= 80)),
-                usize::from(rect.width.saturating_sub(4)),
+        .title(Line::from(vec![
+            Span::styled(lost, theme.style(Role::Warning)),
+            Span::styled(
+                cut(&format!(" {} ", unit_journal::title(journal, wide)), room),
+                theme.style(Role::Title),
             ),
-            theme.style(Role::Title),
-        ))
+        ]))
         .title_bottom(Span::styled(
             format!("{position}{again}{stop}{close} close "),
             theme.style(Role::Dim),

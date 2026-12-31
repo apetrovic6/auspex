@@ -903,25 +903,17 @@ impl Shell {
         .await
     }
 
-    /// `Effect::UnitJournal`'s answer, once it has its turn. The request's timeout bounds the
-    /// whole of it, both queries and ssh's approval.
+    /// `Effect::UnitJournal`'s answer, once it has its turn. The adapter bounds the whole of
+    /// it by the request's timeout, both queries and ssh's approval: only it knows what the
+    /// first query saw when the second runs out.
     async fn unit_journal_answer(
         self: &Arc<Self>,
         op: &UnitJournalRequest,
         token: &CancellationToken,
     ) -> Result<UnitJournalAnswer, Cancelled> {
-        let timeout = Duration::from_secs(op.timeout_seconds);
-        within(token, timeout, "journal query", |token| {
-            let shell = Arc::clone(self);
-            let op = op.clone();
-            async move {
-                shell
-                    .backend
-                    .unit_journal(&op, &token, &|waiting| shell.approval(waiting))
-                    .await
-            }
-        })
-        .await
+        self.backend
+            .unit_journal(op, token, &|waiting| self.approval(waiting))
+            .await
     }
 
     /// `Effect::Timeline`'s answer: the demo's script, or this computer's log. A log that
@@ -2955,6 +2947,32 @@ mod tests {
             timeout_seconds: 1,
         };
         (shell, op)
+    }
+
+    /// As below, for one machine of `:journal`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unit_journal_query_stuck_at_approval_ends_at_its_own_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, op) = journal_over(
+            dir.path(),
+            r#"for a; do case "$a" in -O) exit 255;; true) exec sleep 30;; esac; done"#,
+        );
+        let op = UnitJournalRequest {
+            id: op.id,
+            machine: op.machine,
+            target: op.target,
+            unit: op.unit,
+            since: auspex_domain::journals::Since::DEFAULT,
+            timeout_seconds: op.timeout_seconds,
+        };
+        let got = tokio::time::timeout(
+            Duration::from_secs(20),
+            shell.unit_journal_answer(&op, &CancellationToken::new()),
+        )
+        .await
+        .expect("not bounded by the request's timeout");
+        assert_eq!(got, Ok(Err("journal query timed out after 1s".to_owned())));
     }
 
     /// The request's timeout bounds the whole call, the wait for ssh's approval included, which

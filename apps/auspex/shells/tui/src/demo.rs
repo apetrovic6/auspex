@@ -883,6 +883,7 @@ impl Demo {
             entries,
             cut: false,
             partial: false,
+            unread: 0,
         };
         Ok(match op.machine.as_str() {
             "cerberus" => Ok(lines(vec![
@@ -900,6 +901,10 @@ impl Demo {
                 entry("09:52:00", &format!("{unit}[981]: ready")),
             ])),
             "luna" => Ok(Found::Quiet),
+            "mechanicus-forge-world-archive-node-01" => Ok(lines(vec![entry(
+                "09:51:00",
+                &format!("{unit}[77]: ready"),
+            )])),
             "sol" => Ok(Found::Denied),
             "mars" => {
                 Err("ssh: connect to host 192.168.1.20 port 22: Connection timed out".to_owned())
