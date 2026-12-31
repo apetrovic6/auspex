@@ -335,7 +335,24 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
         warnings,
         typed,
         lines: match confirm {
-            Confirm::UpdateAll(planned) => planned.lines(),
+            Confirm::UpdateAll(planned) => {
+                let mut lines = planned.lines();
+                if !model.view.filter.is_empty() {
+                    let hidden = planned
+                        .names()
+                        .filter(|n| super::listing::hides(model, n))
+                        .count();
+                    lines.insert(
+                        0,
+                        format!(
+                            "a filter is on: U updates all machines, {hidden} hidden by it {} \
+                             in this plan",
+                            if hidden == 1 { "is" } else { "are" }
+                        ),
+                    );
+                }
+                lines
+            }
             Confirm::Preview { machine, .. } => super::preview::explanation(model, machine),
             Confirm::Rollback { plan, review, .. } if review.refusals.is_empty() => {
                 plan.lines.clone()

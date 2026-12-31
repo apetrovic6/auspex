@@ -1,0 +1,30 @@
+┌ machines (18) ───────────────────────────────────────────────────────────────┐
+│k8s-master                                                                    │
+│ ✗⚠   mars                            unreachable                             │
+│k8s-server                                                                    │
+│ ↑◆   luna                            update pending                          │
+│ ↑◆   sol                             update pending                          │
+│other                                                                         │
+│›✓    alfrost                         in sync                                 │
+│ ✓    callisto                        in sync                                 │
+│ ✓⚠   cerberus                        in sync                                 │
+│ ↑    cypramundi                      update pending                          │
+│ ?    deimos                          not installed                           │
+│ ✓    europa                          in sync                                 │
+│ ✓⟳   ganymede                        in sync                                 │
+│ ✓    genetor                         in sync                                 │
+│ ✓    io                              in sync                                 │
+│ ✓    mechanicus-forge-world-archive… in sync                                 │
+│ ✓    phobos                          in sync                                 │
+│ ✓⚠   terra                           in sync                                 │
+│ ✓    titan                           in sync                                 │
+│ ✗    triton                          unreachable                             │
+│ !    vulcan                          eval error                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+log: eval results stored in the cache: cypramundi, deimos, luna
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

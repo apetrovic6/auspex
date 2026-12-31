@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use auspex_domain::history::{Generations, Timeline};
 use auspex_domain::journal::Journal;
+use auspex_domain::listing::ListRow;
 use auspex_domain::report::FleetReport;
 use auspex_domain::vars::VarsReport;
 
@@ -53,8 +54,11 @@ pub struct ViewModel {
     /// reasons a preview is `not_cached`: the cache does not have the pending closure, or there
     /// is no cache to ask.
     pub binary_cache: bool,
-    /// The selected row, or `None` when there are no rows.
+    /// The selected row, or `None` when there are no rows or the filter shows none. It is
+    /// always a machine [`ViewModel::list`] shows.
     pub selected: Option<usize>,
+    /// What the list shows of [`FleetReport::machines`], and in what order. Display only.
+    pub list: ListView,
     /// The search, when a query is set.
     pub search: Option<SearchView>,
     /// Whether the help overlay is open.
@@ -91,6 +95,17 @@ pub struct ViewModel {
     pub notice: Option<String>,
     /// Which machines are frozen, and from where.
     pub freeze: FreezeView,
+}
+
+/// The machine list as `:filter` and `:group` arrange it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListView {
+    /// The lines, in order: headings and indices into [`FleetReport::machines`].
+    pub rows: Vec<ListRow>,
+    /// The tags every shown machine has; empty when no filter is on.
+    pub filter: Vec<String>,
+    /// Hidden machines with failed units, alerts or no answer.
+    pub hidden_trouble: usize,
 }
 
 /// The history view of the selected machine.
@@ -649,6 +664,12 @@ pub(crate) struct ViewState {
     /// The selected machine's name. Kept while the list is being re-read, so it can be found
     /// again when the new list arrives.
     pub selected: Option<String>,
+    /// The machine the cursor was on when the filter hid every one.
+    pub anchor: Option<String>,
+    /// The filter's tags (`:filter`). Not kept after quitting.
+    pub filter: Vec<String>,
+    /// The grouping's tags (`:group`). Not kept after quitting.
+    pub group: Vec<String>,
     pub query: String,
     pub help_open: bool,
     pub quit: bool,

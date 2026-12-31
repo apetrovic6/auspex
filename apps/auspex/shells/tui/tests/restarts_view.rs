@@ -89,6 +89,7 @@ const fn screen(confirm: Option<ConfirmKind>) -> Screen {
         matches: 0,
         listing_for: None,
         rows: 18,
+        nothing_shown: false,
         act: true,
         confirm,
     }

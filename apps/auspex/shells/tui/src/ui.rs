@@ -20,6 +20,7 @@ use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
 use auspex_domain::files;
 use auspex_domain::fleet::{Lint, TargetSource};
+use auspex_domain::listing::ListRow;
 use auspex_domain::observe::{HealthSource, StorePath};
 use auspex_domain::report::MachineReport;
 use auspex_domain::restarts::LineKind;
@@ -112,6 +113,10 @@ impl Ui {
             .map(|s| s.query.clone())
             .unwrap_or_default();
         let screen = Screen::from_view(view, self.page.max(1), since_refresh);
+        self.input.under_cursor = view
+            .selected
+            .and_then(|i| view.report.machines.get(i))
+            .map(|m| m.name.clone());
         if let Some(inspector) = &view.inspector {
             self.input.inspector.follow(inspector);
         }
@@ -345,7 +350,20 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
 /// The offers to roll back, above the prompt row: the first one, and how many more there are.
 /// Wrapped, so its key is never cut off, and at most a third of a small pane.
 fn offer_lines(view: &ViewModel, area: Rect, ctx: &Context<'_>) -> Vec<Line<'static>> {
-    let Some(first) = view.offers.first() else {
+    // One of a shown machine first: the keys act on no other.
+    let hidden = |machine: &str| {
+        !view.list.filter.is_empty()
+            && !view.list.rows.iter().any(|r| {
+                matches!(r, ListRow::Machine(i)
+                    if view.report.machines.get(*i).is_some_and(|m| m.name == machine))
+            })
+    };
+    let Some(first) = view
+        .offers
+        .iter()
+        .find(|o| !hidden(&o.machine))
+        .or_else(|| view.offers.first())
+    else {
         return Vec::new();
     };
     let key = |action| {
@@ -355,7 +373,14 @@ fn offer_lines(view: &ViewModel, area: Rect, ctx: &Context<'_>) -> Vec<Line<'sta
             .next()
             .unwrap_or_else(|| "unbound".to_owned())
     };
-    let mut text = crate::history::offer(first, &key(Action::Rollback), &key(Action::History));
+    let mut text = if hidden(&first.machine) {
+        format!(
+            "{}: trouble after its update (hidden by the filter)",
+            first.machine
+        )
+    } else {
+        crate::history::offer(first, &key(Action::Rollback), &key(Action::History))
+    };
     if view.offers.len() > 1 {
         let _ = write!(text, " (+{} more)", view.offers.len() - 1);
     }
@@ -366,9 +391,43 @@ fn offer_lines(view: &ViewModel, area: Rect, ctx: &Context<'_>) -> Vec<Line<'sta
         .collect()
 }
 
+/// The list's title in `cells`. With a filter on it says so, and how many are shown and how
+/// many hidden ones are in trouble; only the tags are cut when there is no room.
+fn list_title(view: &ViewModel, cells: usize) -> String {
+    let total = view.report.machines.len();
+    let list = &view.list;
+    if list.filter.is_empty() {
+        return format!(" machines ({total}) ");
+    }
+    let shown = list
+        .rows
+        .iter()
+        .filter(|r| matches!(r, ListRow::Machine(_)))
+        .count();
+    let head = format!(" machines ({shown} of {total}, ");
+    let tail = match list.hidden_trouble {
+        0 => ") ".to_owned(),
+        n => format!("; ⚠{n} hidden) "),
+    };
+    let tags = list
+        .filter
+        .iter()
+        .map(|t| format!("tag={t}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Short of room, `of` is a slash before any tag is cut.
+    let head = if head.width() + tags.width() + tail.width() > cells {
+        format!(" machines ({shown}/{total}, ")
+    } else {
+        head
+    };
+    let room = cells.saturating_sub(head.width() + tail.width()).max(1);
+    format!("{head}{}{tail}", cut(&tags, room))
+}
+
 fn draw_list(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, theme: &Theme) {
     let machines = &view.report.machines;
-    let title = format!(" machines ({}) ", machines.len());
+    let title = list_title(view, usize::from(area.width.saturating_sub(2)));
     let block = Block::bordered()
         .title(Span::styled(title, theme.style(Role::Title)))
         .border_style(theme.style(Role::Dim));
@@ -377,6 +436,21 @@ fn draw_list(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, theme
 
     let height = usize::from(inner.height);
     ui.page = height;
+    if !machines.is_empty() && view.list.rows.is_empty() {
+        let tags: Vec<String> = view
+            .list
+            .filter
+            .iter()
+            .map(|t| format!("tag={t}"))
+            .collect();
+        let why = format!("no machine has {} (:filter clears)", tags.join(" and "));
+        let lines: Vec<Line> = wrap(&why, usize::from(inner.width).max(1))
+            .into_iter()
+            .map(|l| Line::from(Span::styled(l, theme.style(Role::Dim))))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
     if machines.is_empty() {
         let what = match view.refresh.phase {
             Phase::NotStarted => "starting…",
@@ -389,13 +463,25 @@ fn draw_list(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, theme
         );
         return;
     }
-    let selected = view.selected.unwrap_or(0);
-    if selected < ui.offset {
-        ui.offset = selected;
-    } else if height > 0 && selected >= ui.offset + height {
-        ui.offset = selected + 1 - height;
+    // Scrolling counts lines, headings included; the cursor counts machines only.
+    let rows = &view.list.rows;
+    let selected = view.selected;
+    let at = rows
+        .iter()
+        .position(|r| matches!(r, ListRow::Machine(i) if Some(*i) == selected))
+        .unwrap_or(0);
+    // The heading right above the cursor comes into view with it.
+    let top = if at > 0 && height > 1 && matches!(rows.get(at - 1), Some(ListRow::Heading(_))) {
+        at - 1
+    } else {
+        at
+    };
+    if top < ui.offset {
+        ui.offset = top;
+    } else if height > 0 && at >= ui.offset + height {
+        ui.offset = at + 1 - height;
     }
-    ui.offset = ui.offset.min(machines.len().saturating_sub(height.max(1)));
+    ui.offset = ui.offset.min(rows.len().saturating_sub(height.max(1)));
 
     let width = usize::from(inner.width);
     let longest = machines.iter().map(|m| m.name.width()).max().unwrap_or(0);
@@ -407,14 +493,23 @@ fn draw_list(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, theme
         .as_ref()
         .map_or(&[][..], |s| s.matches.as_slice());
 
-    let lines: Vec<Line> = machines
+    let lines: Vec<Line> = rows
         .iter()
-        .enumerate()
         .skip(ui.offset)
         .take(height)
-        .map(|(i, m)| {
+        .filter_map(|row| {
+            let i = match row {
+                ListRow::Heading(title) => {
+                    return Some(Line::from(Span::styled(
+                        cut(title, width),
+                        theme.style(Role::Title),
+                    )));
+                }
+                ListRow::Machine(i) => *i,
+            };
+            let m = machines.get(i)?;
             // A marker as well as the highlight, so the selection reads without colour.
-            let mut spans = vec![Span::raw(if i == selected { "›" } else { " " })];
+            let mut spans = vec![Span::raw(if Some(i) == selected { "›" } else { " " })];
             spans.extend(badge_spans(m, ui.frame, theme));
             spans.push(Span::raw(" "));
             let name_style = if matches.contains(&i) {
@@ -430,11 +525,11 @@ fn draw_list(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &mut Ui, theme
                 theme.style(Role::Dim),
             ));
             let line = Line::from(spans);
-            if i == selected {
+            Some(if Some(i) == selected {
                 line.style(theme.style(Role::Selected))
             } else {
                 line
-            }
+            })
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
@@ -876,10 +971,14 @@ fn draw_prompt_row(frame: &mut Frame, area: Rect, view: &ViewModel, ui: &Ui, ctx
     let line = match &ui.input.prompt {
         Some(Prompt::Search { input, .. }) => {
             let found = view.search.as_ref().map_or(0, |s| s.matches.len());
-            let text = format!(
-                "/{input}▏  {found} {}",
-                if found == 1 { "match" } else { "matches" }
-            );
+            let text = if input.trim_start().starts_with("tag=") {
+                format!("/{input}▏  Enter filters")
+            } else {
+                format!(
+                    "/{input}▏  {found} {}",
+                    if found == 1 { "match" } else { "matches" }
+                )
+            };
             Line::from(Span::styled(cut(&text, width), theme.style(Role::Text)))
         }
         Some(Prompt::Command { input }) => Line::from(Span::styled(

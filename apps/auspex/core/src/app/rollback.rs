@@ -291,7 +291,7 @@ pub(super) fn forget_all(model: &mut Model) -> Vec<Command<Effect, Event>> {
 }
 
 /// The machine whose offer the keys act on: the selected one's, else the first with a line on
-/// screen.
+/// screen. Never one the filter hides.
 fn shown(model: &Model) -> Option<String> {
     let names = model.names();
     let selected = model
@@ -302,7 +302,10 @@ fn shown(model: &Model) -> Option<String> {
     selected
         .iter()
         .chain(model.offers.keys())
-        .find(|name| model.offers.get(*name).is_some_and(|o| o.trouble.is_some()))
+        .find(|name| {
+            !super::listing::hides(model, name)
+                && model.offers.get(*name).is_some_and(|o| o.trouble.is_some())
+        })
         .cloned()
 }
 

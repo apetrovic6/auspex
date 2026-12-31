@@ -12,6 +12,7 @@
 use std::time::Duration;
 
 use auspex_core::{ConfirmKind, Event, InspectEvent, Mode, Phase, ViewModel};
+use auspex_domain::listing::ListRow;
 use auspex_domain::text::sanitize_line;
 use crossterm::event::KeyCode;
 
@@ -37,6 +38,9 @@ pub enum Prompt {
         input: String,
         /// The query before the prompt opened, restored on Esc.
         previous: String,
+        /// The machine under the cursor before the prompt opened, restored when what was
+        /// typed turns out to be a filter.
+        origin: Option<String>,
     },
     /// `:`.
     Command {
@@ -113,6 +117,8 @@ pub struct Input {
     pub history_follow: bool,
     /// The Log tab's own state: which text, and where it is scrolled to.
     pub log: LogTab,
+    /// The machine under the cursor, as [`crate::ui::Ui::key`] last saw it.
+    pub under_cursor: Option<String>,
     /// A one-line message for the prompt row (an unknown command), until the next key.
     pub message: Option<String>,
 }
@@ -150,6 +156,8 @@ pub struct Screen {
     pub listing_for: Option<Duration>,
     /// How many rows the list has: no count needs to move further than that.
     pub rows: usize,
+    /// The filter shows no machine: keys of one machine do nothing.
+    pub nothing_shown: bool,
     /// Act mode is on.
     pub act: bool,
     /// A question is open, and which: every key answers it.
@@ -169,15 +177,26 @@ impl Screen {
             inspector: view.inspector.is_some(),
             panel: view.inspector.as_ref().is_some_and(|i| i.panel.is_some()),
             preview: view.preview.is_some(),
-            offer: !view.offers.is_empty(),
+            offer: view.offers.iter().any(|o| {
+                view.list.filter.is_empty()
+                    || view.list.rows.iter().any(|r| {
+                        matches!(r, ListRow::Machine(i)
+                            if view.report.machines.get(*i).is_some_and(|m| m.name == o.machine))
+                    })
+            }),
             page,
             matches: view.search.as_ref().map_or(0, |s| s.matches.len()),
             listing_for: (view.refresh.phase == Phase::ListingMachines).then_some(since_refresh),
             rows: view.report.machines.len(),
+            nothing_shown: !view.list.filter.is_empty() && view.list.rows.is_empty(),
             act: view.mode == Mode::Act,
             confirm: view.confirm.as_ref().map(|c| c.kind),
         }
     }
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_owned).collect()
 }
 
 /// A key in a typed confirmation: Esc and Ctrl-C cancel, Enter submits, Backspace deletes, a
@@ -431,6 +450,7 @@ impl Input {
                 self.prompt = Some(Prompt::Search {
                     input: String::new(),
                     previous: current_query.to_owned(),
+                    origin: self.under_cursor.clone(),
                 });
                 Vec::new()
             }
@@ -450,6 +470,8 @@ impl Input {
                 self.log_open = !self.log_open;
                 Vec::new()
             }
+            // Every other key of one machine is refused by the core, which has none selected.
+            Action::Diff if screen.nothing_shown => Vec::new(),
             Action::Diff => {
                 self.diff_open = true;
                 self.diff_scroll = 0;
@@ -868,17 +890,29 @@ impl Input {
             Prompt::Search {
                 mut input,
                 previous,
+                origin,
             } => {
                 if cancel {
                     return vec![Event::Search(previous)];
                 }
                 match key.code {
+                    // `tag=…` is a filter, not a name: the search and the cursor go back.
+                    KeyCode::Enter if input.trim_start().starts_with("tag=") => {
+                        let mut events = vec![Event::Search(previous)];
+                        events.extend(origin.map(Event::Select));
+                        events.push(Event::Filter(words(&input)));
+                        events
+                    }
                     KeyCode::Enter => Vec::new(),
                     KeyCode::Backspace if input.is_empty() => vec![Event::Search(previous)],
                     KeyCode::Backspace => {
                         input.pop();
                         let query = input.clone();
-                        self.prompt = Some(Prompt::Search { input, previous });
+                        self.prompt = Some(Prompt::Search {
+                            input,
+                            previous,
+                            origin,
+                        });
                         vec![Event::Search(query)]
                     }
                     _ => {
@@ -886,7 +920,11 @@ impl Input {
                             input.push(c);
                         }
                         let query = input.clone();
-                        self.prompt = Some(Prompt::Search { input, previous });
+                        self.prompt = Some(Prompt::Search {
+                            input,
+                            previous,
+                            origin,
+                        });
                         vec![Event::Search(query)]
                     }
                 }
@@ -915,18 +953,25 @@ impl Input {
         }
     }
 
-    /// `:q` and `:refresh`; the plan's other commands are later steps.
+    /// `:q`, `:refresh`, `:filter` and `:group`; the plan's other commands are later steps.
     fn command(&mut self, command: &str, screen: Screen) -> Vec<Event> {
         match command {
             "" => Vec::new(),
             "q" | "quit" => vec![Event::Quit],
             "refresh" => self.refresh(screen),
             other => {
-                self.message = Some(format!(
-                    "not a command in observe mode: :{} (try :q or :refresh)",
-                    sanitize_line(other)
-                ));
-                Vec::new()
+                let mut words = words(other).into_iter();
+                match words.next().as_deref() {
+                    Some("filter") => vec![Event::Filter(words.collect())],
+                    Some("group") => vec![Event::Group(words.collect())],
+                    _ => {
+                        self.message = Some(format!(
+                            "not a command in observe mode: :{} (try :q or :refresh)",
+                            sanitize_line(other)
+                        ));
+                        Vec::new()
+                    }
+                }
             }
         }
     }

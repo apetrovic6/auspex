@@ -64,6 +64,7 @@ mod freeze;
 mod history;
 mod inspect;
 mod journal;
+mod listing;
 mod notify;
 mod preview;
 mod roll;
@@ -444,6 +445,14 @@ pub enum Event {
     HalfPageDown(usize),
     /// Up half of a page of `n` rows (`Ctrl-u`), at least one row.
     HalfPageUp(usize),
+    /// `:filter` and `/tag=…`: show only the machines with every one of these `tag=<name>`
+    /// words; none clears the filter. An unknown tag is refused and nothing changes.
+    Filter(Vec<String>),
+    /// `:group`: list the machines under these tags, in this order; none ends it.
+    Group(Vec<String>),
+    /// Put the cursor on this machine, if it is shown (`/tag=…` gives back the cursor its
+    /// typing moved).
+    Select(String),
     /// Set the search query (`/`), and jump to the first match at or after the selection.
     /// An empty query clears the search.
     Search(String),
@@ -1149,6 +1158,7 @@ impl App for Auspex {
             Inventory::Pending => Phase::ListingMachines,
             Inventory::Loaded | Inventory::Failed => Phase::Scanning,
         };
+        let list = listing::view(model, &report.machines);
         ViewModel {
             refresh: RefreshView {
                 generation: model.generation,
@@ -1173,9 +1183,10 @@ impl App for Auspex {
             alerts_unmatched: model.alerts.as_ref().map_or(0, |a| a.unmatched),
             binary_cache: model.config.as_ref().is_some_and(|c| c.binary_cache),
             selected: model.view.index(&names),
+            list,
             search: (!model.view.query.is_empty()).then(|| SearchView {
                 query: model.view.query.clone(),
-                matches: model.view.matches(&names),
+                matches: listing::matches(model, &names),
             }),
             help_open: model.view.help_open,
             journal: journal::view(model),
@@ -1517,8 +1528,7 @@ fn inventory_answered(model: &mut Model, answer: InventoryAnswer) -> Command<Eff
             }
         })
         .collect();
-    let names: Vec<&str> = model.rows.iter().map(|r| r.machine.name.as_str()).collect();
-    model.view.reanchor(&names);
+    listing::settle(model);
 
     let mut commands = ask_probes(model);
     commands.extend(ask_evaluation(model, &config.flake));
@@ -2364,7 +2374,8 @@ fn deadline(model: &mut Model, generation: Generation) -> Command<Effect, Event>
 
 fn view_update(model: &mut Model, event: Event) {
     model.view.notice = None;
-    let names: Vec<String> = model.rows.iter().map(|r| r.machine.name.clone()).collect();
+    // Moves and searches see only the machines that are shown, in the order they are listed.
+    let names = listing::shown_names(model);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let v = &mut model.view;
     let rows = |n: usize| isize::try_from(n).unwrap_or(isize::MAX);
@@ -2375,6 +2386,13 @@ fn view_update(model: &mut Model, event: Event) {
         Event::MoveBottom => v.bottom(&names),
         Event::HalfPageDown(page) => v.move_by(&names, rows((page / 2).max(1))),
         Event::HalfPageUp(page) => v.move_by(&names, -rows((page / 2).max(1))),
+        Event::Filter(words) => listing::set_filter(model, &words),
+        Event::Group(words) => listing::set_group(model, words),
+        Event::Select(name) => {
+            if names.contains(&name.as_str()) {
+                v.selected = Some(name);
+            }
+        }
         Event::Search(query) => v.search(&names, query),
         Event::SearchNext => v.next_match(&names),
         Event::SearchPrevious => v.previous_match(&names),

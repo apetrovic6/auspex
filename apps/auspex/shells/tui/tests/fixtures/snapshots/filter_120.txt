@@ -1,0 +1,30 @@
+┌ machines (4 of 18, tag=k8s; ⚠2 hidden) ────────────┐┌ luna ──────────────────────────────────────────────────────────┐
+│›↑◆   luna                 update pending           ││badges    ↑ update pending  ◆ cached                            │
+│ ✗⚠   mars                 unreachable              ││status    update pending                                        │
+│ ↑◆   sol                  update pending           ││reason    pending nixos-system-luna-25.11.20261101.6a2f1c0      │
+│ ✓⚠   terra                in sync                  ││diff      +3 −2 ~12 packages (d)                                │
+│                                                    ││host      root@192.168.1.11 (inventory deploy.targetHost)       │
+│                                                    ││build     localhost                                             │
+│                                                    ││class     nixos  tags: k8s, k8s-server                          │
+│                                                    ││lints     none                                                  │
+│                                                    ││current   0357acgi nixos-system-luna-25.11.20261019.b81e2d4     │
+│                                                    ││pending   g1j4m7qa nixos-system-luna-25.11.20261101.6a2f1c0     │
+│                                                    ││systemd   running                                               │
+│                                                    ││failed    none                                                  │
+│                                                    ││alerts    none                                                  │
+│                                                    ││revision  6a2f1c0e9d8b · 3 commits behind HEAD; 1 touches files │
+│                                                    ││          this machine imports                                  │
+│                                                    ││uptime    14d 0h (prometheus)                                   │
+│                                                    ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│                                                    ││          (prometheus)                                          │
+│                                                    ││load      0.40 0.35 0.30 (prometheus)                           │
+│                                                    ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
+│                                                    ││diff      linux 6.12.38 → 6.12.41, +3 −2 ~12                    │
+│                                                    ││critical  linux 6.12.38 → 6.12.41, systemd 256.10 → 257.2, glibc│
+│                                                    ││          2.40-66 → 2.40-77, nix rebuilt                        │
+│                                                    ││counts    4 other major-version changes; +3 −2 ~12  1 rebuilt … │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+└────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
+log: eval results stored in the cache: cypramundi, deimos, luna
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

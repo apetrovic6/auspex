@@ -48,6 +48,15 @@ list unbinds it). A plain-path fleet inside a git repository is evaluated as a `
 reference, so **a machine file that is not tracked yet is not evaluated** (the same rule as
 `nix build .#…`): `git add` it.
 
+**Filtering and grouping.** `:filter tag=k8s` shows only the machines with that tag (several
+`tag=` words: all of them), `/tag=k8s` with Enter does the same, and `:filter` alone clears it.
+`:group k8s-master k8s-server` lists them under those headings, each once under the first one it
+has, the rest under `other`; `:group` alone ends it. It is display only and not kept after
+quitting: `U`, `r` and the scan still cover every machine, and `--plain`, `--json` and
+notifications do not change. The list's title says how many are shown and how many hidden ones
+have failed units, alerts or no answer. No key acts on a hidden machine; a question already open
+keeps its machine.
+
 ## Acting on a machine
 
 auspex starts in **observe** mode, always: act mode is never persisted, and `--plain` and `--json` can
