@@ -23,8 +23,8 @@ use auspex_core::effects::{
     AccessRequest, AlertsAnswer, BehindRequest, CacheRequest, ClosureAnswer,
     DeployedClosureRequest, EvalRequest, FilesRequest, GenerationsAnswer, GenerationsRequest,
     InventoryAnswer, JournalAnswer, JournalRequest, PendingClosureRequest, PreflightAnswer,
-    ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest, TimelineAnswer, VarsAnswer,
-    VarsRequest,
+    ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest, TimelineAnswer,
+    UnitJournalAnswer, UnitJournalRequest, VarsAnswer, VarsRequest,
 };
 use auspex_core::{
     AlertmanagerConfig, Config, DiffConfig, FilesConfig, FreezeConfig, PrometheusConfig,
@@ -38,6 +38,7 @@ use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::parse_inventory;
 use auspex_domain::history::{Ended, Entry, Generations, Kind, SystemGeneration, Timeline};
 use auspex_domain::journal::{Journal, parse_journal};
+use auspex_domain::journals::{Entry as JournalEntry, Found};
 use auspex_domain::observe::{
     DiskUsage, Load, Memory, ProbeExit, ProbeOutcome, PromSample, StorePath, parse_probe,
 };
@@ -863,6 +864,54 @@ impl Demo {
             _ => return Ok(Ok(Journal::Empty)),
         };
         Ok(parse_journal(&lines.join("\n"), "", false))
+    }
+
+    /// Scripted answers for `:journal`, whatever the unit: lines on a few machines, one of each
+    /// other answer, and the machines the demo's probe could not reach fail as it did.
+    pub(crate) async fn unit_journal(
+        &self,
+        op: &UnitJournalRequest,
+        cancel: &CancellationToken,
+    ) -> Result<UnitJournalAnswer, Cancelled> {
+        after(200, cancel).await?;
+        let unit = op.unit.as_str();
+        let entry = |time: &str, text: &str| JournalEntry {
+            time: format!("2026-11-02T{time}.000000"),
+            lines: vec![text.to_owned()],
+        };
+        let lines = |entries| Found::Entries {
+            entries,
+            cut: false,
+            partial: false,
+            unread: 0,
+        };
+        Ok(match op.machine.as_str() {
+            "cerberus" => Ok(lines(vec![
+                entry(
+                    "09:51:40",
+                    &format!("{unit}[2210]: level=error msg=\"502 Bad Gateway\""),
+                ),
+                entry(
+                    "09:52:10",
+                    &format!("systemd[1]: {unit}: Failed with result 'exit-code'."),
+                ),
+            ])),
+            "terra" => Ok(lines(vec![
+                entry("09:50:02", &format!("systemd[1]: Started {unit}.")),
+                entry("09:52:00", &format!("{unit}[981]: ready")),
+            ])),
+            "luna" => Ok(Found::Quiet),
+            "mechanicus-forge-world-archive-node-01" => Ok(lines(vec![entry(
+                "09:51:00",
+                &format!("{unit}[77]: ready"),
+            )])),
+            "sol" => Ok(Found::Denied),
+            "mars" => {
+                Err("ssh: connect to host 192.168.1.20 port 22: Connection timed out".to_owned())
+            }
+            "triton" => Err("Host key verification failed.".to_owned()),
+            _ => Ok(Found::Lacks),
+        })
     }
 
     /// A scripted log: one row of most kinds, on every machine. Nothing is read.

@@ -22,7 +22,7 @@ const MAX_INDENT: usize = 60;
 const MAX_UNIT_NAME: usize = 255;
 
 /// The unit types of `systemd.unit(5)`.
-const SUFFIXES: [&str; 11] = [
+pub(crate) const SUFFIXES: [&str; 11] = [
     ".service",
     ".socket",
     ".device",
@@ -133,7 +133,7 @@ pub fn permission_refused(stderr: &str) -> bool {
 }
 
 /// The line, safe and at most [`MAX_JOURNAL_LINE`] characters, and whether it was shortened.
-fn shown(line: &str) -> (String, bool) {
+pub(crate) fn shown(line: &str) -> (String, bool) {
     let indent = line
         .chars()
         .take_while(|c| matches!(c, ' ' | '\t'))

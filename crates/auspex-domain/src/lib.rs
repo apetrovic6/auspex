@@ -24,6 +24,7 @@
 //! - [`notify`]: what is worth telling someone who is not looking, and in which words.
 //! - [`inspect`]: the config inspector's tree: what to evaluate next, what to show, what to keep back.
 //! - [`journal`]: a failed unit's name, the script that reads its journal, and what it printed.
+//! - [`journals`]: one unit's journal across the fleet: the command's words and the merge.
 //! - [`files`]: how many of the commits a machine is behind touch a file it imports.
 //! - [`fleet`]: machines, the inventory parser, ssh targets, their resolution and the
 //!   ssh argument vector, and the homelab-safety lints.
@@ -57,6 +58,7 @@ pub mod fleet;
 pub mod history;
 pub mod inspect;
 pub mod journal;
+pub mod journals;
 pub mod listing;
 pub mod notify;
 pub mod observe;

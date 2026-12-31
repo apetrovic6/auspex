@@ -74,6 +74,7 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s`, `X` and `B
 | `f` | Freezes the machine: `u` refuses it from then on (`luna is frozen; f to unfreeze`) and a later `U` will skip it. Shows `❄` in the list and `frozen` in the detail panel. **Needs no act mode**, because it only prevents changes. On a frozen machine `f` asks `unfreeze luna? updates to it will be possible again. y/N` (answered like every question: only once it could be read). A freeze is kept across restarts, per fleet, in `$XDG_STATE_HOME/auspex/state.toml` (see *Freezing* below), and every freeze and unfreeze is a row in the action log. |
 | `L` | The Log tab: the streamed output of the current and last action, standard error in its own colour, the last 10 000 lines of each, following the tail until you scroll up (`k`, `Ctrl-u`, `gg`; `G` follows again). `Tab` switches to the adapters' notes. |
 | `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
+| `:journal <unit> [2h]` | One unit's journal from every machine, as one stream (see *One unit's journal across machines*). Read-only. |
 | `H` | The machine's history (see *A machine's history* below): timeline and generations. Read-only, no act mode. |
 | `v` | The Vars tab (see *Clan vars* below): each vars generator of the selected machine and its status. Read-only; `r` asks again, `q` or `Esc` closes it. Remappable as `vars`. |
 | `i` | The machine's evaluated configuration as a tree (see *The config inspector* below). Read-only, no act mode. |
@@ -1067,6 +1068,47 @@ units could not be read; not probed yet; unreachable; the probe failed; a Mac (n
 nothing is asked); this login may not read the journal (journalctl opened no file for lack of
 permission, or printed only its "not seeing messages from other users" hint: log in as root or
 join `systemd-journal`); or what else failed.
+
+## One unit's journal across machines: `:journal`
+
+`:journal caddy.service` opens that unit's journal from every NixOS machine as one stream in
+order of time, each line with its machine's name. `:journal caddy` means the service. A second
+word sets how far back: `90s`, `15m`, `2h`, `7d` (one hour by default, 30 days at most). Times
+are UTC. A unit name with anything outside systemd's characters is refused before any ssh.
+
+**The order is only as good as the machines' clocks**: each line carries the time its own
+machine gave it, and a clock that is off puts its lines in the wrong place among the others.
+Lines of the same time are ordered by machine name, and one machine's stay as its journal had
+them.
+
+Above the stream is a line for each state, with how many machines are in it and which: waiting,
+answered, no lines in that time, no line of it in this journal, may not read the journal, not
+waited for, failed (with each machine's reason) and left out. Every machine is in exactly one, so
+the numbers add up to the fleet. A Mac, and a machine the probe saw with no installed system, are
+not asked and are left out. A filter or grouping on the list changes nothing here: every NixOS
+machine is asked. Under the states are remarks on machines that answered: a login that does not
+see every message (partial), and lines that could not be read.
+
+**No line of it in this journal** says only what the journal holds now. The unit may not be on
+that machine, may never have logged, or may have logged into a journal that has since been
+rotated, vacuumed or lost at a reboot (a volatile journal). `journalctl` cannot tell these apart.
+
+The query is `J`'s `journalctl` over the same ssh with the same rights (no sudo), with `--utc`,
+`--output=short-iso-precise` and `--since`. Where that prints nothing, it is run once more for
+the newest line of all. At most six ssh run at a time, each machine has 60 seconds for both once it
+has its turn, and the newest 500 lines and 256 KiB of each are kept, 2000 lines and 1 MiB in all. A
+line says where a machine's older lines were left out. Nothing is written to a log or to
+`--json`.
+
+The keys are `J`'s where they mean the same (`j`/`k`, `ctrl-d`/`ctrl-u`, `gg`/`G`, `q`/Esc).
+`r` asks every machine again (not within two seconds of the last asking while some have not
+answered), `x` stops waiting for those. At the newest line the view follows lines as they come
+in; once you scroll, the line at the top stays put. If the limit on the whole stream drops that
+line, the nearest one in time is shown and the frame says so. Closing ends every ssh.
+
+A systemd much older than the current one may answer `--since` with `--lines` with the *oldest*
+lines of the window rather than the newest (checked on systemd 262 only). On such a machine the
+view shows the start of the window, and the mark for left-out lines is at the wrong end.
 
 ## A machine's history: `H`
 

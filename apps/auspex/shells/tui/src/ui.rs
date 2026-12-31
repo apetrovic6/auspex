@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use auspex_core::{
     ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView,
-    HistoryView, JournalView, Mode, Phase, PreviewView, SourceStatus, VarsView, ViewModel,
+    HistoryView, HostState, JournalView, Mode, Phase, PreviewView, SourceStatus, UnitJournalView,
+    VarsView, ViewModel,
 };
 use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
@@ -78,6 +79,8 @@ pub struct Ui {
     /// The preview the last frame drew (its machine and system), and when a frame first did. It
     /// opens by itself, so it takes no key before [`QUESTION_DWELL`] has passed.
     pub preview_seen: Option<(String, Instant)>,
+    /// Which asking of `:journal` was last seen, and when first.
+    pub unit_asked: Option<(u64, Instant)>,
 }
 
 /// How long a question must have been on screen, whole, before a key may answer it.
@@ -112,7 +115,14 @@ impl Ui {
             .as_ref()
             .map(|s| s.query.clone())
             .unwrap_or_default();
-        let screen = Screen::from_view(view, self.page.max(1), since_refresh);
+        let mut screen = Screen::from_view(view, self.page.max(1), since_refresh);
+        screen.unit_asking_for = view.unit_journal.as_ref().and_then(|j| {
+            let asked = self.seen_asking(j.asked, now);
+            j.hosts
+                .iter()
+                .any(|h| h.state == HostState::Waiting)
+                .then(|| now.saturating_duration_since(asked))
+        });
         self.input.under_cursor = view
             .selected
             .and_then(|i| view.report.machines.get(i))
@@ -121,6 +131,17 @@ impl Ui {
             self.input.inspector.follow(inspector);
         }
         self.input.key(key, screen, keymap, &query)
+    }
+
+    /// When the asking `number` of `:journal` was first seen, by a frame or a key.
+    const fn seen_asking(&mut self, number: u64, now: Instant) -> Instant {
+        match self.unit_asked {
+            Some((seen, since)) if seen == number => since,
+            _ => {
+                self.unit_asked = Some((number, now));
+                now
+            }
+        }
     }
 
     /// Handles pasted text (bracketed paste, so it is not typed): never an answer to a
@@ -304,6 +325,10 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     }
     if let Some(journal) = &view.journal {
         draw_journal(frame, main, journal, ui, ctx);
+    }
+    if let Some(journal) = &view.unit_journal {
+        ui.seen_asking(journal.asked, ctx.now);
+        draw_unit_journal(frame, main, journal, ui, ctx);
     }
     if let Some(history) = &view.history {
         draw_history(frame, main, history, ui, ctx);
@@ -2085,6 +2110,88 @@ fn draw_journal(
             Line::from(vec![
                 Span::styled(mark, theme.style(Role::Dim)),
                 Span::styled(text, theme.style(role)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
+}
+
+/// `:journal`'s view: a line per state, and every machine's lines in order of time.
+fn draw_unit_journal(
+    frame: &mut Frame,
+    area: Rect,
+    journal: &UnitJournalView,
+    ui: &mut Ui,
+    ctx: &Context<'_>,
+) {
+    use crate::unit_journal::{self, Kind as UKind};
+    let theme = ctx.theme;
+    let rect = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    frame.render_widget(Clear, rect);
+    let width = usize::from(rect.width.saturating_sub(2)).max(1);
+    let height = usize::from(rect.height.saturating_sub(2));
+    let window = unit_journal::window(journal, &mut ui.input.unit_journal, width, height, wrap);
+    let position = window
+        .position
+        .map_or_else(String::new, |(from, to, of)| format!(" {from}–{to}/{of} "));
+    let keys = |action| ctx.keymap.keys_for(action);
+    let close = keys(Action::Quit)
+        .into_iter()
+        .find(|k| k == "q")
+        .map_or_else(|| "esc".to_owned(), |_| "q/esc".to_owned());
+    let again = keys(Action::Refresh)
+        .into_iter()
+        .next()
+        .map_or_else(String::new, |k| format!("{k} again  "));
+    let waiting = journal.hosts.iter().any(|h| h.state == HostState::Waiting);
+    let stop = if waiting && !ctx.keymap.binds(Key::char('x')) {
+        "x stop waiting  "
+    } else {
+        ""
+    };
+    let wide = rect.width >= 80;
+    // Ahead of the title, so that it is the title that gives way when space runs out.
+    let lost = match (window.lost, wide) {
+        (false, _) => "",
+        (true, true) => " [the line at the top was dropped: nearest shown]",
+        (true, false) => " [line dropped]",
+    };
+    let room = usize::from(rect.width.saturating_sub(4)).saturating_sub(lost.len());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Line::from(vec![
+            Span::styled(lost, theme.style(Role::Warning)),
+            Span::styled(
+                cut(&format!(" {} ", unit_journal::title(journal, wide)), room),
+                theme.style(Role::Title),
+            ),
+        ]))
+        .title_bottom(Span::styled(
+            format!("{position}{again}{stop}{close} close "),
+            theme.style(Role::Dim),
+        ))
+        .border_style(theme.style(Role::Dim))
+        .style(theme.base());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let shown: Vec<Line> = window
+        .above
+        .into_iter()
+        .chain(window.rows)
+        .map(|row| {
+            let role = match row.kind {
+                UKind::Entry => Role::Text,
+                UKind::Note => Role::Dim,
+                UKind::Trouble => Role::Warning,
+            };
+            Line::from(vec![
+                Span::styled(row.lead, theme.style(Role::Dim)),
+                Span::styled(row.text, theme.style(role)),
             ])
         })
         .collect();

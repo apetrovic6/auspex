@@ -39,7 +39,8 @@ use auspex_core::effects::{
     BaselineRequest, DeployedNote, EndResult, EvalAnswer, Generation, GenerationsAnswer,
     GenerationsRequest, JournalAnswer, JournalRequest, KubeOp, KubeReply, KubeRequest,
     LoadFreezesAnswer, LogOp, LogRequest, ProbeRequest, RequestId, SaveFreezeAnswer, ShellEnd,
-    ShellRequest, TimelineAnswer, TimelineRequest, WatchAnswer, WatchRequest,
+    ShellRequest, TimelineAnswer, TimelineRequest, UnitJournalAnswer, UnitJournalRequest,
+    WatchAnswer, WatchRequest,
 };
 use auspex_core::{ActionEnd, ActionKind, ActionResult, Auspex, Core, Effect, Event, ViewModel};
 use auspex_domain::fleet::MachineClass;
@@ -79,6 +80,9 @@ use crate::panics::{self, Internal, Panicked, guarded, internal_error};
 /// descriptors and fail the evaluator and git with it (review C2). Fleet-wide calls (the list,
 /// the evaluation, Prometheus, DNS) are not limited: they must not queue behind hung probes.
 pub const MAX_CONCURRENT: usize = 32;
+
+/// How many of `:journal`'s ssh run at once.
+pub const MAX_UNIT_JOURNALS: usize = 6;
 
 /// How many package-preview queries may run at once: 8.
 ///
@@ -224,6 +228,9 @@ pub struct Shell {
     /// Held by the one ssh a view (`J`, `H`) has running: the next starts when it has been
     /// killed and reaped, so two never ask for an approval at once.
     view_ssh: Semaphore,
+    /// `:journal`'s queries, one machine each: [`MAX_UNIT_JOURNALS`] at a time, so that a slow
+    /// or dead machine holds one place and nobody else.
+    unit_journals: Arc<Semaphore>,
     /// What the exit found still cordoned or left cordoned: said loudly after the terminal is back.
     exit_report: Mutex<Vec<String>>,
     /// The last resort ran (once per shell: a second [`Shell::shutdown`] has nothing to add).
@@ -284,6 +291,7 @@ impl Shell {
             at_the_log: Arc::default(),
             made: Mutex::new(HashMap::new()),
             view_ssh: Semaphore::new(1),
+            unit_journals: Arc::new(Semaphore::new(MAX_UNIT_JOURNALS)),
             exit_report: Mutex::new(Vec::new()),
             gave_back: AtomicBool::new(false),
             last_resort_bound: Mutex::new(LAST_RESORT_BOUND),
@@ -765,6 +773,16 @@ impl Shell {
                     shell.journal_answer(&op, &token).await
                 });
             }
+            Effect::UnitJournal(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                let gate = Self::acquire(Arc::clone(&self.unit_journals), &token);
+                self.one_shot(op.id, request, async move {
+                    let _permit = gate.await?;
+                    shell.unit_journal_answer(&op, &token).await
+                });
+            }
             Effect::Timeline(request) => {
                 let op = request.operation.clone();
                 let token = self.open(op.id);
@@ -883,6 +901,19 @@ impl Shell {
             }
         })
         .await
+    }
+
+    /// `Effect::UnitJournal`'s answer, once it has its turn. The adapter bounds the whole of
+    /// it by the request's timeout, both queries and ssh's approval: only it knows what the
+    /// first query saw when the second runs out.
+    async fn unit_journal_answer(
+        self: &Arc<Self>,
+        op: &UnitJournalRequest,
+        token: &CancellationToken,
+    ) -> Result<UnitJournalAnswer, Cancelled> {
+        self.backend
+            .unit_journal(op, token, &|waiting| self.approval(waiting))
+            .await
     }
 
     /// `Effect::Timeline`'s answer: the demo's script, or this computer's log. A log that
@@ -2916,6 +2947,32 @@ mod tests {
             timeout_seconds: 1,
         };
         (shell, op)
+    }
+
+    /// As below, for one machine of `:journal`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unit_journal_query_stuck_at_approval_ends_at_its_own_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, op) = journal_over(
+            dir.path(),
+            r#"for a; do case "$a" in -O) exit 255;; true) exec sleep 30;; esac; done"#,
+        );
+        let op = UnitJournalRequest {
+            id: op.id,
+            machine: op.machine,
+            target: op.target,
+            unit: op.unit,
+            since: auspex_domain::journals::Since::DEFAULT,
+            timeout_seconds: op.timeout_seconds,
+        };
+        let got = tokio::time::timeout(
+            Duration::from_secs(20),
+            shell.unit_journal_answer(&op, &CancellationToken::new()),
+        )
+        .await
+        .expect("not bounded by the request's timeout");
+        assert_eq!(got, Ok(Err("journal query timed out after 1s".to_owned())));
     }
 
     /// The request's timeout bounds the whole call, the wait for ssh's approval included, which

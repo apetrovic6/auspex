@@ -13,6 +13,7 @@
 //! - [`panics`]: what a panic does by where it happens, and the answer a panicked task still gives.
 //! - [`packages`]: the package preview as text, for the detail panel and the `d` view.
 //! - [`journal`]: the `J` view as text.
+//! - [`unit_journal`]: the `:journal` view as rows.
 //! - [`headless`]: `--plain` and `--json`.
 //! - [`notify`]: ntfy and desktop notifications.
 //! - [`app`]: putting it together, signals included.
@@ -43,4 +44,5 @@ pub mod shell;
 pub mod theme;
 pub mod tty;
 pub mod ui;
+pub mod unit_journal;
 pub mod vars;

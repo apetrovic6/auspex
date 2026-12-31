@@ -17,6 +17,7 @@
 //!   `app/act.rs` for what the core guarantees before it asks the shell to run anything.
 //! - The config inspector: [`Event::Inspect`], see `app/inspect.rs`.
 //! - The journal of a failed unit: [`Event::Journal`], see `app/journal.rs`.
+//! - One unit's journal across the fleet: [`Event::UnitJournal`], see `app/journals.rs`.
 //! - A machine's timeline and generations: [`Event::History`], see `app/history.rs`.
 //! - The vars tab: [`Event::Vars`], see `app/vars.rs`.
 //! - Rolling back ([`Event::Rollback`]) and the offer after an update: see `app/rollback.rs`.
@@ -53,13 +54,13 @@ pub use effects::{
     Generation, GenerationsAnswer, GenerationsRequest, InspectAnswer, InspectOp, InspectRequest,
     JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest, LogOp, LogRequest,
     NotifyRequest, PreflightAnswer, PreflightRequest, RequestId, RunnersRequest, ShellEnd,
-    ShellRequest, TimelineAnswer, TimelineRequest, VarsAnswer, VarsRequest, WatchAnswer,
-    WatchRequest,
+    ShellRequest, TimelineAnswer, TimelineRequest, UnitJournalAnswer, UnitJournalRequest,
+    VarsAnswer, VarsRequest, WatchAnswer, WatchRequest,
 };
 pub use view::{
     AccessLine, AccessView, ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView,
-    GenerationsState, HistoryView, InspectorView, JournalState, JournalView, ListView, Mode,
-    OfferTrouble, OfferView, OfferedGeneration, Phase, PreviewView, RefreshView, RollMachineView,
-    RollState, RollStatus, RollView, SearchView, SourceStatus, TimelineState, TypedView, VarsState,
-    VarsView, ViewModel,
+    GenerationsState, HistoryView, HostJournal, HostState, InspectorView, JournalState,
+    JournalView, ListView, Mode, OfferTrouble, OfferView, OfferedGeneration, Phase, PreviewView,
+    RefreshView, RollMachineView, RollState, RollStatus, RollView, SearchView, SourceStatus,
+    TimelineState, TypedView, UnitJournalView, VarsState, VarsView, ViewModel,
 };

@@ -11,7 +11,7 @@
 │N          previous match               X B           reboot / roll back      │
 │enter tab  machine detail (narrow)      f             freeze or unfreeze      │
 │L          log tab (Tab: notes)         r             scan again              │
-│d          update diff (q closes)       :             command (:filter :group)│
+│d          update diff (q closes)       :             :filter :group :journal │
 │R          CI runners tab               ?             this help               │
 │J          failed unit's journal        q esc ctrl-c  quit                    │
 │⠋ checking                ⠋ evaluating              ✓ in sync                 │

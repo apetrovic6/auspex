@@ -80,6 +80,8 @@ const fn screen(confirm: Option<ConfirmKind>) -> Screen {
         offer: false,
         help_open: false,
         journal: None,
+        unit_journal: false,
+        unit_asking_for: None,
         history: false,
         vars: false,
         inspector: false,

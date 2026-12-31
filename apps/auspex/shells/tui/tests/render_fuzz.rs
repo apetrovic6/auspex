@@ -13,8 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use auspex_core::{JournalState, JournalView, VarsState, VarsView, ViewModel};
+use auspex_core::{
+    HostJournal, HostState, JournalState, JournalView, UnitJournalView, VarsState, VarsView,
+    ViewModel,
+};
 use auspex_domain::journal::Journal;
+use auspex_domain::journals::{MergedLine, Since};
 use auspex_domain::vars::{VarRow, VarStatus, VarsReport, Wrong};
 use auspex_tui::input::Prompt;
 use auspex_tui::keymap::Keymap;
@@ -160,9 +164,12 @@ enum State {
     JournalSentence,
     Vars,
     VarsScrolled,
+    UnitJournal,
+    UnitJournalScrolled,
+    UnitJournalWaiting,
 }
 
-const STATES: [State; 12] = [
+const STATES: [State; 15] = [
     State::List,
     State::Detail,
     State::Help,
@@ -175,6 +182,9 @@ const STATES: [State; 12] = [
     State::JournalSentence,
     State::Vars,
     State::VarsScrolled,
+    State::UnitJournal,
+    State::UnitJournalScrolled,
+    State::UnitJournalWaiting,
 ];
 
 /// Escape sequences and control characters, as a journal could carry them.
@@ -246,12 +256,80 @@ fn vars(state: State) -> Option<VarsView> {
     })
 }
 
+/// `:journal`'s view over names, reasons and lines that no sanitiser has seen.
+fn unit_journal(state: State) -> Option<UnitJournalView> {
+    let waiting = matches!(state, State::UnitJournalWaiting);
+    if !waiting && !matches!(state, State::UnitJournal | State::UnitJournalScrolled) {
+        return None;
+    }
+    let long = long_word();
+    let names: Vec<String> = NASTY
+        .iter()
+        .map(|n| format!("{n} {long}"))
+        .chain([CONTROLS.to_owned()])
+        .collect();
+    let states = [
+        HostState::Lines {
+            partial: true,
+            unread: usize::MAX,
+        },
+        HostState::Failed(format!("{CONTROLS} {long}")),
+        HostState::Quiet,
+        HostState::Mac,
+        HostState::Waiting,
+    ];
+    let lines = names
+        .iter()
+        .enumerate()
+        .flat_map(|(at, name)| {
+            let text = |time: Option<&str>, text: Option<String>| MergedLine {
+                machine: name.clone(),
+                at,
+                time: time.map(str::to_owned),
+                text,
+            };
+            [
+                text(None, None),
+                text(Some(CONTROLS), Some(format!("{CONTROLS} {long}"))),
+                text(None, Some(format!("{}{name}", " ".repeat(60)))),
+                text(
+                    Some("日本語の時刻が長い日本語の時刻が長い"),
+                    Some(String::new()),
+                ),
+            ]
+        })
+        .collect();
+    Some(UnitJournalView {
+        unit: format!("{CONTROLS}{long}"),
+        since: Since::parse("7d").unwrap(),
+        hosts: names
+            .iter()
+            .zip(states.iter().cycle())
+            .map(|(machine, state)| HostJournal {
+                machine: machine.clone(),
+                state: state.clone(),
+            })
+            .collect(),
+        lines: Arc::new(if waiting { Vec::new() } else { lines }),
+        asked: 1,
+    })
+}
+
 fn ui_for(state: State) -> (Ui, bool) {
     let mut ui = Ui::default();
     let text = format!("{} {}", NASTY.join(""), long_word());
     let mut help = false;
     match state {
-        State::List | State::Journal | State::JournalSentence | State::Vars => {}
+        State::List
+        | State::Journal
+        | State::JournalSentence
+        | State::Vars
+        | State::UnitJournal
+        | State::UnitJournalWaiting => {}
+        State::UnitJournalScrolled => {
+            ui.input.unit_journal.asked = 1;
+            ui.input.unit_journal.moved = -7;
+        }
         State::Detail => ui.input.detail_open = true,
         State::Help => help = true,
         State::Search => {
@@ -321,6 +399,7 @@ async fn every_view_at_every_size_draws_and_returns() {
                 v.help_open = help;
                 v.journal = journal(state);
                 v.vars = vars(state);
+                v.unit_journal = unit_journal(state);
                 // A spinner frame other than 0, so the pending glyphs are drawn too.
                 ui.frame = u64::from(w) * 3;
                 let _ = render(&v, &mut ui, &km, &log, w, h);

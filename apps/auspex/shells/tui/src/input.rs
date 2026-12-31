@@ -12,6 +12,7 @@
 use std::time::Duration;
 
 use auspex_core::{ConfirmKind, Event, InspectEvent, Mode, Phase, ViewModel};
+use auspex_domain::journals::{Since, unit_of_word};
 use auspex_domain::text::sanitize_line;
 use crossterm::event::KeyCode;
 
@@ -94,6 +95,9 @@ pub struct Input {
     /// end. Whether the view is open is the core's ([`Screen::journal`]). The drawing
     /// clamps it, as it does the other scrolls.
     pub journal_back: usize,
+    /// Where `:journal`'s view is read. Whether it is open is the core's
+    /// ([`Screen::unit_journal`]).
+    pub unit_journal: crate::unit_journal::Scroll,
     /// The first visible line of the history view (`H`). Whether it is open is the core's
     /// ([`Screen::history`]); the drawing clamps it, as it does the other scrolls.
     pub history_scroll: usize,
@@ -134,6 +138,10 @@ pub struct Screen {
     /// The core's journal view, when it is open, and where it is read from. From the view the key
     /// acts on, not from the last frame drawn, which may be of another state.
     pub journal: Option<ReadFrom>,
+    /// The core's `:journal` view is open.
+    pub unit_journal: bool,
+    /// How long ago that view last asked, while some machine has not answered.
+    pub unit_asking_for: Option<Duration>,
     /// The core's history view is open.
     pub history: bool,
     /// The core's vars tab is open.
@@ -171,6 +179,9 @@ impl Screen {
         Self {
             help_open: view.help_open,
             journal: view.journal.as_ref().map(crate::journal::read_from),
+            unit_journal: view.unit_journal.is_some(),
+            // Set by the one that knows when it asked ([`crate::ui::Ui::key`]).
+            unit_asking_for: None,
             history: view.history.is_some(),
             vars: view.vars.is_some(),
             inspector: view.inspector.is_some(),
@@ -190,6 +201,34 @@ impl Screen {
 
 fn words(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_owned).collect()
+}
+
+/// What Esc closes of the core's views, the topmost first.
+const fn core_view_closed(screen: Screen) -> Option<Event> {
+    if screen.preview {
+        Some(Event::PreviewClosed)
+    } else if screen.help_open {
+        Some(Event::CloseHelp)
+    } else if screen.journal.is_some() {
+        Some(Event::JournalClose)
+    } else if screen.unit_journal {
+        Some(Event::UnitJournalClose)
+    } else if screen.history {
+        Some(Event::HistoryClose)
+    } else if screen.vars {
+        Some(Event::VarsClose)
+    } else {
+        None
+    }
+}
+
+/// `x` in `:journal`'s view, unless the operator bound it to something.
+fn stops_waiting(key: Key, screen: Screen, keymap: &Keymap) -> bool {
+    screen.unit_journal
+        && !screen.preview
+        && !screen.help_open
+        && key == Key::char('x')
+        && !keymap.binds(key)
 }
 
 /// A key in a typed confirmation: Esc and Ctrl-C cancel, Enter submits, Backspace deletes, a
@@ -247,20 +286,8 @@ impl Input {
         }
         let esc = key == Key::plain(KeyCode::Esc);
         if esc {
-            if screen.preview {
-                return vec![Event::PreviewClosed];
-            }
-            if screen.help_open {
-                return vec![Event::CloseHelp];
-            }
-            if screen.journal.is_some() {
-                return vec![Event::JournalClose];
-            }
-            if screen.history {
-                return vec![Event::HistoryClose];
-            }
-            if screen.vars {
-                return vec![Event::VarsClose];
+            if let Some(event) = core_view_closed(screen) {
+                return vec![event];
             }
             if self.diff_open {
                 self.diff_open = false;
@@ -286,6 +313,11 @@ impl Input {
             if screen.offer && !screen.help_open {
                 return vec![Event::OfferDismiss];
             }
+        }
+        if stops_waiting(key, screen, keymap) {
+            self.count = None;
+            self.pending.clear();
+            return vec![Event::UnitJournalStop];
         }
         // A digit is a count unless the keymap binds it (and `0` only continues one).
         if self.pending.is_empty()
@@ -318,6 +350,7 @@ impl Input {
             || self.log_open
             || self.runners_open
             || screen.journal.is_some()
+            || screen.unit_journal
             || screen.history
             || screen.vars
             || screen.preview)
@@ -390,6 +423,9 @@ impl Input {
         }
         if let Some(from) = screen.journal {
             return self.journal_action(action, n, half, from == ReadFrom::Top);
+        }
+        if screen.unit_journal {
+            return self.unit_journal_action(action, n, half, screen);
         }
         if screen.history {
             return self.history_action(action, n, half, screen, keymap);
@@ -600,6 +636,44 @@ impl Input {
             | Action::Rollback
             | Action::Freeze => {}
         }
+        Vec::new()
+    }
+
+    /// What an action does while `:journal`'s view is open: scroll it, ask again, or close it.
+    /// Nothing else reaches what it covers.
+    fn unit_journal_action(
+        &mut self,
+        action: Action,
+        n: usize,
+        half: usize,
+        screen: Screen,
+    ) -> Vec<Event> {
+        let rows = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        let step = rows(n.saturating_mul(half / 2).max(1));
+        let scroll = &mut self.unit_journal;
+        let by = match action {
+            Action::Quit => return vec![Event::UnitJournalClose],
+            // The guard of the list's refresh: a held key would otherwise start and kill six
+            // ssh per repeat, each perhaps asking the agent again.
+            Action::Refresh if screen.unit_asking_for.is_some_and(|d| d < MIN_RESTART) => {
+                self.message =
+                    Some("still asking; press again in a moment to start over".to_owned());
+                return Vec::new();
+            }
+            Action::Refresh => return vec![Event::UnitJournalAgain],
+            Action::Up => -rows(n),
+            Action::Down => rows(n),
+            Action::HalfPageUp => -step,
+            Action::HalfPageDown => step,
+            Action::Top => -i64::MAX,
+            Action::Bottom => {
+                scroll.anchor = None;
+                scroll.moved = 0;
+                return Vec::new();
+            }
+            _ => return Vec::new(),
+        };
+        scroll.moved = scroll.moved.saturating_add(by);
         Vec::new()
     }
 
@@ -950,8 +1024,13 @@ impl Input {
         }
     }
 
-    /// `:q`, `:refresh`, `:filter` and `:group`; the plan's other commands are later steps.
+    /// `:q`, `:refresh`, `:filter`, `:group` and `:journal`; the plan's other commands are later
+    /// steps.
     fn command(&mut self, command: &str, screen: Screen) -> Vec<Event> {
+        let mut parts = command.split_whitespace();
+        if parts.next() == Some("journal") {
+            return self.journal_command(&parts.collect::<Vec<_>>());
+        }
         match command {
             "" => Vec::new(),
             "q" | "quit" => vec![Event::Quit],
@@ -963,7 +1042,7 @@ impl Input {
                     Some("group") => vec![Event::Group(words.collect())],
                     _ => {
                         self.message = Some(format!(
-                            "unknown :{} (:q :refresh :filter :group)",
+                            "unknown :{} (:q :refresh :filter :group :journal)",
                             sanitize_line(other)
                         ));
                         Vec::new()
@@ -975,6 +1054,23 @@ impl Input {
 }
 
 impl Input {
+    /// `:journal <unit> [<time>]`. The words are checked here, so that nothing that may not
+    /// reach a shell ever becomes an event.
+    fn journal_command(&mut self, words: &[&str]) -> Vec<Event> {
+        let parsed = match words {
+            [unit] => unit_of_word(unit).map(|u| (u, Since::DEFAULT)),
+            [unit, since] => unit_of_word(unit).and_then(|u| Ok((u, Since::parse(since)?))),
+            _ => Err("usage: :journal <unit> [2h]".to_owned()),
+        };
+        match parsed {
+            Ok((unit, since)) => vec![Event::UnitJournal { unit, since }],
+            Err(why) => {
+                self.message = Some(why);
+                Vec::new()
+            }
+        }
+    }
+
     /// A refresh, unless the last one started under [`MIN_RESTART`] ago and is still reading
     /// its machine list: holding `r` would otherwise start and kill one `nix` per key
     /// repeat (review finding 6). Later it goes through, and the core's `Refresh` cancels a
