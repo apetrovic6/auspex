@@ -425,7 +425,7 @@ part 4 is `D` in the compare view: one machine's option at the deployed commit b
 
 ### Step 7: Polish
 
-- `/` tag filter and grouping.
+- `/` tag filter and grouping. *Done* (AUS-57): `:filter`, `:group` and `/tag=…`; see the README.
 - Parallel updates outside rolling mode.
 - A command run across a tag.
 - A cross-machine journal for one unit.

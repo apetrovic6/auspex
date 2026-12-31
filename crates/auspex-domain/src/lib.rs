@@ -30,6 +30,7 @@
 //! - [`observe`]: the probe scripts, their parser, and merging Prometheus samples.
 //! - [`preflight`]: the checks before an update (fleet tree, free disk, duplicate address) and
 //!   the rule for typed confirmation.
+//! - [`listing`]: which machines the list shows: the tag filter and grouping
 //! - [`roll`]: updating many machines (`U`): rolling groups by tag, Kubernetes node state, and
 //!   what "healthy again" means.
 //! - [`runners`]: the CI runners view: scopes, joining a runner to its machine and unit, the badges,
@@ -56,6 +57,7 @@ pub mod fleet;
 pub mod history;
 pub mod inspect;
 pub mod journal;
+pub mod listing;
 pub mod notify;
 pub mod observe;
 pub mod preflight;

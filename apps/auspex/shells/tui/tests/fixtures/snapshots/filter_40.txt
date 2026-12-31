@@ -1,0 +1,30 @@
+┌ machines (4/18, tag=k8s; ⚠2 hidden) ─┐
+│›↑◆   luna            update pending  │
+│ ✗⚠   mars            unreachable     │
+│ ↑◆   sol             update pending  │
+│ ✓⚠   terra           in sync         │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+└──────────────────────────────────────┘
+log: eval results stored in the cache: …
+OBSERVE │ settled │ 0 pending │ prom: o…

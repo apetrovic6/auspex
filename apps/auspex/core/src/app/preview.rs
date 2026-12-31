@@ -209,6 +209,11 @@ pub(super) fn update(model: &mut Model, machine: String) -> Command<Effect, Even
             "{machine} cannot be selected any more: nothing is updated"
         ));
     }
+    if super::listing::hides(model, &machine) {
+        return model.notice(format!(
+            "{machine} is hidden by the filter: nothing is updated"
+        ));
+    }
     let mut commands = Vec::new();
     if model.view.selected.as_deref() != Some(machine.as_str()) {
         commands = model.close_views();

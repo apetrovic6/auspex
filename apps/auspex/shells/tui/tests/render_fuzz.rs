@@ -258,6 +258,7 @@ fn ui_for(state: State) -> (Ui, bool) {
             ui.input.prompt = Some(Prompt::Search {
                 input: text,
                 previous: String::new(),
+                origin: None,
             });
         }
         State::Command => ui.input.prompt = Some(Prompt::Command { input: text }),

@@ -407,6 +407,14 @@ impl Planned {
             + self.free.len()
     }
 
+    /// The machines the plan updates.
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.groups
+            .iter()
+            .flat_map(|g| g.group.members.iter().map(|m| m.name.as_str()))
+            .chain(self.free.iter().map(String::as_str))
+    }
+
     /// The question's body: the order, what runs at once, what is skipped, the warnings.
     pub(super) fn lines(&self) -> Vec<String> {
         let mut lines = vec![format!(

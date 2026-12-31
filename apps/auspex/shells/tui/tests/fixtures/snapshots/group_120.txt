@@ -1,0 +1,30 @@
+┌ machines (18) ─────────────────────────────────────┐┌ alfrost ───────────────────────────────────────────────────────┐
+│k8s-master                                          ││badges    ✓ in sync                                             │
+│ ✗⚠   mars                 unreachable              ││status    in sync                                               │
+│k8s-server                                          ││reason    —                                                     │
+│ ↑◆   luna                 update pending           ││host      root@203.0.113.7 (inventory deploy.targetHost)        │
+│ ↑◆   sol                  update pending           ││class     nixos  tags: base, server                             │
+│other                                               ││lints     none                                                  │
+│›✓    alfrost              in sync                  ││current   27bglqx1 nixos-system-alfrost-25.11.20261101.6a2f1c0  │
+│ ✓    callisto             in sync                  ││pending   27bglqx1 nixos-system-alfrost-25.11.20261101.6a2f1c0  │
+│ ✓⚠   cerberus             in sync                  ││systemd   running                                               │
+│ ↑    cypramundi           update pending           ││failed    none                                                  │
+│ ?    deimos               not installed            ││alerts    none                                                  │
+│ ✓    europa               in sync                  ││revision  6a2f1c0e9d8b · up to date with HEAD                   │
+│ ✓⟳   ganymede             in sync                  ││uptime    14d 0h (prometheus)                                   │
+│ ✓    genetor              in sync                  ││disk      93.5 GiB of 233.7 GiB used, 128.3 GiB free            │
+│ ✓    io                   in sync                  ││          (prometheus)                                          │
+│ ✓    mechanicus-forge-wo… in sync                  ││load      0.40 0.35 0.30 (prometheus)                           │
+│ ✓    phobos               in sync                  ││memory    20.0 GiB of 32.0 GiB free (prometheus)                │
+│ ✓⚠   terra                in sync                  ││                                                                │
+│ ✓    titan                in sync                  ││                                                                │
+│ ✗    triton               unreachable              ││                                                                │
+│ !    vulcan               eval error               ││                                                                │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+└────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
+log: eval results stored in the cache: cypramundi, deimos, luna
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                                                             ? help

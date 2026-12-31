@@ -11,9 +11,9 @@ use crux_core::Request;
 use support::{Shell, clean_preflight, evaluated, observed, path};
 
 const FLEET: &str = r#"{
-  "luna": {"deploy": {"targetHost": "root@192.168.1.11", "buildHost": "localhost"}},
+  "luna": {"deploy": {"targetHost": "root@192.168.1.11", "buildHost": "localhost"}, "tags": ["base"]},
   "sol":  {"deploy": {"targetHost": "root@192.168.1.12"}},
-  "terra": {"deploy": {"targetHost": "root@192.168.1.10", "buildHost": "root@builder"}}
+  "terra": {"deploy": {"targetHost": "root@192.168.1.10", "buildHost": "root@builder"}, "tags": ["far"]}
 }"#;
 
 fn old(m: &str) -> String {
@@ -419,4 +419,21 @@ fn quitting_stops_the_preview_and_says_what_may_go_on() {
     s.send(Event::ConfirmAnswer(true));
     assert!(s.cancels.contains(&action.operation.id), "{:?}", s.cancels);
     assert!(!s.view().quit, "not before the children are gone");
+}
+
+#[test]
+fn u_in_the_preview_of_a_machine_the_filter_hides_updates_nothing() {
+    let mut s = settled();
+    let mut action = started(&mut s);
+    s.send(Event::Filter(vec!["tag=far".to_owned()]));
+    s.resolve(&mut action, end(ActionResult::Succeeded, Some(SAID)));
+    s.send(Event::UpdatePreviewed {
+        machine: "luna".to_owned(),
+    });
+    assert!(
+        notice(&s).contains("hidden by the filter"),
+        "{}",
+        notice(&s)
+    );
+    assert!(s.preflights.is_empty() && s.view().confirm.is_none());
 }

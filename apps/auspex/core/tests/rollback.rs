@@ -12,8 +12,8 @@ use auspex_domain::observe::{ProbeExit, ProbeOutcome, StorePath, parse_probe};
 use support::*;
 
 const FLEET: &str = r#"{
-  "luna":  {"deploy": {"targetHost": "root@192.168.1.11"}},
-  "mac":   {"deploy": {"targetHost": "admin@192.168.1.12"}, "machineClass": "darwin"}
+  "luna":  {"deploy": {"targetHost": "root@192.168.1.11"}, "tags": ["base"]},
+  "mac":   {"deploy": {"targetHost": "admin@192.168.1.12"}, "machineClass": "darwin", "tags": ["desk"]}
 }"#;
 
 fn config() -> Config {
@@ -882,4 +882,51 @@ fn no_preview_while_a_rollback_runs() {
     );
     s.send(Event::PreviewAsked);
     assert!(s.view().confirm.is_none() && s.actions.is_empty());
+}
+
+#[test]
+fn the_keys_of_an_offer_reach_no_machine_the_filter_hides() {
+    let mut s = started(config(), &running('b', ""));
+    update(&mut s, ActionResult::Succeeded);
+    let mut watch = s.watches.remove(0);
+    s.resolve(
+        &mut watch,
+        WatchAnswer::Failed {
+            units: vec!["a.service".to_owned()],
+        },
+    );
+    s.send(Event::Filter(vec!["tag=desk".to_owned()]));
+    s.send(Event::OfferDismiss);
+    assert_eq!(s.view().offers.len(), 1, "not dismissed unseen");
+    s.send(Event::Rollback);
+    assert!(s.view().confirm.is_none());
+    s.send(Event::Filter(Vec::new()));
+    s.send(Event::OfferDismiss);
+    assert_eq!(s.view().offers.len(), 0);
+}
+
+/// While the list is read again, and after it failed, there are no rows: nothing is hidden.
+#[test]
+fn with_no_rows_the_filter_hides_no_offer() {
+    for failed in [false, true] {
+        let mut s = started(config(), &running('b', ""));
+        update(&mut s, ActionResult::Succeeded);
+        let mut watch = s.watches.remove(0);
+        s.resolve(
+            &mut watch,
+            WatchAnswer::Failed {
+                units: vec!["a.service".to_owned()],
+            },
+        );
+        s.send(Event::Filter(vec!["tag=base".to_owned()]));
+        s.send(Event::Refresh);
+        if failed {
+            let mut list = s.take_inventory();
+            s.resolve(&mut list, Err("boom".to_owned()));
+        }
+        assert!(!s.view().hides("luna"), "failed: {failed}");
+        assert_eq!(s.view().offers.len(), 1);
+        s.send(Event::OfferDismiss);
+        assert_eq!(s.view().offers.len(), 0, "failed: {failed}");
+    }
 }

@@ -58,8 +58,8 @@ pub use effects::{
 };
 pub use view::{
     AccessLine, AccessView, ActionStatus, ActionView, ConfirmKind, ConfirmView, FreezeView,
-    GenerationsState, HistoryView, InspectorView, JournalState, JournalView, Mode, OfferTrouble,
-    OfferView, OfferedGeneration, Phase, PreviewView, RefreshView, RollMachineView, RollState,
-    RollStatus, RollView, SearchView, SourceStatus, TimelineState, TypedView, VarsState, VarsView,
-    ViewModel,
+    GenerationsState, HistoryView, InspectorView, JournalState, JournalView, ListView, Mode,
+    OfferTrouble, OfferView, OfferedGeneration, Phase, PreviewView, RefreshView, RollMachineView,
+    RollState, RollStatus, RollView, SearchView, SourceStatus, TimelineState, TypedView, VarsState,
+    VarsView, ViewModel,
 };

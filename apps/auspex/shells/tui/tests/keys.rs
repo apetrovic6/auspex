@@ -32,6 +32,7 @@ const SCREEN: Screen = Screen {
     matches: 3,
     listing_for: None,
     rows: 18,
+    nothing_shown: false,
     act: false,
     confirm: None,
 };
