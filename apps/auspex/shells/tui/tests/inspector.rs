@@ -409,6 +409,7 @@ async fn esc_and_quit_leave_no_nix_behind() {
     let demo = Demo {
         inspect_with: Some(auspex_effects::inspect::Params {
             program: nix.into_os_string(),
+            git: "git".into(),
             timeout: PATIENT,
             max_memory_mib: 256,
         }),
@@ -457,6 +458,17 @@ async fn an_option_across_the_machines() {
     expect_file("snapshots", "compare_80.txt", &narrow);
     let wide = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 120, 40);
     expect_file("snapshots", "compare_120.txt", &wide);
+
+    // `D` on the reference: deployed beside pending.
+    v.keys("D").await;
+    let pair = v.inspector().compare.expect("the pair");
+    let said: Vec<&str> = pair.rows.iter().map(|r| r.verdict.word()).collect();
+    assert_eq!(said, ["reference", "differs"]);
+    expect_file("snapshots", "compare_deployed_80.txt", &v.frame());
+    let wide = render(&v.shell.view(), &mut v.ui, &v.keymap, &[], 120, 40);
+    expect_file("snapshots", "compare_deployed_120.txt", &wide);
+    v.keys("D").await;
+    assert!(!v.inspector().compare.expect("the machines").deployed);
 
     // Esc is back where `c` was pressed.
     v.key(KeyCode::Esc).await;
@@ -526,6 +538,7 @@ async fn a_comparison_left_or_quit_leaves_no_nix_behind() {
     let demo = Demo {
         inspect_with: Some(auspex_effects::inspect::Params {
             program: nix.into_os_string(),
+            git: "git".into(),
             timeout: PATIENT,
             max_memory_mib: 256,
         }),

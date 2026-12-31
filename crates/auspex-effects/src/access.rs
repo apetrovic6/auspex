@@ -18,7 +18,8 @@ use auspex_domain::text::sanitize_line;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::{GitFailure, GitParams, git_offline};
+use crate::cache::GitParams;
+use crate::deployed::{self, Deployed};
 use crate::inspect::clean;
 use crate::nix::{FlakeRef, STDERR_CAP};
 use crate::preflight::tree_state;
@@ -75,34 +76,27 @@ fn reason(stderr: &[u8], died: bool) -> String {
     first.strip_prefix("error: ").unwrap_or(first).to_owned()
 }
 
-/// The exact argv (after the program) of one side's evaluation.
+/// The exact argv (after the program) of one side's evaluation. The deployed one (`locked`)
+/// takes its inputs from the commit's lock file or fails; the other writes no lock file.
 #[must_use]
-pub fn eval_argv(installable: &str) -> Vec<String> {
+pub fn eval_argv(installable: &str, locked: bool) -> Vec<String> {
     let mut argv = vec!["eval".to_owned(), "--json".to_owned()];
     argv.extend(offline::ARGS.map(str::to_owned));
-    argv.extend(
-        [
-            "--no-write-lock-file",
-            "--apply",
-            &nix_apply(),
-            "--",
-            installable,
-        ]
-        .map(str::to_owned),
+    argv.push(
+        if locked {
+            deployed::LOCKED_ONLY
+        } else {
+            "--no-write-lock-file"
+        }
+        .to_owned(),
     );
+    argv.extend(["--apply", &nix_apply(), "--", installable].map(str::to_owned));
     argv
 }
 
 /// What is left of the one budget.
 fn left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
-}
-
-/// The flake as it was at `commit`.
-fn at_commit(flake: &FlakeRef, commit: &DeployedCommit) -> String {
-    let reference = flake.shallow_safe();
-    let joiner = if reference.contains('?') { '&' } else { '?' };
-    format!("{reference}{joiner}rev={}", commit.id())
 }
 
 /// `HEAD`'s commit when no tracked file has changes: then the worktree, which the pending side
@@ -138,35 +132,19 @@ pub async fn access(
     if machine.contains(['"', '\\', '$']) || machine.chars().any(char::is_control) {
         return Ok(Err("the machine's name cannot be named to nix".to_owned()));
     }
-    if commit.dirty() {
-        return Ok(Err(
-            "it was deployed from a tree with uncommitted changes".to_owned()
-        ));
-    }
-    let (true, Some(dir)) = (flake.is_git(), flake.local_dir()) else {
-        return Ok(Err(
-            "the fleet is not a local git repository, so the deployed commit cannot be read"
-                .to_owned(),
-        ));
+    let found = deployed::find(params.git, left(deadline), flake, commit, cancel).await?;
+    let Deployed { reference, dir } = match found {
+        Ok(found) => found,
+        Err(why) => return Ok(Err(clip(&why))),
     };
     let mut git = GitParams::new();
     git.program = params.git;
     git.timeout = left(deadline);
-    let object = format!("{}^{{commit}}", commit.id());
-    let args = ["rev-parse", "--verify", "--quiet", &object];
-    match git_offline(&git, &dir, &args, 4096, cancel).await? {
-        Ok(out) if out.strip_suffix(b"\n") == Some(commit.id().as_bytes()) => {}
-        Ok(_) | Err(GitFailure::Exited { code: Some(1), .. }) => {
-            return Ok(Err(format!(
-                "the deployed commit {} is not in the local fleet checkout",
-                commit.id().get(..8).unwrap_or_default()
-            )));
-        }
-        Err(e) => return Ok(Err(clip(&e.into_message()))),
-    }
-    git.timeout = left(deadline);
     let before = clean_head(&git, &dir, cancel).await?.ok().flatten();
-    let old = installable(&at_commit(flake, commit), machine);
+    if let Err(why) = locked(params, &reference, deadline, cancel).await? {
+        return Ok(Err(why));
+    }
+    let old = installable(&reference, machine);
     let new = installable(flake.as_str(), machine);
     let old = match side(params, "deployed", &old, deadline, cancel).await? {
         Ok(c) => c,
@@ -192,6 +170,45 @@ pub async fn access(
     Ok(Ok((old, new, tree)))
 }
 
+fn not_in_the_store(which: &str) -> String {
+    format!(
+        "an input of the {which} configuration is no longer in the store, \
+         and auspex does not fetch"
+    )
+}
+
+/// Refuses a deployed commit whose lock file misses an input: nix would read it as it is today.
+async fn locked(
+    params: &AccessParams<'_>,
+    reference: &str,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Result<(), String>, Cancelled> {
+    let what = "reading the deployed commit's lock file";
+    let memory = address_space_limit(params.max_memory_mib);
+    let locked = deployed::locks_all(
+        params.nix,
+        reference,
+        params.max_memory_mib,
+        memory,
+        deadline,
+        cancel,
+    )
+    .await?;
+    Ok(locked.map_err(|why| match why {
+        deployed::NotLocked::Spawn(e) => clip(&spawn_error(what, params.nix, &e)),
+        deployed::NotLocked::Refused(why) => why.to_owned(),
+        deployed::NotLocked::Failed(status, stderr) => {
+            if offline::wanted_the_network(&lossy(&stderr)) {
+                not_in_the_store("deployed")
+            } else {
+                let why = reason(&stderr, status.code().is_none());
+                clip(&format!("{what} {}: {why}", describe_status(Some(status))))
+            }
+        }
+    }))
+}
+
 async fn side(
     params: &AccessParams<'_>,
     which: &str,
@@ -204,7 +221,7 @@ async fn side(
         Ok(c) => c,
         Err(e) => return Ok(Err(clip(&spawn_error(&what, params.nix, &e)))),
     };
-    cmd.args(eval_argv(installable));
+    cmd.args(eval_argv(installable, which == "deployed"));
     let _no_hg = match offline::env(&mut cmd) {
         Ok(guard) => guard,
         Err(e) => return Ok(Err(clip(&format!("{what} was not started: {e}")))),
@@ -221,10 +238,7 @@ async fn side(
     let failed = |how: String| {
         let stderr = lossy(&ran.stderr);
         if offline::wanted_the_network(&stderr) {
-            return Err(format!(
-                "an input of the {which} configuration is no longer in the store, \
-                 and auspex does not fetch"
-            ));
+            return Err(not_in_the_store(which));
         }
         // Killed by a signal, a trace line may be where it stopped and not an error.
         let died = matches!(&ran.end, End::Exited(s) if s.code().is_none());

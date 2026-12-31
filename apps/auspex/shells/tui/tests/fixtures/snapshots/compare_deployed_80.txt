@@ -1,0 +1,24 @@
+┌ compare alfrost at 6a2f1c0e: config.networking.firewall.enable ──────────────┐
+│2 of 2 · rev 9f3c2a1 + uncommitted changes                                    │
+│> deployed  reference       false                                             │
+│  pending   differs         true                                              │
+│                                                                              │
+│──────────────────────────────────────────────────────────────────────────────│
+│false                                                                         │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│↑↓ move  v reveal  r again  x skip  D/esc machines                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

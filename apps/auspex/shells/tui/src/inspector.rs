@@ -259,6 +259,7 @@ impl Inspector {
             KeyCode::Char('q' | 'h') if !key.ctrl => return send(InspectEvent::Back),
             KeyCode::Char('v') if !key.ctrl => return send(InspectEvent::Reveal),
             KeyCode::Char('x') if !key.ctrl => return send(InspectEvent::GiveUp),
+            KeyCode::Char('D') if !key.ctrl => return send(InspectEvent::Deployed),
             _ => {}
         }
         let mut keys = pending;
@@ -681,7 +682,11 @@ impl Inspector {
             let text = format!("{} evaluating {m}", spinner(ticks));
             Line::from(Span::styled(cut(&text, width), theme.style(Role::Warning)))
         }));
-        lines.push(dim("↑↓ move  v reveal  r again  x skip  esc back"));
+        lines.push(dim(if compare.deployed {
+            "↑↓ move  v reveal  r again  x skip  D/esc machines"
+        } else {
+            "↑↓ move  v reveal  r again  x skip  D deployed  esc back"
+        }));
         keep_last(&mut lines, height);
         frame.render_widget(Paragraph::new(lines), inner);
     }

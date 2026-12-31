@@ -197,6 +197,7 @@ fn found(shell: &mut Shell, request: &mut Request<InspectRequest>, text: &str) {
         source: None,
         node: Ok(Value::Compared(Box::new(Compared::Value {
             text: text.to_owned(),
+            rootless: None,
             secret: false,
         }))),
         loaded: Some(Loaded {
@@ -287,4 +288,153 @@ fn c_on_the_root_compares_nothing() {
     );
     let inspector = shell.view().inspector.unwrap();
     assert!(inspector.notice.unwrap().contains("move to one"));
+}
+
+const REVISION: &str = "1234567890123456789012345678901234567890";
+
+/// The comparison open with the reference answered, the second machine's question out, and the
+/// cursor this many rows down; every machine's probe has `revision`.
+fn compared_with(revision: &str, down: isize) -> (Shell, Request<InspectRequest>, String) {
+    let (mut shell, _child) = opened();
+    for m in ["terra", "luna", "sol"] {
+        shell.probe(
+            m,
+            observed(
+                &path('a', "nixos-system-old"),
+                &format!("configuration_revision={revision}\n"),
+            ),
+        );
+    }
+    send(&mut shell, InspectEvent::Move(1));
+    send(&mut shell, InspectEvent::Compare);
+    let (mut first, _) = compared(&mut shell);
+    found(&mut shell, &mut first, "1");
+    let (second, other) = compared(&mut shell);
+    send(&mut shell, InspectEvent::Move(down));
+    (shell, second, other)
+}
+
+#[test]
+fn d_leaves_the_machines_run_for_the_one_under_the_cursor_and_comes_back() {
+    let (mut shell, second, other) = compared_with(REVISION, 1);
+    send(&mut shell, InspectEvent::Deployed);
+    assert_eq!(shell.cancels, [second.operation.id]);
+    let look = take(&mut shell);
+    let InspectOp::Compare {
+        machine,
+        at,
+        look: only,
+        reveal,
+        ..
+    } = look.operation.op.clone()
+    else {
+        panic!("not a question of D");
+    };
+    assert_eq!(machine, other);
+    assert_eq!(at.expect("the commit").id(), REVISION);
+    assert!(only && !reveal);
+    let view = shell.view().inspector.unwrap().compare.unwrap();
+    assert!(view.deployed);
+    assert_eq!(view.title, format!("{other} at 12345678: config.a"));
+
+    // `D` again, or Esc, is back at the machines, whose run goes on.
+    for back in [InspectEvent::Deployed, InspectEvent::Back] {
+        shell.cancels.clear();
+        let id = if back == InspectEvent::Back {
+            send(&mut shell, InspectEvent::Deployed);
+            take(&mut shell).operation.id
+        } else {
+            look.operation.id
+        };
+        send(&mut shell, back);
+        assert!(shell.cancels.contains(&id));
+        let view = shell.view().inspector.unwrap().compare.unwrap();
+        assert!(!view.deployed);
+        assert_eq!(view.cursor, 1);
+        let (_again, asked) = compared(&mut shell);
+        assert_eq!(asked, other);
+    }
+}
+
+#[test]
+fn d_refuses_in_the_option_diffs_words() {
+    for (revision, words) in [
+        ("", "the machine records no configuration revision"),
+        (
+            "main",
+            "the machine's configuration revision is not a commit",
+        ),
+        (
+            "1234567890123456789012345678901234567890-dirty",
+            "it was deployed from a tree with uncommitted changes",
+        ),
+    ] {
+        let (mut shell, _second, _) = compared_with(revision, 0);
+        send(&mut shell, InspectEvent::Deployed);
+        assert_eq!(shell.inspects.len(), 0, "nothing is asked");
+        let view = shell.view().inspector.unwrap().compare.unwrap();
+        assert_eq!(view.detail, [words]);
+        assert_eq!(view.note.as_deref(), Some("cannot compare"));
+    }
+    let (mut shell, _child) = comparing();
+    send(&mut shell, InspectEvent::Deployed);
+    let view = shell.view().inspector.unwrap().compare.unwrap();
+    assert_eq!(view.detail, ["the machine was not observed"]);
+}
+
+#[test]
+fn d_outside_a_comparison_does_nothing_and_closing_cancels_it() {
+    let (mut shell, _child) = opened();
+    send(&mut shell, InspectEvent::Deployed);
+    assert!(shell.view().inspector.unwrap().compare.is_none());
+    assert_eq!(shell.inspects.len(), 0);
+
+    let (mut shell, _second, _) = compared_with(REVISION, 0);
+    send(&mut shell, InspectEvent::Deployed);
+    let look = take(&mut shell);
+    send(&mut shell, InspectEvent::Close);
+    assert!(shell.cancels.contains(&look.operation.id));
+}
+
+#[test]
+fn d_refuses_a_mac() {
+    let mut shell = Shell::new();
+    shell.start_with(
+        bare_config(),
+        r#"{
+          "luna": {"deploy": {"targetHost": "root@192.168.1.11"}},
+          "mini": {"machineClass": "darwin", "deploy": {"targetHost": "root@192.168.1.13"}}
+        }"#,
+    );
+    for m in ["luna", "mini"] {
+        shell.probe(
+            m,
+            observed(
+                &path('a', "nixos-system-old"),
+                &format!("configuration_revision={REVISION}\n"),
+            ),
+        );
+    }
+    send(&mut shell, InspectEvent::Open);
+    let mut root = take(&mut shell);
+    shell.resolve(
+        &mut root,
+        Answer {
+            source: None,
+            node: Ok(Value::Set {
+                total: 1,
+                names: vec!["a".to_owned()],
+            }),
+            loaded: None,
+        },
+    );
+    send(&mut shell, InspectEvent::Move(1));
+    send(&mut shell, InspectEvent::Compare);
+    shell.inspects.clear();
+    send(&mut shell, InspectEvent::Move(1));
+    send(&mut shell, InspectEvent::Deployed);
+    let view = shell.view().inspector.unwrap().compare.unwrap();
+    assert!(view.title.starts_with("mini:"), "{}", view.title);
+    assert_eq!(view.detail, ["nix-darwin machines are not supported"]);
+    assert_eq!(shell.inspects.len(), 0, "nothing is asked of a Mac");
 }

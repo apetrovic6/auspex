@@ -59,7 +59,12 @@ fn fakes(t: &Tools, git_body: &str, nix_body: &str) -> Fakes {
     let nix = t.script(
         dir.path(),
         "nix",
-        &format!("printf '%s\\n' \"$@\" >> '@dir@/nix-argv'\n{nix_body}"),
+        // The lock question succeeds unless a test writes what it does into `metadata`.
+        &format!(
+            "printf '%s\\n' \"$@\" >> '@dir@/nix-argv'\n\
+             case \"$*\" in *'flake metadata'*) \
+             [ -e '@dir@/metadata' ] && . '@dir@/metadata'; exit 0 ;; esac\n{nix_body}"
+        ),
     );
     let flake = FlakeRef::new(dir.path().join("fleet").to_str().unwrap()).unwrap();
     assert!(flake.is_git(), "{flake:?}");
@@ -73,7 +78,7 @@ fn fakes(t: &Tools, git_body: &str, nix_body: &str) -> Fakes {
 
 /// Has [`ID`], which is also `HEAD`, with a clean tree.
 const HAS_IT: &str = "case \"$*\" in *status*) printf '## main\\0' ;; *config*) ;; \
-     *) echo 0123456789abcdef0123456789abcdef01234567 ;; esac";
+     *is-shallow*) echo false ;; *) echo 0123456789abcdef0123456789abcdef01234567 ;; esac";
 
 async fn ask_with(
     f: &Fakes,
@@ -111,12 +116,19 @@ async fn one_offline_eval_per_side_at_the_commit_and_as_the_fleet_is() {
     assert_eq!(installables.len(), 2, "{argv}");
     assert!(installables[0].contains(&format!("rev={ID}#nixosConfigurations.\"box\"")));
     assert!(!installables[1].contains("rev="), "{installables:?}");
-    for flag in ["--offline", "--no-write-lock-file", "--json"] {
-        assert_eq!(argv.lines().filter(|l| *l == flag).count(), 2, "{flag}");
+    for (flag, times) in [
+        // The two evaluations and the lock question before them.
+        ("--offline", 3),
+        ("--json", 2),
+        // The deployed side takes the lock file as it is; the pending one writes none.
+        ("--no-update-lock-file", 2),
+        ("--no-write-lock-file", 1),
+    ] {
+        assert_eq!(argv.lines().filter(|l| *l == flag).count(), times, "{flag}");
     }
     let git = fs::read_to_string(f.dir.path().join("git-argv")).unwrap();
     // The commit, then the tree before and after the two evaluations.
-    assert_eq!(git.lines().count(), 7, "{git}");
+    assert_eq!(git.lines().count(), 8, "{git}");
     assert!(git.contains("rev-parse --verify"), "{git}");
     assert!(!git.contains("fetch"), "{git}");
 }
@@ -474,13 +486,13 @@ async fn an_answer_names_its_tree_only_when_that_was_clean_and_did_not_move() {
     assert_eq!(tree(HAS_IT).await.as_deref(), Some(ID));
     let dirty = format!(
         "case \"$*\" in *status*) printf '## main\\0 M flake.nix\\0' ;; *config*) ;; \
-         *) echo {ID} ;; esac"
+         *is-shallow*) echo false ;; *) echo {ID} ;; esac"
     );
     assert_eq!(tree(&dirty).await, None);
     // `HEAD` is another commit the second time it is read.
     let moving = format!(
         "case \"$*\" in *status*) printf '## main\\0' ;; *config*) ;; \
-         *'rev-parse --verify HEAD'*) \
+         *is-shallow*) echo false ;; *'rev-parse --verify HEAD'*) \
          if [ -e '@dir@/seen' ]; then echo 89abcdef0123456789abcdef0123456789abcdef; else echo {ID}; : > '@dir@/seen'; fi ;; \
          *) echo {ID} ;; esac"
     );
@@ -689,5 +701,157 @@ async fn real_nix_makes_no_request_for_an_input_that_is_not_in_the_store() {
         .unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{input}: {why}");
         assert!(why.contains("no longer in the store"), "{input}: {why}");
+    }
+}
+
+const WARNING: &str = "echo \"warning: not writing lock file of flake 'git+file:///x' because it \
+    has an unlocked input ('git+file:///dep')\" >&2";
+
+/// The lock question refuses, also where nix only warns and succeeds, and nothing is evaluated.
+#[tokio::test]
+async fn a_deployed_commit_that_does_not_lock_its_inputs_cannot_be_compared() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let stale = "echo \"error: flake 'git+file:///x' requires lock file changes but they're not \
+        allowed due to '--no-update-lock-file'\" >&2; exit 1";
+    // Only the end of stderr is kept: a warning before that much is not seen.
+    let flood = format!(
+        "{WARNING}; i=0; while [ $i -lt 1500 ]; do \
+         echo 'trace: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done"
+    );
+    for (metadata, words) in [
+        (WARNING, "the deployed commit does not lock all its inputs"),
+        (
+            stale,
+            "the deployed commit's lock file is not up to date with its flake.nix",
+        ),
+        (
+            flood.as_str(),
+            "nix printed too much to tell what the deployed commit locks",
+        ),
+    ] {
+        let f = fakes(&t, HAS_IT, "@cat@ '@dir@/answer'");
+        fs::write(f.dir.path().join("metadata"), metadata).unwrap();
+        assert_eq!(ask(&f, ID).await.unwrap_err(), words);
+        let argv = fs::read_to_string(f.dir.path().join("nix-argv")).unwrap();
+        assert!(!argv.lines().any(|l| l == "eval"), "{argv}");
+        assert!(argv.contains("warn-dirty\ntrue\n"), "{argv}");
+    }
+}
+
+/// A `nix` with flakes on, as a user's `nix.conf` has them, and with `warn-dirty` off, which
+/// hides the warning the lock question looks for unless auspex turns it on again.
+fn quiet_nix(t: &Tools, dir: &Path, nix: &std::ffi::OsStr) -> PathBuf {
+    let program = find_on_path(nix.to_str().unwrap()).unwrap();
+    t.script(
+        dir,
+        "nix",
+        &format!(
+            "exec '{}' --extra-experimental-features 'nix-command flakes' \
+             --option warn-dirty false \"$@\"",
+            program.display()
+        ),
+    )
+}
+
+/// The real `nix`: an input of this computer that moved on would be read as it is today.
+#[tokio::test]
+async fn real_nix_refuses_a_deployed_commit_that_does_not_lock_its_inputs() {
+    let Some((nix, required)) = common::real_nix() else {
+        eprintln!("SKIPPED: nix is not on PATH");
+        return;
+    };
+    if find_on_path("git").is_none() {
+        assert!(!required, "git is not on PATH");
+        eprintln!("SKIPPED: git is not on PATH");
+        return;
+    }
+    // The comparison relies on the user's nix.conf for flakes; the check's nix has none.
+    let Some(t) = tools(&[]) else { return };
+    let dep = tempdir();
+    git(dep.path(), &["init", "-q", "-b", "main"]);
+    let commit = |dir: &Path| {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "c"]);
+        git(dir, &["rev-parse", "HEAD"])
+    };
+    fs::write(dep.path().join("v"), "22").unwrap();
+    commit(dep.path());
+    let repo = tempdir();
+    git(repo.path(), &["init", "-q", "-b", "main"]);
+    let text = flake(22, &[]).replace(
+        "  outputs = _: {",
+        &format!(
+            "  inputs.dep = {{ url = \"git+file://{}\"; flake = false; }};\n  outputs = _: {{",
+            dep.path().display()
+        ),
+    );
+    fs::write(repo.path().join("flake.nix"), text).unwrap();
+    fs::create_dir_all(repo.path().join("keys/me")).unwrap();
+    fs::write(repo.path().join("keys/me/root.pub"), "").unwrap();
+    let deployed = commit(repo.path());
+    fs::write(dep.path().join("v"), "2222").unwrap();
+    commit(dep.path());
+
+    let bin = tempdir();
+    let flakes = quiet_nix(&t, bin.path(), &nix);
+    let params = AccessParams {
+        nix: flakes.as_os_str(),
+        git: "git".as_ref(),
+        timeout: Duration::from_secs(600),
+        max_memory_mib: 4096,
+    };
+    let why = access(
+        &params,
+        &FlakeRef::new(repo.path().to_str().unwrap()).unwrap(),
+        "box",
+        &DeployedCommit::parse(&deployed).unwrap(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        why,
+        "the deployed commit's lock file is not up to date with its flake.nix"
+    );
+    assert_eq!(
+        git(repo.path(), &["status", "--porcelain"]),
+        "",
+        "nothing written"
+    );
+
+    // An input with uncommitted changes cannot be locked: nix only warns and succeeds.
+    fs::write(dep.path().join("v"), "dirty").unwrap();
+    let why = access(
+        &params,
+        &FlakeRef::new(repo.path().to_str().unwrap()).unwrap(),
+        "box",
+        &DeployedCommit::parse(&deployed).unwrap(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(why, "the deployed commit does not lock all its inputs");
+}
+
+/// A shallow checkout is read as one; a `git` that cannot say refuses, with its reason.
+#[tokio::test]
+async fn whether_the_checkout_is_shallow_is_asked_of_git() {
+    let Some(t) = tools(&["cat"]) else { return };
+    let git =
+        |answer: &str| format!("case \"$*\" in *is-shallow*) {answer}; exit ;; esac; {HAS_IT}");
+    for (answer, shallow) in [("echo true", true), ("echo false", false)] {
+        let f = fakes(&t, &git(answer), "@cat@ '@dir@/answer'");
+        ask(&f, ID).await.unwrap();
+        let argv = fs::read_to_string(f.dir.path().join("nix-argv")).unwrap();
+        let deployed = argv.lines().find(|l| l.contains("rev=")).unwrap();
+        assert_eq!(deployed.contains("shallow=1"), shallow, "{deployed}");
+    }
+    for answer in ["echo perhaps", "echo 'fatal: odd' >&2; exit 128"] {
+        let f = fakes(&t, &git(answer), "@cat@ '@dir@/answer'");
+        let why = ask(&f, ID).await.unwrap_err();
+        assert!(why.contains("whether the checkout is shallow"), "{why}");
+        assert!(!f.dir.path().join("nix-argv").exists(), "{why}");
     }
 }

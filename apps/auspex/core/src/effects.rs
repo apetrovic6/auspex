@@ -579,6 +579,10 @@ pub enum InspectOp {
         path: auspex_domain::inspect::Path,
         /// Whether what looks secret may be sent.
         reveal: bool,
+        /// The deployed commit, for the deployed side of `D` and its first look.
+        at: Option<auspex_domain::behind::DeployedCommit>,
+        /// Only which state the flake is in (with `at`: whether that commit can be read).
+        look: bool,
     },
     /// End the evaluator. Not answered.
     Close,

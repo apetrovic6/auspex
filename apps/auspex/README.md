@@ -178,6 +178,11 @@ then says the fleet keeps changing. The look at the tree after the two evaluatio
 5 s of its own; if it fails all the same, what was found still counts (a lockout asks for the
 name), the dialog says the tree may have changed, and the answer is not reused.
 
+The deployed commit's lock file has to have all its inputs and be up to date with its
+`flake.nix`, or it is "cannot compare": nix would read a missing one as it is today. auspex asks
+`nix flake metadata` for this before the two evaluations (see `D` in the config inspector for
+which lock files that refuses).
+
 **No network.** `git` may use only the `file` protocol, nix's downloads go to a proxy that is
 not there, and nix may build nothing. Mercurial is not run: the `hg` nix finds is one of auspex's
 that only fails, and where that one cannot be run (a temporary directory mounted `noexec`) nix is
@@ -1119,7 +1124,7 @@ another machine, the end of an update of its machine or quitting closes it. `J` 
 | `v` | show a hidden value, or hide it again |
 | `p` | where the value was set (see below) |
 | `f` | what each file sets (see below) |
-| `c` | the option across machines (see below) |
+| `c` | the option across machines (see below); `D` there: deployed against pending |
 | Esc, `q` | leave (`Ctrl-C` quits auspex) |
 
 Opening a node evaluates its children one at a time; nothing below them is touched until you open it.
@@ -1217,7 +1222,7 @@ there is a value, not what it is.
 
 Each machine is evaluated by a `nix repl` of its own, one after the other, with the inspector's time
 and memory limits, so a run takes about as long as loading the flake once per machine. These repls
-**neither fetch nor build** (the rules of the option diff, `D`): a machine that would need either is
+**neither fetch nor build** (the rules of the option diff of the update question and `d`): a machine that would need either is
 `not known`. Neither runs Mercurial: `nix` finds an `hg` of auspex's that only fails, so a flake that
 needs `hg` run (an `hg` flake input or `fetchMercurial` that is not in the store yet, or a fleet that
 is itself an `hg` repository) cannot be compared. The tree's own repl is not under those rules. If the flake changes during a run every
@@ -1225,6 +1230,42 @@ verdict becomes `not known`. `x` leaves the machine being evaluated, `r` runs ag
 and ends the evaluator. `c` on a group of options says to open one. Nothing is compared unless you
 press `c`: not from `--json` and not from a refresh. It only reads, so it takes no lock and ignores
 freezes and act mode.
+
+**Deployed against pending: `D`.** In the comparison, `D` shows the option for the machine under
+the cursor (the inspected one unless you moved) twice: `deployed`, the flake at the commit the
+machine runs, as the reference, and `pending`, the checkout as it is now, uncommitted changes to
+tracked files included. The title names the commit; it is read when `D` is pressed, so a deploy
+during the run cannot mix two. `D`, Esc, `q`, left or `h` go back to the machines, whose run goes on.
+
+The verdicts are those of the comparison, with these additions:
+
+- A machine that was not observed, records no revision or one that is no commit id, was deployed
+  from a tree with uncommitted changes, runs nix-darwin, or whose commit is not in the local fleet
+  checkout (auspex does not fetch it; a shallow clone lacks the older ones) shows `cannot compare`
+  and the reason. So does a fleet that is not a local git repository. It is never "no change", and
+  nothing is guessed from the closure.
+- A deployed commit whose lock file does not have all its inputs shows `cannot compare`: nix
+  would take the missing ones as they are today. So does one with an input that cannot be locked,
+  such as a repository with uncommitted changes.
+- So does a lock file that is not up to date with its `flake.nix`, as nix sees it: one with an
+  input `flake.nix` no longer has, or (as far as is known) a relative `path:` input as an older
+  nix wrote it, though nothing is missing from either.
+- In a shallow checkout the number of commits (`self.revCount`) is not known to nix, on either
+  side. In any other checkout the deployed side has the count of its commit; a tree with
+  uncommitted changes has none. So in a shallow checkout with uncommitted changes
+  `self.revCount or 0` is 0 on both sides, and `equal`.
+- Each side has its own copy of the fleet in the store, and its own lock file. A value that names
+  its own copy (`toString ./file`) is compared with that path replaced: if the two are then alike
+  it is `not known: same place in the source, maybe other content`. A derivation made from a file
+  of the fleet, or a text like `baseNameOf ./.`, `differs` whenever the source does, as for nix.
+- If one side fails, its row says why, the other keeps its value, and there is no verdict.
+- The checkout is looked at before the two sides and after them; if it changed in between, both
+  rows are `not known`. A pending value has no verdict until that second look.
+- `v` does not carry over from the machines to `D`, nor back.
+
+It asks `nix` four times, one after the other (the checkout, the two sides, the checkout again),
+under the comparison's rules: no fetching, no building, no `hg`. The first look also asks
+`nix flake metadata` of the deployed commit, for its lock file.
 
 **Secrets.** A value whose name, or an enclosing name, looks like a password, passphrase, secret,
 token, private or preshared key (`psk`), API or access key, credential, cookie, has `pw` as a word,

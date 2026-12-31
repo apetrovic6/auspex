@@ -129,6 +129,7 @@ pub mod behind;
 pub mod cache;
 pub mod clan;
 pub mod closure;
+mod deployed;
 pub mod deploylog;
 pub mod desktop;
 pub mod dns;

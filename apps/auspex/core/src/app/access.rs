@@ -138,7 +138,18 @@ fn key(model: &Model, machine: &str) -> Result<(Key, DeployedCommit), String> {
     let Some(EvalOutcome::Success(eval)) = &row.eval else {
         return Err("the pending system is not evaluated".to_owned());
     };
-    let Some(ProbeOutcome::Observed(observed)) = &row.probe else {
+    let commit = deployed_commit(row.probe.as_ref())?;
+    let key = Key {
+        machine: machine.to_owned(),
+        commit: commit.id().to_owned(),
+        pending: eval.out_path.as_str().to_owned(),
+    };
+    Ok((key, commit))
+}
+
+/// The commit the probe says the machine runs, or why its source cannot be read.
+pub(super) fn deployed_commit(probe: Option<&ProbeOutcome>) -> Result<DeployedCommit, String> {
+    let Some(ProbeOutcome::Observed(observed)) = probe else {
         return Err("the machine was not observed".to_owned());
     };
     let Some(revision) = observed.configuration_revision.as_deref() else {
@@ -150,12 +161,7 @@ fn key(model: &Model, machine: &str) -> Result<(Key, DeployedCommit), String> {
     if commit.dirty() {
         return Err("it was deployed from a tree with uncommitted changes".to_owned());
     }
-    let key = Key {
-        machine: machine.to_owned(),
-        commit: commit.id().to_owned(),
-        pending: eval.out_path.as_str().to_owned(),
-    };
-    Ok((key, commit))
+    Ok(commit)
 }
 
 fn compared(model: &Model, machine: &str, sides: &Sides) -> AccessDiff {
