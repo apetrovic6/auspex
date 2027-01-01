@@ -1,9 +1,10 @@
 ┌ machines (18) ───────────────────────┐
 │┌ flake inputs: 6 · oldest 423 d, …──┐│
 ││An age is the date of the locked    ││
-││commit: not when the lock was       ││
-││updated, and not whether anything   ││
-││newer exists.                       ││
+││commit (for a tarball or a path, of ││
+││its newest file): not when the lock ││
+││was updated, and not whether        ││
+││anything newer exists.              ││
 ││private  unknown                    ││
 ││  -  -  path:/etc/private           ││
 ││disko  423 d  pinned                ││
@@ -23,7 +24,6 @@
 ││nixpkgs-stable                      ││
 ││  follows clan-core/nixpkgs         ││
 ││and 2 transitive inputs, not listed ││
-││                                    ││
 │└r again  q/esc close ───────────────┘│
 └──────────────────────────────────────┘
 fleet demo:omnissiah

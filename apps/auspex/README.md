@@ -1118,16 +1118,22 @@ name, the age and date of what is locked, the short revision, and where it comes
 an unknown age are on top, then the oldest first, then those that only `follows` another. The title
 says how many inputs there are and the oldest age; inputs of inputs are only a number.
 
-**An age is the date of the locked commit** (`locked.lastModified`), not when the lock was updated
-and not whether anything newer exists. A date later than this computer's clock is said to be in the
+**An age is the date of the locked commit (for a tarball or a path, of its newest file)**
+(`locked.lastModified`), not when the lock was updated and not whether anything newer exists. A date later than this computer's clock is said to be in the
 future. `pinned` means the flake itself names the revision (`rev`, or a `ref` that is a full commit
 id), so an update of the lock leaves the input where it is.
 
 It reads that one file and nothing else: no network, no nix, no git, nothing written, and it needs
-no act mode. A symlink, anything but a regular file and a file over 16 MiB are refused. Only lock
-version 7 is read. A remote flake reference, or one with a query such as `?dir=`, is not followed.
-User info and query strings of URLs are never shown. At most 500 rows are listed (the oldest).
+no act mode. A symlink, anything but a regular file, a file over 1 MiB and a name over 1,000 bytes
+are refused. Only lock version 7 is read. A remote flake reference, or one with a query such as
+`?dir=`, is not followed. At most 500 rows are listed (the oldest).
 `r` reads again, `q` or `Esc` closes. It is not part of `--json`.
+
+An address is shown without user info, query and fragment, or as `(hidden)` when it is not certain
+where those end: a `/`, `?` or `#` before the last `@`, an encoded `@`, `?` or `#`, or a `:` with no
+port number after the host. A path and a ref are shown as written. **Limits:** a token that is part
+of a URL's path (a segment, `;token=` or `&token=`) is shown, and so is a password that is all
+digits in an address with no `@`.
 
 ## A machine's history: `H`
 

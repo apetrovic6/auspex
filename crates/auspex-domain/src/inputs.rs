@@ -2,11 +2,13 @@
 //! where it comes from, and whether an update of the lock would move it.
 //!
 //! The file is anyone's to write, so nothing in it is trusted: every string is made safe and cut,
-//! user info and query strings never leave this module, `follows` paths are walked with a step
-//! budget (they can loop), and the number of rows is capped.
+//! an address is shown right or as `(hidden)`, never with its user info or query, `follows` paths
+//! are walked with a step budget (they can loop), long names are refused, and the number of rows
+//! is capped.
 //!
-//! An age is that of the **locked commit** (`locked.lastModified`). It says neither when the lock
-//! was updated nor whether anything newer exists.
+//! An age is that of `locked.lastModified`: the date of the locked commit, and for a tarball or a
+//! path that of its newest file. It says neither when the lock was updated nor whether anything
+//! newer exists.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -28,6 +30,13 @@ const MAX_SOURCE: usize = 200;
 
 /// The most steps (and waiting path segments) one `follows` path is walked.
 const MAX_STEPS: usize = 1000;
+
+/// The longest node or input name read. Every step of a `follows` compares names, so a huge one
+/// would buy minutes of work with a small file; real ones are a few dozen bytes.
+const MAX_NAME_BYTES: usize = 1000;
+
+/// What is said when `stop` ends the work.
+const STOPPED: &str = "reading flake.lock timed out";
 
 /// The last second of the year 9999: a later time is not a date.
 const MAX_TIME: i64 = 253_402_300_799;
@@ -129,28 +138,64 @@ fn cut(text: &str, max: usize) -> String {
     out
 }
 
-/// `text` without user info, query and fragment.
+/// Whether what follows a host is nothing or a port number. `user:secret` with no `@` is not.
+fn port_ok(authority: &str) -> bool {
+    let after = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((_, after)) => after,
+            None => return false,
+        },
+        None => authority.find(':').map_or("", |at| &authority[at..]),
+    };
+    after.is_empty()
+        || after
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// An address without user info, query and fragment, or `(hidden)`: never another address than
+/// the one written.
 ///
-/// Careful rather than exact: a password may hold `/`, `?` or `#` unencoded, so everything up to
-/// the last `@` goes, and when a `?` or `#` stands before that `@` nothing of the address is
-/// shown.
+/// Where the user info ends is only certain when no `/`, `?` or `#` stands before the last `@`,
+/// and an encoded `@`, `?` or `#` may be one that was meant, so both hide the address.
 fn scrub(text: &str) -> String {
     let (scheme, rest) = match text.split_once("://") {
         Some((s, r))
-            if s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
+            if !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
         {
             (format!("{s}://"), r)
         }
-        _ => (String::new(), text),
+        Some(_) => return "(hidden)".to_owned(),
+        None => (String::new(), text),
     };
+    let hidden = || format!("{scheme}(hidden)");
+    let lower = rest.to_ascii_lowercase();
+    if ["%40", "%3f", "%23"].iter().any(|e| lower.contains(e)) {
+        return hidden();
+    }
     let rest = match rest.rfind('@') {
-        Some(at) if rest[..at].contains(['?', '#']) => return format!("{scheme}(hidden)"),
+        Some(at) if rest[..at].contains(['/', '?', '#']) => return hidden(),
         Some(at) => &rest[at + 1..],
         None => rest,
     };
-    let end = rest.find(['?', '#']).unwrap_or(rest.len());
-    format!("{scheme}{}", &rest[..end])
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    if !port_ok(&rest[..rest.find('/').unwrap_or(rest.len())]) {
+        return hidden();
+    }
+    format!("{scheme}{rest}")
+}
+
+/// What is no address (a path, a ref, a name) is left as it is, unless it holds one. Made safe
+/// first: a control character must not keep `://` from being seen.
+fn plain(text: &str) -> String {
+    let clean = sanitize_line(text);
+    if clean.contains("://") {
+        scrub(&clean)
+    } else {
+        clean
+    }
 }
 
 fn text<'a>(map: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
@@ -167,7 +212,7 @@ fn source(locked: Option<&Map<String, Value>>, original: Option<&Map<String, Val
         return String::new();
     };
     // Each part is scrubbed by itself, and the whole is cut.
-    let part = |key| get(key).map(scrub);
+    let part = |key| get(key).map(|t| scrub(&sanitize_line(t)));
     let out = match kind {
         "github" | "gitlab" | "sourcehut" => {
             let mut out = format!("{kind}:");
@@ -181,14 +226,14 @@ fn source(locked: Option<&Map<String, Value>>, original: Option<&Map<String, Val
             // The branch or tag the flake asks for; a commit id is the revision column's.
             if let Some(r) = text(original, "ref").filter(|r| !is_commit(r)) {
                 out.push('/');
-                out.push_str(&scrub(r));
+                out.push_str(&plain(r));
             }
             out
         }
         "indirect" => format!("flake:{}", part("id").unwrap_or_default()),
-        "path" => format!("path:{}", part("path").unwrap_or_default()),
+        "path" => format!("path:{}", get("path").map(plain).unwrap_or_default()),
         _ => {
-            let kind = scrub(kind);
+            let kind = scrub(&sanitize_line(kind));
             match part("url") {
                 Some(url) => format!("{kind} {url}"),
                 None => kind,
@@ -223,16 +268,24 @@ fn inputs_of<'a>(nodes: &'a Map<String, Value>, name: &str) -> Option<&'a Map<St
 }
 
 /// Walks a `follows` path from the root. A segment may itself be a `follows`, which is walked in
-/// its place, so the path can grow and can go round.
-fn resolve(nodes: &Map<String, Value>, root: &str, path: &[Value]) -> Target {
+/// its place, so the path can grow and can go round. `None` when `stop` said so.
+fn resolve(
+    nodes: &Map<String, Value>,
+    root: &str,
+    path: &[Value],
+    stop: &dyn Fn() -> bool,
+) -> Option<Target> {
     if path.len() > MAX_STEPS {
-        return Target::Loops;
+        return Some(Target::Loops);
     }
     let mut waiting: VecDeque<&Value> = path.iter().collect();
     let mut at = root;
     for _ in 0..MAX_STEPS {
+        if stop() {
+            return None;
+        }
         let Some(segment) = waiting.pop_front() else {
-            return Target::Found;
+            return Some(Target::Found);
         };
         let next = segment
             .as_str()
@@ -241,17 +294,41 @@ fn resolve(nodes: &Map<String, Value>, root: &str, path: &[Value]) -> Target {
             Some(Value::String(name)) if nodes.contains_key(name) => at = name,
             Some(Value::Array(inner)) => {
                 if inner.len() + waiting.len() > MAX_STEPS {
-                    return Target::Loops;
+                    return Some(Target::Loops);
                 }
                 for segment in inner.iter().rev() {
                     waiting.push_front(segment);
                 }
                 at = root;
             }
-            _ => return Target::Nowhere,
+            _ => return Some(Target::Nowhere),
         }
     }
-    Target::Loops
+    Some(Target::Loops)
+}
+
+/// Whether any name of a node or of an input, or in a `follows` path, is over the limit.
+fn long_name(nodes: &Map<String, Value>, stop: &dyn Fn() -> bool) -> Result<bool, String> {
+    let long = |s: &str| s.len() > MAX_NAME_BYTES;
+    for (name, node) in nodes {
+        if stop() {
+            return Err(STOPPED.to_owned());
+        }
+        let inputs = node.get("inputs").and_then(Value::as_object);
+        if long(name)
+            || inputs.into_iter().flatten().any(|(input, value)| {
+                long(input)
+                    || match value {
+                        Value::String(target) => long(target),
+                        Value::Array(path) => path.iter().filter_map(Value::as_str).any(long),
+                        _ => false,
+                    }
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Nodes reached from the root by name, the root left out.
@@ -293,12 +370,47 @@ impl Raw<'_> {
     }
 }
 
+/// A kept row, its `follows` walked.
+fn row(
+    nodes: &Map<String, Value>,
+    root: &str,
+    name: &str,
+    raw: Raw<'_>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Input, String> {
+    if stop() {
+        return Err(STOPPED.to_owned());
+    }
+    let locked = match raw {
+        Raw::Node(locked) => locked,
+        Raw::Missing => Locked::Missing,
+        Raw::Follows(path) => {
+            let joined = path
+                .iter()
+                .take(MAX_NAME)
+                .map(|s| s.as_str().unwrap_or("?"))
+                .collect::<Vec<_>>()
+                .join("/");
+            Locked::Follows {
+                target: resolve(nodes, root, path, stop).ok_or(STOPPED)?,
+                path: cut(&plain(&joined), MAX_NAME),
+            }
+        }
+    };
+    Ok(Input {
+        name: cut(&plain(name), MAX_NAME),
+        locked,
+    })
+}
+
 /// The direct inputs in the bytes of a `flake.lock`.
+///
+/// `stop` is asked between the steps of the work: when it says so, the work ends.
 ///
 /// # Errors
 ///
-/// A sentence saying why the file is not a lock file that can be read.
-pub fn parse_lock(bytes: &[u8]) -> Result<Inputs, String> {
+/// A sentence saying why the file is not a lock file that can be read, or that `stop` ended it.
+pub fn parse_lock(bytes: &[u8], stop: &dyn Fn() -> bool) -> Result<Inputs, String> {
     let broken = |what: &str| format!("flake.lock is broken: {what}");
     // serde_json stops at a nesting of 128, so a hostile file cannot exhaust the stack.
     let value: Value = serde_json::from_slice(bytes).map_err(|e| {
@@ -320,6 +432,11 @@ pub fn parse_lock(bytes: &[u8]) -> Result<Inputs, String> {
         .get("nodes")
         .and_then(Value::as_object)
         .ok_or_else(|| broken("it has no nodes"))?;
+    if long_name(nodes, stop)? {
+        return Err(broken(&format!(
+            "it has a name over {MAX_NAME_BYTES} bytes"
+        )));
+    }
     let root = value
         .get("root")
         .and_then(Value::as_str)
@@ -365,26 +482,8 @@ pub fn parse_lock(bytes: &[u8]) -> Result<Inputs, String> {
     raw.truncate(MAX_ROWS);
     let rows = raw
         .into_iter()
-        .map(|(name, raw)| Input {
-            name: cut(name, MAX_NAME),
-            locked: match raw {
-                Raw::Node(locked) => locked,
-                Raw::Missing => Locked::Missing,
-                Raw::Follows(path) => Locked::Follows {
-                    target: resolve(nodes, root, path),
-                    path: cut(
-                        &path
-                            .iter()
-                            .take(MAX_NAME)
-                            .map(|s| s.as_str().unwrap_or("?"))
-                            .collect::<Vec<_>>()
-                            .join("/"),
-                        MAX_NAME,
-                    ),
-                },
-            },
-        })
-        .collect();
+        .map(|(name, raw)| row(nodes, root, name, raw, stop))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Inputs {
         rows,
         direct: count,
@@ -410,6 +509,7 @@ mod tests {
             json!({"version": 7, "root": "root", "nodes": nodes})
                 .to_string()
                 .as_bytes(),
+            &|| false,
         )
         .unwrap()
     }
@@ -525,21 +625,43 @@ mod tests {
     }
 
     #[test]
-    fn user_info_and_query_strings_are_never_shown() {
+    fn an_address_is_shown_right_or_hidden() {
         for (given, shown) in [
             ("https://host/x", "https://host/x"),
+            ("https://host:8443/x", "https://host:8443/x"),
+            ("ssh://git@[::1]:22/x", "ssh://[::1]:22/x"),
+            ("https://[::1]/x", "https://[::1]/x"),
+            ("file:///srv/repo", "file:///srv/repo"),
             (
                 "https://user:secret@host/x?token=secret#secret",
                 "https://host/x",
             ),
             ("https://host/x?token=secret", "https://host/x"),
-            ("https://user:se/cret@host/x", "https://host/x"),
+            ("ssh://a@b@host/x", "ssh://host/x"),
+            ("https://user:se/cret@host/x", "https://(hidden)"),
             ("https://user:se?cret@host/x", "https://(hidden)"),
             ("https://user:se#cret@host/x", "https://(hidden)"),
             ("https://host/x?token=se@cret", "https://(hidden)"),
-            ("ssh://a@b@host/x", "ssh://host/x"),
-            ("git@host:o/r", "host:o/r"),
-            ("user:secret@host://x", "host://x"),
+            (
+                "https://evil.example/@github.com/NixOS/x.tar.gz",
+                "https://(hidden)",
+            ),
+            (
+                "https://registry.npmjs.org/@types/node/-/n.tgz",
+                "https://(hidden)",
+            ),
+            ("file:///home/me/a@b/fleet", "file://(hidden)"),
+            ("https://user:secret%40host/x", "https://(hidden)"),
+            ("https://user%3Asecret%40host/x", "https://(hidden)"),
+            ("https://host/x%3Ftoken=secret", "https://(hidden)"),
+            ("https://host/x%3ftoken=secret", "https://(hidden)"),
+            ("https://host/x%23secret", "https://(hidden)"),
+            ("https://user:secret", "https://(hidden)"),
+            ("https://user:secret/x", "https://(hidden)"),
+            ("https://host:/x", "https://(hidden)"),
+            ("https://[::1]secret/x", "https://(hidden)"),
+            ("git@host:o/r", "(hidden)"),
+            ("user:secret@host://x", "(hidden)"),
         ] {
             assert_eq!(scrub(given), shown, "{given}");
         }
@@ -547,8 +669,9 @@ mod tests {
             json!({"type": "git", "url": "https://me:secret@host/r?token=secret"}),
             json!({"type": "tarball", "url": "https://secret@host/r.tar.gz"}),
             json!({"type": "github", "owner": "secret@o", "repo": "r?secret",
-                   "host": "secret@h", "ref": "main?secret"}),
-            json!({"type": "path", "path": "/p?secret"}),
+                   "host": "secret@h", "ref": "https://secret@h"}),
+            json!({"type": "path", "path": "https://u:secret@h/p"}),
+            json!({"type": "path", "path": "https:/\u{7}/u:secret@h/p"}),
             json!({"type": "indirect", "id": "secret@nixpkgs"}),
             json!({"type": "secret@mercurial"}),
         ] {
@@ -559,6 +682,126 @@ mod tests {
             let shown = format!("{inputs:?}");
             assert!(!shown.contains("secret"), "{shown}");
         }
+    }
+
+    #[test]
+    fn a_path_and_a_ref_are_no_addresses() {
+        let inputs = lock(&json!({
+            "root": {"inputs": {"p": "p", "q": "q", "r": "r", "s": "s"}},
+            "p": {"locked": {"type": "path", "path": "/home/me@work/a?b/c#d"}},
+            "q": {"locked": {"type": "path", "path": "/data/%40"}},
+            "r": github(1, &json!({"ref": "release@1.2"})),
+            "s": github(2, &json!({"ref": "feat#12"})),
+        }));
+        let source = |name| match row(&inputs, name) {
+            Locked::Node { source, .. } => source.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(source("p"), "path:/home/me@work/a?b/c#d");
+        assert_eq!(source("q"), "path:/data/%40");
+        assert_eq!(source("r"), "github:o/r/release@1.2");
+        assert_eq!(source("s"), "github:o/r/feat#12");
+    }
+
+    #[test]
+    fn a_name_or_a_follows_path_that_holds_an_address_is_scrubbed() {
+        let inputs = lock(&json!({
+            "root": {"inputs": {
+                "https://u:secret@h/x": "a",
+                "f": ["https://u:secret@h"],
+                "g": ["https:", "", "u:secret@h"],
+            }},
+            "a": {},
+        }));
+        let shown = format!("{inputs:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert_eq!(inputs.rows[0].name, "https://h/x");
+    }
+
+    #[test]
+    fn a_follows_through_another_is_walked_from_the_root() {
+        let inputs = lock(&json!({
+            "root": {"inputs": {"a": "a", "d": "d", "f": ["a", "b", "c"]}},
+            "a": {"inputs": {"b": ["d"]}},
+            "d": {"inputs": {"c": "c"}},
+            "c": {},
+        }));
+        assert_eq!(
+            *row(&inputs, "f"),
+            Locked::Follows {
+                path: "a/b/c".to_owned(),
+                target: Target::Found
+            }
+        );
+    }
+
+    #[test]
+    fn what_is_locked_wins_over_what_was_asked_for() {
+        let inputs = lock(&json!({
+            "root": {"inputs": {"n": "n", "h": "h", "c": "c"}},
+            "n": {
+                "locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs"},
+                "original": {"type": "indirect", "id": "nixpkgs"},
+            },
+            "h": {"locked": {"type": "gitlab", "host": "git.example", "owner": "o", "repo": "r"}},
+            "c": github(1, &json!({"ref": HEX})),
+        }));
+        let source = |name| match row(&inputs, name) {
+            Locked::Node { source, .. } => source.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(source("n"), "github:NixOS/nixpkgs");
+        assert_eq!(source("h"), "gitlab:git.example/o/r");
+        assert_eq!(source("c"), "github:o/r");
+    }
+
+    #[test]
+    fn a_name_that_leads_to_no_node_is_no_transitive_input() {
+        let inputs = lock(&json!({
+            "root": {"inputs": {"a": "a"}},
+            "a": {"inputs": {"x": "gone"}},
+        }));
+        assert_eq!(inputs.transitive, 0);
+    }
+
+    #[test]
+    fn a_name_over_the_limit_is_refused_wherever_it_stands() {
+        let long = "n".repeat(MAX_NAME_BYTES + 1);
+        let fits = "n".repeat(MAX_NAME_BYTES);
+        let parse = |nodes: Value| {
+            let text = json!({"version": 7, "root": "root", "nodes": nodes}).to_string();
+            parse_lock(text.as_bytes(), &|| false)
+        };
+        for nodes in [
+            json!({"root": {}, long.as_str(): {}}),
+            json!({"root": {"inputs": {long.as_str(): "a"}}}),
+            json!({"root": {"inputs": {"a": long.as_str()}}}),
+            json!({"root": {"inputs": {"a": [long.as_str()]}}}),
+        ] {
+            let why = parse(nodes).unwrap_err();
+            assert!(why.contains("name over 1000 bytes"), "{why}");
+        }
+        assert!(parse(json!({"root": {"inputs": {fits.as_str(): [fits.as_str()]}}})).is_ok());
+    }
+
+    #[test]
+    fn the_work_ends_when_it_is_told_to() {
+        let text = json!({"version": 7, "root": "root",
+            "nodes": {"root": {"inputs": {"a": ["a"], "b": ["b"]}}}})
+        .to_string();
+        let calls = std::cell::Cell::new(0);
+        let run = |after: usize| {
+            calls.set(0);
+            parse_lock(text.as_bytes(), &|| {
+                calls.set(calls.get() + 1);
+                calls.get() > after
+            })
+        };
+        assert_eq!(run(0).unwrap_err(), STOPPED);
+        // Inside the first `follows`, which goes round: stopped at that step, not walked out.
+        assert_eq!(run(10).unwrap_err(), STOPPED);
+        assert_eq!(calls.get(), 11);
+        assert!(run(usize::MAX).is_ok());
     }
 
     #[test]
@@ -638,7 +881,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_no_lock_gets_a_sentence() {
-        let why = |text: &str| parse_lock(text.as_bytes()).unwrap_err();
+        let why = |text: &str| parse_lock(text.as_bytes(), &|| false).unwrap_err();
         assert!(why("").contains("not JSON"));
         assert!(why("{secret").contains("line 1"));
         assert!(why(&"[".repeat(100_000)).contains("not JSON"));
@@ -652,7 +895,11 @@ mod tests {
             why(r#"{"version": 7, "nodes": {"r": {"inputs": []}}, "root": "r"}"#)
                 .contains("no table")
         );
-        let none = parse_lock(br#"{"version": 7, "nodes": {"r": {}}, "root": "r"}"#).unwrap();
+        let none = parse_lock(
+            br#"{"version": 7, "nodes": {"r": {}}, "root": "r"}"#,
+            &|| false,
+        )
+        .unwrap();
         assert_eq!(none, Inputs::default());
     }
 

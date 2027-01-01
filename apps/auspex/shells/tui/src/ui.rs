@@ -2312,15 +2312,18 @@ fn draw_history(
 fn draw_inputs(frame: &mut Frame, area: Rect, view: &InputsView, ui: &mut Ui, ctx: &Context<'_>) {
     use crate::inputs::{self, Kind as IKind};
     let theme = ctx.theme;
+    // A low terminal gives up the margin and then the frame, so that there are still lines.
+    let margin = u16::from(area.height >= 8);
     let rect = Rect {
         x: area.x + 1,
-        y: area.y + 1,
+        y: area.y + margin,
         width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2),
+        height: area.height.saturating_sub(2 * margin),
     };
     frame.render_widget(Clear, rect);
+    let framed = rect.height >= 3;
     let width = usize::from(rect.width.saturating_sub(2)).max(1);
-    let height = usize::from(rect.height.saturating_sub(2));
+    let height = usize::from(rect.height.saturating_sub(if framed { 2 } else { 0 }));
     let lines = inputs::lines(view, width, wrap);
     let last_start = lines.len().saturating_sub(height.max(1));
     ui.input.inputs_scroll = ui.input.inputs_scroll.min(last_start);
@@ -2359,8 +2362,13 @@ fn draw_inputs(frame: &mut Frame, area: Rect, view: &InputsView, ui: &mut Ui, ct
         ))
         .border_style(theme.style(Role::Dim))
         .style(theme.base());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = if framed {
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        inner
+    } else {
+        rect
+    };
     let shown: Vec<Line> = lines
         .into_iter()
         .skip(start)

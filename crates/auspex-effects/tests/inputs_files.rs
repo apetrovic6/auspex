@@ -75,24 +75,43 @@ async fn a_symlink_a_directory_a_fifo_and_a_huge_file_are_refused() {
     assert!(why(d.path()).await.contains("not a regular file"));
     fs::remove_file(&lock).unwrap();
     let big = fs::File::create(&lock).unwrap();
-    big.set_len(16 * 1024 * 1024 + 1).unwrap();
-    assert!(why(d.path()).await.contains("larger than"));
+    big.set_len(1024 * 1024 + 1).unwrap();
+    assert!(why(d.path()).await.contains("larger than 1 MiB"));
+    // At the limit it is read (and is no JSON).
+    big.set_len(1024 * 1024).unwrap();
+    assert!(why(d.path()).await.contains("not JSON"));
 }
 
 #[tokio::test]
 async fn a_remote_or_queried_reference_is_not_followed_and_not_repeated() {
-    for flake in [
-        "github:owner/repo",
-        "git+https://user:secret@forge/x?token=secret",
-        "https://secret@host/x.tar.gz",
-        "path:/nowhere?dir=secret",
-        "-secret",
-        "x#secret",
+    for (flake, words) in [
+        ("github:owner/repo", "not a directory on this computer"),
+        (
+            "https://secret@host/x.tar.gz",
+            "not a directory on this computer",
+        ),
+        (
+            "git+https://user:secret@forge/x?token=secret",
+            "has a query",
+        ),
+        ("path:/nowhere?dir=secret", "has a query"),
+        ("-secret", "not one auspex accepts"),
+        ("x#secret", "not one auspex accepts"),
     ] {
         let said = read(flake).await.unwrap_err();
-        assert!(said.contains("flake"), "{said}");
+        assert!(said.contains(words), "{said}");
         assert!(!said.contains("secret"), "{said}");
     }
+}
+
+#[tokio::test]
+async fn a_git_file_reference_to_no_repository_says_so() {
+    let d = dir();
+    fs::write(d.path().join("flake.lock"), LOCK).unwrap();
+    let said = read(&format!("git+file://{}", d.path().display()))
+        .await
+        .unwrap_err();
+    assert!(said.contains("no git repository is there"), "{said}");
 }
 
 #[tokio::test]

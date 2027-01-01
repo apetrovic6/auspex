@@ -200,7 +200,7 @@ impl Action {
             Self::SearchPrevious => "previous match",
             Self::Refresh => "scan again",
             Self::Help => "this help",
-            Self::Command => ":q :filter :group :journal :inputs",
+            Self::Command => ":refresh :filter :group :journal :inputs",
             Self::Detail => "machine detail (narrow)",
             Self::Log => "log tab: action output (Tab: notes)",
             Self::Diff => "update diff (q closes)",

@@ -105,7 +105,7 @@ async fn ctrl_c_quits_from_the_view() {
 fn future_dates_and_odd_follows_are_said() {
     let view = |lock: &str, now| InputsView {
         state: InputsState::Read(InputsRead {
-            inputs: parse_lock(lock.as_bytes()).unwrap(),
+            inputs: parse_lock(lock.as_bytes(), &|| false).unwrap(),
             now,
         }),
     };
@@ -134,4 +134,53 @@ fn future_dates_and_odd_follows_are_said() {
         1,
     );
     assert_eq!(title(&unknown), "flake inputs: 1 · oldest unknown");
+}
+
+fn read_view(lock: &str) -> InputsView {
+    InputsView {
+        state: InputsState::Read(InputsRead {
+            inputs: parse_lock(lock.as_bytes(), &|| false).unwrap(),
+            now: 1_000_000,
+        }),
+    }
+}
+
+#[test]
+fn rows_left_out_are_said_and_a_long_name_stacks_the_rows() {
+    let inputs: Vec<String> = (0..502).map(|i| format!(r#""i{i}": "n""#)).collect();
+    let many = read_view(&format!(
+        r#"{{"version": 7, "root": "r", "nodes": {{"r": {{"inputs": {{{}}}}}, "n": {{}}}}}}"#,
+        inputs.join(",")
+    ));
+    let said = lines(&many, 120, wrap);
+    assert!(
+        said.iter().any(|(_, l)| l.starts_with("2 more inputs")),
+        "{:?}",
+        said.last()
+    );
+
+    let named = |name: &str| {
+        let lock = format!(
+            r#"{{"version": 7, "root": "r", "nodes": {{"r": {{"inputs": {{"{name}": "n"}}}},
+                "n": {{"locked": {{"type": "path", "path": "/p", "lastModified": 5}}}}}}}}"#
+        );
+        lines(&read_view(&lock), 200, wrap)
+    };
+    let one_line = |said: &[(Kind, String)]| {
+        said.iter()
+            .any(|(_, l)| l.contains("nnn") && l.contains("path:/p"))
+    };
+    assert!(one_line(&named(&"n".repeat(24))));
+    assert!(!one_line(&named(&"n".repeat(25))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_low_terminal_still_shows_lines() {
+    let (shell, mut ui, km) = opened().await;
+    pass().await;
+    for height in [3, 4, 5, 6, 7] {
+        let got = render(&shell.view(), &mut ui, &km, &[], 80, height);
+        assert!(got.contains("An age is"), "{height}: {got}");
+        assert!(!got.contains("–0/"), "{height}: {got}");
+    }
 }

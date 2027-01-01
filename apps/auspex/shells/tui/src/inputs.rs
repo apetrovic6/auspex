@@ -6,8 +6,8 @@ use auspex_domain::text::sanitize_line;
 use unicode_width::UnicodeWidthStr as _;
 
 /// The one sentence on what an age means.
-const MEANING: &str = "An age is the date of the locked commit: not when the lock was updated, and not \
-                       whether anything newer exists.";
+const MEANING: &str = "An age is the date of the locked commit (for a tarball or a path, of its newest \
+                       file): not when the lock was updated, and not whether anything newer exists.";
 
 /// The widest name column of the table; a longer name has the rows stacked.
 const NAME_CELLS: usize = 24;

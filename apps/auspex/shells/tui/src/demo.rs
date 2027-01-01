@@ -887,10 +887,12 @@ impl Demo {
         cancel: &CancellationToken,
     ) -> Result<InputsAnswer, Cancelled> {
         after(200, cancel).await?;
-        Ok(parse_lock(DEMO_LOCK.as_bytes()).map(|inputs| InputsRead {
-            inputs,
-            now: DEMO_NOW,
-        }))
+        Ok(
+            parse_lock(DEMO_LOCK.as_bytes(), &|| false).map(|inputs| InputsRead {
+                inputs,
+                now: DEMO_NOW,
+            }),
+        )
     }
 
     /// Scripted entries for the machine with a failed unit (cerberus).
