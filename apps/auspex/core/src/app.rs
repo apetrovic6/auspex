@@ -62,6 +62,7 @@ mod act;
 mod files;
 mod freeze;
 mod history;
+mod inputs;
 mod inspect;
 mod journal;
 mod journals;
@@ -103,10 +104,10 @@ use crate::effects::{
     ActionEnd, AlertsAnswer, AlertsRequest, AwaitAnswer, BehindAnswer, BehindRequest, CacheRequest,
     CancelRequest, ClosureAnswer, DeployedClosureRequest, Effect, EvalAnswer, EvalMachine,
     EvalRequest, ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest,
-    Generation, GenerationsAnswer, InventoryAnswer, InventoryRequest, JournalAnswer, KubeAnswer,
-    LoadFreezesAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer,
-    PrometheusRequest, RequestId, ResolveRequest, RunnersRequest, SaveFreezeAnswer, ShellEnd,
-    TimelineAnswer, UnitJournalAnswer, VarsAnswer, WatchAnswer,
+    Generation, GenerationsAnswer, InputsAnswer, InventoryAnswer, InventoryRequest, JournalAnswer,
+    KubeAnswer, LoadFreezesAnswer, PendingClosureRequest, PreflightAnswer, ProbeRequest,
+    PrometheusAnswer, PrometheusRequest, RequestId, ResolveRequest, RunnersRequest,
+    SaveFreezeAnswer, ShellEnd, TimelineAnswer, UnitJournalAnswer, VarsAnswer, WatchAnswer,
 };
 use crate::view::{FreezeView, Phase, RefreshView, SearchView, SourceStatus, ViewModel, ViewState};
 
@@ -383,6 +384,17 @@ pub enum Event {
     Journal,
     /// Close the journal view, cancelling what it waits for.
     JournalClose,
+    /// `:inputs`, and `r` in its view: read the flake's `flake.lock`. See `app/inputs.rs`.
+    Inputs,
+    /// Close the inputs view.
+    InputsClose,
+    /// [`InputsRequest`](crate::effects::InputsRequest) answered. Built by the core.
+    InputsAnswered {
+        /// The request.
+        id: RequestId,
+        /// The inputs, or why not.
+        answer: InputsAnswer,
+    },
     /// `:journal`: one unit's journal from every NixOS machine. See `app/journals.rs`.
     UnitJournal {
         /// The unit.
@@ -847,6 +859,8 @@ pub struct Model {
     /// answered. An update is refused while that is the current refresh (see `app/act.rs`); the
     /// next refresh is another generation, so it starts afresh (nothing resets it).
     resolution_timed_out: Option<Generation>,
+    /// The inputs view, while it is open (`app/inputs.rs`).
+    inputs: Option<inputs::Open>,
     /// The journal view, while it is open (`app/journal.rs`).
     journal: Option<journal::Open>,
     /// `:journal`'s view, while it is open (`app/journals.rs`).
@@ -1041,6 +1055,7 @@ impl Model {
         commands.extend(vars::close_commands(self));
         commands.extend(inspect::close_commands(self));
         commands.extend(journals::close_commands(self));
+        commands.extend(inputs::close_commands(self));
         commands
     }
 
@@ -1217,6 +1232,7 @@ impl App for Auspex {
                 matches: listing::matches(model, &names),
             }),
             help_open: model.view.help_open,
+            inputs: inputs::view(model),
             journal: journal::view(model),
             unit_journal: journals::view(model),
             history: history::view(model),
@@ -1391,6 +1407,13 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
         | Event::ShellEnded { .. }
         | Event::ActionEnded { .. }) => act::event(model, event),
         Event::Journal => journal::press(model),
+        Event::Inputs => inputs::open(model),
+        Event::InputsClose => {
+            let mut commands = inputs::close_commands(model);
+            commands.push(render());
+            Command::all(commands)
+        }
+        Event::InputsAnswered { id, answer } => inputs::answered(model, id, answer),
         Event::AccessAnswered { id, answer } => access::answered(model, id, answer),
         Event::AccessViewOpened => access::open_view(model),
         Event::AccessViewClosed => access::close_view(model),
@@ -2459,6 +2482,9 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::JournalAnswered { .. }
         | Event::Journal
         | Event::JournalClose
+        | Event::Inputs
+        | Event::InputsClose
+        | Event::InputsAnswered { .. }
         | Event::UnitJournal { .. }
         | Event::UnitJournalAgain
         | Event::UnitJournalStop

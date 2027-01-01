@@ -14,9 +14,10 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use auspex_core::{
-    HostJournal, HostState, JournalState, JournalView, UnitJournalView, VarsState, VarsView,
-    ViewModel,
+    HostJournal, HostState, InputsRead, InputsState, InputsView, JournalState, JournalView,
+    UnitJournalView, VarsState, VarsView, ViewModel,
 };
+use auspex_domain::inputs::{Input, Inputs, Locked, Target};
 use auspex_domain::journal::Journal;
 use auspex_domain::journals::{MergedLine, Since};
 use auspex_domain::vars::{VarRow, VarStatus, VarsReport, Wrong};
@@ -167,9 +168,12 @@ enum State {
     UnitJournal,
     UnitJournalScrolled,
     UnitJournalWaiting,
+    Inputs,
+    InputsScrolled,
+    InputsFailed,
 }
 
-const STATES: [State; 15] = [
+const STATES: [State; 18] = [
     State::List,
     State::Detail,
     State::Help,
@@ -185,6 +189,9 @@ const STATES: [State; 15] = [
     State::UnitJournal,
     State::UnitJournalScrolled,
     State::UnitJournalWaiting,
+    State::Inputs,
+    State::InputsScrolled,
+    State::InputsFailed,
 ];
 
 /// Escape sequences and control characters, as a journal could carry them.
@@ -315,6 +322,52 @@ fn unit_journal(state: State) -> Option<UnitJournalView> {
     })
 }
 
+/// The inputs view over names, sources and reasons that no sanitiser has seen.
+fn inputs(state: State) -> Option<InputsView> {
+    let nasty = || format!("{CONTROLS} {} {}", NASTY.join(""), long_word());
+    let node = |modified, pinned| Input {
+        name: nasty(),
+        locked: Locked::Node {
+            modified,
+            source: nasty(),
+            rev: nasty(),
+            pinned,
+        },
+    };
+    let follows = |target| Input {
+        name: "日本".to_owned(),
+        locked: Locked::Follows {
+            path: nasty(),
+            target,
+        },
+    };
+    let state = match state {
+        State::Inputs | State::InputsScrolled => InputsState::Read(InputsRead {
+            inputs: Inputs {
+                rows: vec![
+                    node(None, false),
+                    node(Some(i64::MAX), true),
+                    node(Some(1), true),
+                    follows(Target::Loops),
+                    follows(Target::Nowhere),
+                    Input {
+                        name: String::new(),
+                        locked: Locked::Missing,
+                    },
+                ],
+                direct: usize::MAX,
+                transitive: usize::MAX,
+                oldest: Some(i64::MIN),
+                unknown: usize::MAX,
+            },
+            now: i64::MAX,
+        }),
+        State::InputsFailed => InputsState::Failed(nasty()),
+        _ => return None,
+    };
+    Some(InputsView { state })
+}
+
 fn ui_for(state: State) -> (Ui, bool) {
     let mut ui = Ui::default();
     let text = format!("{} {}", NASTY.join(""), long_word());
@@ -325,7 +378,10 @@ fn ui_for(state: State) -> (Ui, bool) {
         | State::JournalSentence
         | State::Vars
         | State::UnitJournal
-        | State::UnitJournalWaiting => {}
+        | State::UnitJournalWaiting
+        | State::Inputs
+        | State::InputsFailed => {}
+        State::InputsScrolled => ui.input.inputs_scroll = usize::MAX,
         State::UnitJournalScrolled => {
             ui.input.unit_journal.asked = 1;
             ui.input.unit_journal.moved = -7;
@@ -400,6 +456,7 @@ async fn every_view_at_every_size_draws_and_returns() {
                 v.journal = journal(state);
                 v.vars = vars(state);
                 v.unit_journal = unit_journal(state);
+                v.inputs = inputs(state);
                 // A spinner frame other than 0, so the pending glyphs are drawn too.
                 ui.frame = u64::from(w) * 3;
                 let _ = render(&v, &mut ui, &km, &log, w, h);
@@ -507,11 +564,14 @@ async fn no_control_character_of_a_journal_is_drawn() {
         State::Journal,
         State::JournalScrolled,
         State::JournalSentence,
+        State::Inputs,
+        State::InputsFailed,
     ] {
         for (w, h) in [(40, 20), (120, 40), (200, 60)] {
             let (mut ui, _) = ui_for(state);
             let mut v = view.clone();
             v.journal = journal(state);
+            v.inputs = inputs(state);
             let frame = render(&v, &mut ui, &km, &[], w, h);
             let drawn: Vec<char> = frame
                 .chars()

@@ -1,0 +1,30 @@
+┌ machines (18) ───────────────────────────────────────────────────────────────┐
+│┌ flake inputs: 6 · oldest 423 d, 1 unknown ─────────────────────────────────┐│
+││An age is the date of the locked commit (for a tarball or a path, of its    ││
+││newest file): not when the lock was updated, and not whether anything newer ││
+││exists.                                                                     ││
+││private  unknown                                                            ││
+││  -  -  path:/etc/private                                                   ││
+││disko  423 d  pinned                                                        ││
+││  2025-09-04  1c2d3e4f  github:nix-community/disko                          ││
+││clan-core  39 d                                                             ││
+││  2026-09-23  dbae2101  git https://git.clan.lol/clan/clan-core             ││
+││nixpkgs  30 d                                                               ││
+││  2026-10-03  5f0c3b9a  github:NixOS/nixpkgs/nixos-unstable                 ││
+││home-manager  1 d                                                           ││
+││  2026-11-01  9a4d1c7e  github:nix-community/home-manager                   ││
+││nixpkgs-stable                                                              ││
+││  follows clan-core/nixpkgs                                                 ││
+││and 2 transitive inputs, not listed                                         ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+││                                                                            ││
+│└r again  q/esc close ───────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘
+fleet demo:omnissiah
+OBSERVE │ settled │ 0 pending │ prom: ok │ alerts: ok                     ? help

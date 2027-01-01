@@ -75,6 +75,7 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s`, `X` and `B
 | `L` | The Log tab: the streamed output of the current and last action, standard error in its own colour, the last 10 000 lines of each, following the tail until you scroll up (`k`, `Ctrl-u`, `gg`; `G` follows again). `Tab` switches to the adapters' notes. |
 | `J` | The journal of a failed unit (see *A failed unit's journal* below). Read-only, no act mode. |
 | `:journal <unit> [2h]` | One unit's journal from every machine, as one stream (see *One unit's journal across machines*). Read-only. |
+| `:inputs` | How old each direct input of the fleet's flake is, from `flake.lock` (see *The flake's inputs*). Read-only. |
 | `H` | The machine's history (see *A machine's history* below): timeline and generations. Read-only, no act mode. |
 | `v` | The Vars tab (see *Clan vars* below): each vars generator of the selected machine and its status. Read-only; `r` asks again, `q` or `Esc` closes it. Remappable as `vars`. |
 | `i` | The machine's evaluated configuration as a tree (see *The config inspector* below). Read-only, no act mode. |
@@ -1109,6 +1110,30 @@ line, the nearest one in time is shown and the frame says so. Closing ends every
 A systemd much older than the current one may answer `--since` with `--lines` with the *oldest*
 lines of the window rather than the newest (checked on systemd 262 only). On such a machine the
 view shows the start of the window, and the mark for left-out lines is at the wrong end.
+
+## The flake's inputs: `:inputs`
+
+`:inputs` shows one row for each **direct** input of the root of the fleet's `flake.lock`: its
+name, the age and date of what is locked, the short revision, and where it comes from. Inputs with
+an unknown age are on top, then the oldest first, then those that only `follows` another. The title
+says how many inputs there are and the oldest age; inputs of inputs are only a number.
+
+**An age is the date of the locked commit (for a tarball or a path, of its newest file)**
+(`locked.lastModified`), not when the lock was updated and not whether anything newer exists. A date later than this computer's clock is said to be in the
+future. `pinned` means the flake itself names the revision (`rev`, or a `ref` that is a full commit
+id), so an update of the lock leaves the input where it is.
+
+It reads that one file and nothing else: no network, no nix, no git, nothing written, and it needs
+no act mode. A symlink, anything but a regular file, a file over 1 MiB and a name over 1,000 bytes
+are refused. Only lock version 7 is read. A remote flake reference, or one with a query such as
+`?dir=`, is not followed. At most 500 rows are listed (the oldest).
+`r` reads again, `q` or `Esc` closes. It is not part of `--json`.
+
+An address is shown without user info, query and fragment, or as `(hidden)` when it is not certain
+where those end: a `/`, `?` or `#` before the last `@`, an encoded `@`, `?` or `#`, or a `:` with no
+port number after the host. A path and a ref are shown as written. **Limits:** a token that is part
+of a URL's path (a segment, `;token=` or `&token=`) is shown, and so is a password that is all
+digits in an address with no `@`.
 
 ## A machine's history: `H`
 

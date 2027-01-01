@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use auspex_core::{
     ActionResult, ActionStatus, ActionView, ConfirmKind, ConfirmView, Event, FreezeView,
-    HistoryView, HostState, JournalView, Mode, Phase, PreviewView, SourceStatus, UnitJournalView,
-    VarsView, ViewModel,
+    HistoryView, HostState, InputsView, JournalView, Mode, Phase, PreviewView, SourceStatus,
+    UnitJournalView, VarsView, ViewModel,
 };
 use auspex_domain::alerts::Alert;
 use auspex_domain::behind::{self, DeployedCommit};
@@ -329,6 +329,9 @@ pub fn draw(frame: &mut Frame, view: &ViewModel, ui: &mut Ui, ctx: &Context<'_>)
     if let Some(journal) = &view.unit_journal {
         ui.seen_asking(journal.asked, ctx.now);
         draw_unit_journal(frame, main, journal, ui, ctx);
+    }
+    if let Some(inputs) = &view.inputs {
+        draw_inputs(frame, main, inputs, ui, ctx);
     }
     if let Some(history) = &view.history {
         draw_history(frame, main, history, ui, ctx);
@@ -2298,6 +2301,83 @@ fn draw_history(
                 HKind::Row => Role::Text,
                 HKind::Note => Role::Dim,
                 HKind::Trouble => Role::Warning,
+            };
+            Line::from(Span::styled(text, theme.style(role)))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
+}
+
+/// The inputs view (`:inputs`): over the list, read from the top.
+fn draw_inputs(frame: &mut Frame, area: Rect, view: &InputsView, ui: &mut Ui, ctx: &Context<'_>) {
+    use crate::inputs::{self, Kind as IKind};
+    let theme = ctx.theme;
+    // A low terminal gives up the margin and then the frame, so that there are still lines.
+    let margin = u16::from(area.height >= 8);
+    let rect = Rect {
+        x: area.x + 1,
+        y: area.y + margin,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2 * margin),
+    };
+    frame.render_widget(Clear, rect);
+    let framed = rect.height >= 3;
+    let width = usize::from(rect.width.saturating_sub(2)).max(1);
+    let height = usize::from(rect.height.saturating_sub(if framed { 2 } else { 0 }));
+    let lines = inputs::lines(view, width, wrap);
+    let last_start = lines.len().saturating_sub(height.max(1));
+    ui.input.inputs_scroll = ui.input.inputs_scroll.min(last_start);
+    let start = ui.input.inputs_scroll;
+    let position = if lines.len() > height {
+        format!(
+            " {}–{}/{} ",
+            start + 1,
+            (start + height).min(lines.len()),
+            lines.len()
+        )
+    } else {
+        String::new()
+    };
+    let keys = |action| ctx.keymap.keys_for(action);
+    let close = keys(Action::Quit)
+        .into_iter()
+        .find(|k| k == "q")
+        .map_or_else(|| "esc".to_owned(), |_| "q/esc".to_owned());
+    let again = keys(Action::Refresh)
+        .into_iter()
+        .next()
+        .map_or_else(String::new, |k| format!("{k} again  "));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            cut(
+                &format!(" {} ", inputs::title(view)),
+                usize::from(rect.width.saturating_sub(4)),
+            ),
+            theme.style(Role::Title),
+        ))
+        .title_bottom(Span::styled(
+            format!("{position}{again}{close} close "),
+            theme.style(Role::Dim),
+        ))
+        .border_style(theme.style(Role::Dim))
+        .style(theme.base());
+    let inner = if framed {
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        inner
+    } else {
+        rect
+    };
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(start)
+        .take(height)
+        .map(|(kind, text)| {
+            let role = match kind {
+                IKind::Row => Role::Text,
+                IKind::Note => Role::Dim,
+                IKind::Trouble => Role::Warning,
             };
             Line::from(Span::styled(text, theme.style(role)))
         })

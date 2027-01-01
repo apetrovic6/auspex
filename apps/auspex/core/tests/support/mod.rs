@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 use auspex_core::effects::{
     AccessRequest, ActionRequest, AlertsRequest, AwaitRequest, BaselineRequest, BehindRequest,
     CacheRequest, DeployedClosureRequest, DeployedNote, EvalAnswer, EvalRequest, FilesRequest,
-    FleetLockRequest, ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InspectRequest,
-    InventoryRequest, JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest, NotifyRequest,
-    PendingClosureRequest, PreflightRequest, ProbeRequest, PrometheusRequest, ResolveRequest,
-    RunnersRequest, SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest, VarsRequest,
-    WatchRequest,
+    FleetLockRequest, ForgeHeadRequest, ForgeStatusRequest, GenerationsRequest, InputsRequest,
+    InspectRequest, InventoryRequest, JournalRequest, KubeRequest, LoadFreezesRequest, LogRequest,
+    NotifyRequest, PendingClosureRequest, PreflightRequest, ProbeRequest, PrometheusRequest,
+    ResolveRequest, RunnersRequest, SaveFreezeRequest, ShellRequest, TimelineRequest, TreeRequest,
+    VarsRequest, WatchRequest,
 };
 use auspex_core::{
     Auspex, Config, Core, DiffConfig, Effect, Event, FreezeConfig, PrometheusConfig, RequestId,
@@ -175,6 +175,7 @@ pub struct Shell {
     pub resolves: Vec<Request<ResolveRequest>>,
     pub journals: Vec<Request<JournalRequest>>,
     pub unit_journals: Vec<Request<auspex_core::UnitJournalRequest>>,
+    pub inputs: Vec<Request<InputsRequest>>,
     pub watches: Vec<Request<WatchRequest>>,
     pub baselines: Vec<Request<BaselineRequest>>,
     /// The id of every action request, in order.
@@ -255,6 +256,7 @@ impl Shell {
             resolves: Vec::new(),
             journals: Vec::new(),
             unit_journals: Vec::new(),
+            inputs: Vec::new(),
             watches: Vec::new(),
             baselines: Vec::new(),
             issued_actions: Vec::new(),
@@ -359,6 +361,10 @@ impl Shell {
                 Effect::ResolveAddresses(r) => {
                     self.issued.push(r.operation.id);
                     self.resolves.push(r);
+                }
+                Effect::Inputs(r) => {
+                    self.issued.push(r.operation.id);
+                    self.inputs.push(r);
                 }
                 Effect::UnitJournal(r) => {
                     self.issued.push(r.operation.id);

@@ -14,11 +14,11 @@ use auspex_core::effects::{
     AccessRequest, ActionKind, ActionRequest, AlertsAnswer, AwaitAnswer, AwaitRequest,
     BehindRequest, CacheRequest, ClosureAnswer, DeployedClosureRequest, EvalRequest, FilesRequest,
     ForgeHeadAnswer, ForgeHeadRequest, ForgeStatusAnswer, ForgeStatusRequest, GenerationsAnswer,
-    GenerationsRequest, InventoryAnswer, InventoryRequest, JournalAnswer, JournalRequest,
-    KubeAnswer, KubeOp, KubeReply, KubeRequest, PendingClosureRequest, PreflightAnswer,
-    PreflightRequest, ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest,
-    RunnersRequest, ShellRequest, TreeRequest, UnitJournalAnswer, UnitJournalRequest, VarsAnswer,
-    VarsRequest,
+    GenerationsRequest, InputsAnswer, InputsRead, InputsRequest, InventoryAnswer, InventoryRequest,
+    JournalAnswer, JournalRequest, KubeAnswer, KubeOp, KubeReply, KubeRequest,
+    PendingClosureRequest, PreflightAnswer, PreflightRequest, ProbeRequest, PrometheusAnswer,
+    PrometheusRequest, ResolveRequest, RunnersRequest, ShellRequest, TreeRequest,
+    UnitJournalAnswer, UnitJournalRequest, VarsAnswer, VarsRequest,
 };
 use auspex_domain::behind::{BehindAnswer, BehindUnknown};
 use auspex_domain::files::{FilesAnswer, FilesUnknown};
@@ -44,8 +44,8 @@ use auspex_effects::reboot::{self, RebootEnd, RebootWait};
 use auspex_effects::rollback::{self, RollbackEnd};
 use auspex_effects::ssh::{self, ControlDir, ProbeParams};
 use auspex_effects::{
-    CancellationToken, Cancelled, act, alertmanager, behind, dns, history, journal, narinfo,
-    preflight, prometheus, runners as forge_runners, vars,
+    CancellationToken, Cancelled, act, alertmanager, behind, dns, history, inputs, journal,
+    narinfo, preflight, prometheus, runners as forge_runners, vars,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -97,6 +97,9 @@ pub fn rekey<T>(
         .filter_map(|(query, v)| queries.get(&query).map(|l| (l.clone(), v)))
         .collect()
 }
+
+/// How long reading `flake.lock` may take: one local file.
+const INPUTS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The adapters or the demo.
 #[expect(
@@ -392,6 +395,22 @@ impl Backend {
         match self {
             Self::Real(r) => r.access(op, cancel).await,
             Self::Demo(d) => d.access(op, cancel).await,
+        }
+    }
+
+    /// `Effect::Inputs`: the fleet flake's inputs.
+    ///
+    /// # Errors
+    ///
+    /// [`Cancelled`] when `cancel` fired.
+    pub async fn inputs(
+        &self,
+        op: &InputsRequest,
+        cancel: &CancellationToken,
+    ) -> Result<InputsAnswer, Cancelled> {
+        match self {
+            Self::Real(r) => r.inputs(op, cancel).await,
+            Self::Demo(d) => d.inputs(cancel).await,
         }
     }
 
@@ -1404,6 +1423,18 @@ impl Real {
         params.on_approval = Some(on_approval);
         params.deadline = Duration::from_secs(op.timeout_seconds);
         closure::deployed(&op.target, &params, cancel).await
+    }
+
+    async fn inputs(
+        &self,
+        op: &InputsRequest,
+        cancel: &CancellationToken,
+    ) -> Result<InputsAnswer, Cancelled> {
+        let read = inputs::read(&op.flake, INPUTS_TIMEOUT, cancel).await?;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        Ok(read.map(|inputs| InputsRead { inputs, now }))
     }
 
     async fn unit_journal(

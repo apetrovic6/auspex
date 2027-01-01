@@ -1260,35 +1260,62 @@ fn git_dir_stamps(
     Ok(common_path)
 }
 
-/// `flake.lock` in `flake_dir`: `None` when absent; refused when it is a symlink, not a
-/// regular file, or larger than [`MAX_LOCK_BYTES`]. Its stamp goes to the guard `g` (it is
-/// usually tracked too, but need not be).
+/// Why `flake.lock` was not read. Each caller words it.
+pub(crate) enum LockError {
+    /// The flake directory itself cannot be opened.
+    Dir(ReadError),
+    /// The file is there and was not read.
+    File(ReadError),
+}
+
+/// The bytes of `flake.lock` in `flake_dir` and its stamp: `None` when absent; refused when it
+/// is a symlink, not a regular file, or larger than `cap`. Shared with [`crate::inputs`], so
+/// that both refuse the same files.
+pub(crate) fn lock_file(
+    flake_dir: &Path,
+    cap: u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<(Vec<u8>, Stamp)>, LockError> {
+    let root = open_root(flake_dir).map_err(LockError::Dir)?;
+    let mut bytes = Vec::new();
+    match read_file(&root, b"flake.lock", cap, stop, &mut |b| {
+        bytes.extend_from_slice(b);
+    }) {
+        Ok(read) => Ok(Some((bytes, read.stamp))),
+        Err(ReadError::Missing) => Ok(None),
+        Err(e) => Err(LockError::File(e)),
+    }
+}
+
+/// [`lock_file`] for the key. Its stamp goes to the guard `g` (it is usually tracked too, but
+/// need not be).
 fn read_lock(
     flake_dir: &Path,
     stop: &dyn Fn() -> bool,
     g: &mut Sha256,
 ) -> Result<Option<Vec<u8>>, Stop> {
     let no = |why: &str| Stop::NoCache(format!("flake.lock {why}"));
-    let root = open_root(flake_dir)
-        .map_err(|e| Stop::NoCache(format!("cannot open the flake directory: {e:?}")))?;
-    let mut bytes = Vec::new();
-    match read_file(&root, b"flake.lock", MAX_LOCK_BYTES, stop, &mut |b| {
-        bytes.extend_from_slice(b);
-    }) {
-        Ok(read) => {
-            stamp(g, b'L', Some(read.stamp));
+    match lock_file(flake_dir, MAX_LOCK_BYTES, stop) {
+        Ok(Some((bytes, read))) => {
+            stamp(g, b'L', Some(read));
             Ok(Some(bytes))
         }
-        Err(ReadError::Missing) => {
+        Ok(None) => {
             // An untracked lock appearing is not read by nix; a tracked one is a tracked
             // path, guarded with the others.
             stamp(g, b'M', None);
             Ok(None)
         }
-        Err(ReadError::NotAFile(what)) => Err(no(&format!("is {what}; refusing to read it"))),
-        Err(ReadError::TooBig) => Err(no(&format!("is larger than {MAX_LOCK_BYTES} bytes"))),
-        Err(ReadError::Stopped) => Err(Stop::Stopped),
-        Err(ReadError::Io(e)) => Err(no(&format!("cannot be read: {e}"))),
+        Err(LockError::Dir(e)) => Err(Stop::NoCache(format!(
+            "cannot open the flake directory: {e:?}"
+        ))),
+        Err(LockError::File(e)) => match e {
+            ReadError::Missing => Err(no("cannot be read: it went away")),
+            ReadError::NotAFile(what) => Err(no(&format!("is {what}; refusing to read it"))),
+            ReadError::TooBig => Err(no(&format!("is larger than {MAX_LOCK_BYTES} bytes"))),
+            ReadError::Stopped => Err(Stop::Stopped),
+            ReadError::Io(e) => Err(no(&format!("cannot be read: {e}"))),
+        },
     }
 }
 
@@ -2305,6 +2332,28 @@ mod tests {
         .await;
         assert!(r.is_ok());
         assert_eq!(rx.try_recv().unwrap(), EvalItem::Finished { error: None });
+    }
+
+    /// The lock's own stamp is in the guard, there or not: a lock need not be tracked, so
+    /// nothing else may see it written.
+    #[test]
+    fn the_locks_stamp_goes_to_the_guard_there_or_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = || {
+            let mut g = Sha256::new();
+            assert!(read_lock(dir.path(), &|| false, &mut g).is_ok());
+            g.finalize().to_vec()
+        };
+        assert_ne!(guard(), Sha256::new().finalize().to_vec(), "absent");
+        let lock = dir.path().join("flake.lock");
+        std::fs::write(&lock, "{}").unwrap();
+        let before = guard();
+        // The inode and size end up the same, so only the change time tells, and the kernel's
+        // clock for it may tick every 10 ms: write in a later tick.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&lock, "changed").unwrap();
+        std::fs::write(&lock, "{}").unwrap();
+        assert_ne!(guard(), before, "written and put back");
     }
 
     /// R03/R28: each file fits, but their total does not. Inject the cap into the same

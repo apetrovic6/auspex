@@ -442,7 +442,7 @@ Not scheduled. Pick from here once step 7 ships.
 | Exposure and SSO audit | Collect every Caddy virtual host, ingress, Pangolin tunnel and VPS firewall port, and mark each Pocket ID protected, LAN/VPN only, or public. Flag Pocket ID clients in tofunix with no app left. As an `auspex audit` command CI can run |
 | Container CVE report | Match Harbor's scan results and SBOMs against the images the nixidy manifests reference, and list images nothing references |
 | Service health | HTTP-check each machine's Caddy virtual hosts |
-| Flake input staleness | Lock age and commits behind per input; flag pinned revs |
+| Flake input staleness | Lock age and commits behind per input; flag pinned revs. *Lock age and pinned done* (AUS-60): `:inputs`, see the auspex README. *Commits behind per input is open* |
 | Drift detection | nix-env profiles, services started by hand, a dirty `/etc` |
 | Build queue | Parse `--log-format internal-json`, like nix-output-monitor |
 | Store size and GC | Per machine, with a GC action |

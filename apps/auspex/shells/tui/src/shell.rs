@@ -764,6 +764,15 @@ impl Shell {
                     shell.backend.access(&op, &token).await
                 });
             }
+            // One local file: no slot to wait for.
+            Effect::Inputs(request) => {
+                let op = request.operation.clone();
+                let token = self.open(op.id);
+                let shell = Arc::clone(self);
+                self.one_shot(op.id, request, async move {
+                    shell.backend.inputs(&op, &token).await
+                });
+            }
             // No slot to wait for: there is only ever one, and the operator is looking at it.
             Effect::Journal(request) => {
                 let op = request.operation.clone();

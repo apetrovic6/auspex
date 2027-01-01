@@ -22,6 +22,7 @@
 //! - [`ci`]: the CI badge for the fleet's current commit: the forge's combined status, the
 //!   `origin` remote's repository, and when not to ask.
 //! - [`notify`]: what is worth telling someone who is not looking, and in which words.
+//! - [`inputs`]: the direct inputs of a flake and how old each is, from `flake.lock`.
 //! - [`inspect`]: the config inspector's tree: what to evaluate next, what to show, what to keep back.
 //! - [`journal`]: a failed unit's name, the script that reads its journal, and what it printed.
 //! - [`journals`]: one unit's journal across the fleet: the command's words and the merge.
@@ -56,6 +57,7 @@ pub mod eval;
 pub mod files;
 pub mod fleet;
 pub mod history;
+pub mod inputs;
 pub mod inspect;
 pub mod journal;
 pub mod journals;

@@ -88,6 +88,7 @@ const SCREEN: Screen = Screen {
     help_open: false,
     journal: None,
     unit_journal: false,
+    inputs: false,
     unit_asking_for: None,
     history: false,
     vars: false,

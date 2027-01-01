@@ -36,6 +36,7 @@ use auspex_domain::eval::EvalOutcome;
 pub use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::{Machine, MachineClass, Target};
 use auspex_domain::history::{Generations, Timeline};
+use auspex_domain::inputs::Inputs;
 pub use auspex_domain::inspect::Answer as InspectAnswer;
 use auspex_domain::journal::{Journal, UnitName};
 use auspex_domain::journals::{Found, Since};
@@ -415,6 +416,32 @@ pub struct PendingClosureRequest {
 
 impl Operation for PendingClosureRequest {
     type Output = ClosureAnswer;
+}
+
+/// The direct inputs of the fleet's flake, from its `flake.lock` ([`auspex_domain::inputs`]).
+/// Asked only for `:inputs` and for `r` in its view. Reads one file; nothing is run or fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsRequest {
+    /// This request.
+    pub id: RequestId,
+    /// The fleet.
+    pub flake: String,
+}
+
+/// The inputs, with the time they were read at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsRead {
+    /// What the lock file says.
+    pub inputs: Inputs,
+    /// When it was read, Unix seconds: the core has no clock.
+    pub now: i64,
+}
+
+/// The inputs, or why there are none to show.
+pub type InputsAnswer = Result<InputsRead, String>;
+
+impl Operation for InputsRequest {
+    type Output = InputsAnswer;
 }
 
 /// The newest journal entries of a failed unit, read over ssh ([`auspex_domain::journal`]).
@@ -1353,6 +1380,8 @@ pub enum Effect {
     DeployedClosure(DeployedClosureRequest),
     /// [`PendingClosureRequest`].
     PendingClosure(PendingClosureRequest),
+    /// [`InputsRequest`]: the inputs of the fleet's flake.
+    Inputs(InputsRequest),
     /// [`JournalRequest`]: a failed unit's journal.
     Journal(JournalRequest),
     /// [`UnitJournalRequest`]: one machine's part of a unit's journal across the fleet.

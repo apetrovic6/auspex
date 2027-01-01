@@ -28,6 +28,7 @@
 //! - [`behind`]: how many commits a deployed revision is behind `HEAD` of the fleet checkout.
 //! - [`files`]: the files a machine imports, as `nix -v` names them, and how many commits touch
 //!   them.
+//! - [`inputs`]: the fleet flake's `flake.lock`, for the inputs view; no process, no network.
 //! - [`inspect`]: the config inspector's evaluator, one long-lived `nix repl` per session.
 //! - [`journal`]: a failed unit's journal, read over ssh.
 //! - [`reboot`]: `systemctl reboot` over ssh, asked for once, and the wait for a new boot id.
@@ -140,6 +141,7 @@ pub mod forge;
 pub mod freeze;
 pub mod history;
 pub mod http;
+pub mod inputs;
 pub mod inspect;
 pub mod journal;
 pub mod kube;
