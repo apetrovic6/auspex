@@ -1112,7 +1112,9 @@ async fn a_second_signal_cuts_the_grace_short_and_a_hung_uncordon_is_killed_and_
     );
     // MF, and N7 from the other side: the row was held open (the core never ended luna), is closed
     // as interrupted, and names the node, because it really is left cordoned. A slow disk may
-    // still be writing it after the product's wait: waited for here, off the clock above.
+    // still be writing it after the product's wait: waited for here, off the clock above. That
+    // a row is written when the quit returns is held by `shell`'s unit tests of the quit
+    // (`a_quit_waits_for_a_log_task…` and the tests that count each log task).
     let waiting = std::time::Instant::now();
     let r = loop {
         let r = rows(&w.db, w.fleet.path(), "luna").await;

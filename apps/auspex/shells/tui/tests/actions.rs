@@ -505,8 +505,8 @@ async fn made_log(db: &Path, fleet: &Path) {
 }
 
 /// A log whose writes block (a lock that is not let go, with the world's budgets, long enough
-/// that the log waits it out) does not hold up the update: it ends, with its own result, while the row is
-/// still waiting to be written; the row lands once the log is free.
+/// that the log waits it out) does not hold up the update: it ends, with its own result, while
+/// the row is still waiting to be written; the row lands once the log is free.
 #[tokio::test]
 async fn a_log_that_blocks_does_not_hold_up_an_update() {
     let Some(t) = tools(&[]) else { return };

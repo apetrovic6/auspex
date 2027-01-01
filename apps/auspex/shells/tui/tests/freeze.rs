@@ -1042,43 +1042,63 @@ fn a_frozen_key_of_the_wrong_type_is_an_error_naming_it() {
     assert_eq!(core.freeze.saved, SavedFreezes::default());
 }
 
+/// A log file that is made, and whose write lock someone else now holds.
+async fn locked_log(db: &Path, fleet: &Path) -> rusqlite::Connection {
+    common::made_log(common::log_params(db, fleet)).await;
+    let holder = common::raw(db);
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    holder
+}
+
 /// The rule in `deploylog`'s documentation, tested where it can fail: with the log's write lock
-/// held by someone else for seconds, a freeze is still made, kept and answered at once. The row
-/// waits (and is a warning if it gives up), never the freeze.
+/// held by someone else and budgets long enough that the log waits it out, a freeze is still
+/// made, kept and answered, while its row is still waiting. A freeze that waited for the row
+/// would not be answered until the lock is let go, and fails `saved`'s 30 s. No tighter bound:
+/// the state file's own syncs take seconds on a stalled disk (AUS-61).
 #[tokio::test]
 async fn a_freeze_does_not_wait_for_a_busy_log() {
     let dir = tempdir();
     let fleet = tempdir();
     let state = state_file(dir.path());
     let db = dir.path().join("logs").join("log.sqlite");
-    // About the product's limits.
-    let params = || common::product_log_params(db.clone(), fleet.path());
-    // Create the log (schema and all), then hold its write lock from a second connection.
-    ActionLog::open(params())
-        .await
-        .expect("the log opens")
-        .close()
-        .await;
-    let holder = common::raw(&db);
-    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let holder = locked_log(&db, fleet.path()).await;
 
-    let r = run_logged(&state, "/fleet", &[], Some(params())).await;
-    let started = std::time::Instant::now();
+    let params = common::log_params(&db, fleet.path());
+    let r = run_logged(&state, "/fleet", &[], Some(params)).await;
     r.toggle("luna", true).await;
-    let took = started.elapsed();
     assert!(row_frozen(&r.view(), "luna"));
-    assert!(
-        took < Duration::from_millis(1_000),
-        "the freeze waited {took:?} for a log whose write lock is held"
-    );
     let store = FreezeStore::new(state, "/fleet".to_owned());
     assert_eq!(store.load().await.unwrap(), set(&["luna"]), "kept at once");
-    // The row gives up (the log's own call deadline) and says so; the freeze stands.
+    assert_eq!(common::stored(&db), 0, "the row is still waiting");
+    assert_eq!(r.shell.warning(), None, "and has not given up");
+
+    drop(holder);
+    r.quit().await;
+    let luna = rows(&db, fleet.path(), "luna").await;
+    assert_eq!(luna.len(), 1, "{luna:?}");
+    assert_eq!(luna[0].result, Some(LoggedResult::Succeeded));
+}
+
+/// The same lock at the product's own budgets: the row gives up and says so; the freeze stands.
+#[tokio::test]
+async fn a_freeze_whose_row_gives_up_is_a_warning_and_is_kept() {
+    let dir = tempdir();
+    let fleet = tempdir();
+    let state = state_file(dir.path());
+    let db = dir.path().join("logs").join("log.sqlite");
+    let holder = locked_log(&db, fleet.path()).await;
+
+    let params = common::product_log_params(&db, fleet.path());
+    let r = run_logged(&state, "/fleet", &[], Some(params)).await;
+    r.toggle("luna", true).await;
+    assert!(row_frozen(&r.view(), "luna"));
     let shell = Arc::clone(&r.shell);
     r.quit().await;
     drop(holder);
     let warning = shell.warning().expect("the log's failure is a warning");
     assert!(warning.contains("action log"), "{warning}");
+    let store = FreezeStore::new(state, "/fleet".to_owned());
+    assert_eq!(store.load().await.unwrap(), set(&["luna"]), "kept");
 }
 
 #[tokio::test]
