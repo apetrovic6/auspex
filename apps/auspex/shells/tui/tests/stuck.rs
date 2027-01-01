@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use auspex_effects::deploylog::{Identity, OpenParams};
 use auspex_effects::freeze::{FreezeStore, fleet_key};
 use auspex_effects::{Termination, fleetlock};
 use auspex_tui::backend::{Backend, Real};
@@ -421,15 +420,10 @@ fn auspex_as_a_child() {
                 Log::memory(),
                 Duration::from_secs(600),
             );
-            shell.set_action_log(OpenParams::new(
-                dir.join("state").join("log.sqlite"),
-                Identity {
-                    who: "tester".to_owned(),
-                    host: "testhost".to_owned(),
-                    auspex_version: "0.0.0-test".to_owned(),
-                },
-                fleet.clone(),
-            ));
+            common::use_log(
+                &shell,
+                common::log_params(dir.join("state").join("log.sqlite"), fleet.clone()),
+            );
             let flake = fleet.to_str().unwrap().to_owned();
             shell.set_freeze_store(FreezeStore::new(
                 dir.join("state").join("freezes.json"),
@@ -553,13 +547,8 @@ fn a_signal_during_an_update_stops_it_closes_the_row_and_frees_the_lock() {
 }
 
 async fn rows(db: &Path, fleet: &Path) -> Vec<auspex_effects::deploylog::Action> {
-    let log = auspex_effects::deploylog::ActionLog::open(OpenParams::new(
+    let log = auspex_effects::deploylog::ActionLog::open(common::log_params(
         db.to_path_buf(),
-        Identity {
-            who: "reader".to_owned(),
-            host: "testhost".to_owned(),
-            auspex_version: "0.0.0-test".to_owned(),
-        },
         fleet.to_path_buf(),
     ))
     .await

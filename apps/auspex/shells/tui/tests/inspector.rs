@@ -131,11 +131,7 @@ async fn a_revealed_secret_is_shown_and_reaches_no_log() {
     let shell = settled_demo().await;
     let dir = tempdir();
     let log = dir.path().join("log.sqlite");
-    shell.set_action_log(auspex_effects::deploylog::OpenParams::new(
-        log,
-        auspex_effects::deploylog::Identity::current("test"),
-        dir.path().to_path_buf(),
-    ));
+    common::use_log(&shell, common::log_params(log, dir.path().to_path_buf()));
     let mut v = View {
         shell,
         ui: Ui::default(),

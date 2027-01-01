@@ -21,7 +21,7 @@ use auspex_core::{ActionResult, ActionStatus, ConfirmKind, Event, ViewModel};
 use auspex_domain::fleet::MachineClass;
 use auspex_effects::CancellationToken;
 use auspex_effects::deploylog::{
-    ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, Identity, OpenParams,
+    ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult,
 };
 use auspex_tui::backend::{Backend, Real};
 use auspex_tui::demo::{self, Demo};
@@ -29,8 +29,8 @@ use auspex_tui::log::Log;
 use auspex_tui::output::Stream;
 use auspex_tui::shell::Shell;
 use common::{
-    PATIENT, Tools, alive, cleanup, fill_the_disk, hold_write_lock, pid_exists,
-    still_alive_after_wait, stored, tempdir, tools, wait_for_pids,
+    Tools, alive, cleanup, fill_the_disk, hold_write_lock, pid_exists, still_alive_after_wait,
+    stored, tempdir, tools, wait_for_pids,
 };
 
 /// What a test sets up: scripts and the log in `dir`, the fleet in `fleet`.
@@ -39,14 +39,6 @@ struct World {
     fleet: tempfile::TempDir,
     shell: Arc<Shell>,
     db: PathBuf,
-}
-
-fn identity() -> Identity {
-    Identity {
-        who: "tester".to_owned(),
-        host: "testhost".to_owned(),
-        auspex_version: "0.0.0-test".to_owned(),
-    }
 }
 
 /// A shell over the scripted fleet whose actions run `clan` and `nix` (fake programs), logging
@@ -69,11 +61,10 @@ fn world_with(t: &Tools, clan_body: &str, nix_body: &str, logged: bool) -> World
     let shell = Shell::new(backend, Log::memory(), Duration::from_secs(120));
     let db = dir.path().join("state").join("log.sqlite");
     if logged {
-        shell.set_action_log(OpenParams::new(
-            db.clone(),
-            identity(),
-            fleet.path().to_path_buf(),
-        ));
+        common::use_log(
+            &shell,
+            common::log_params(db.clone(), fleet.path().to_path_buf()),
+        );
     }
     shell.send(Event::Start(auspex_core::Config {
         flake: fleet.path().to_str().unwrap().to_owned(),
@@ -170,13 +161,9 @@ fn output(shell: &Shell) -> Vec<String> {
 
 /// The rows of the action log, read from a second connection after the first has finished.
 async fn rows(db: &Path, fleet: &Path, machine: &str) -> Vec<auspex_effects::deploylog::Action> {
-    let log = ActionLog::open(OpenParams::new(
-        db.to_path_buf(),
-        identity(),
-        fleet.to_path_buf(),
-    ))
-    .await
-    .expect("the log opens");
+    let log = ActionLog::open(common::log_params(db.to_path_buf(), fleet.to_path_buf()))
+        .await
+        .expect("the log opens");
     let rows = log.recent(machine, 10).await.expect("the log reads");
     log.close().await;
     rows
@@ -487,11 +474,13 @@ async fn a_log_that_cannot_be_used_is_a_warning_and_the_update_still_succeeds() 
     let Some(t) = tools(&[]) else { return };
     let w = world(&t, "echo done\nexit 0", "exit 99");
     // A log inside the fleet is refused by the log; the update is not.
-    w.shell.set_action_log(OpenParams::new(
-        w.fleet.path().join("log.sqlite"),
-        identity(),
-        w.fleet.path().to_path_buf(),
-    ));
+    common::use_log(
+        &w.shell,
+        common::log_params(
+            w.fleet.path().join("log.sqlite"),
+            w.fleet.path().to_path_buf(),
+        ),
+    );
     ready(&w.shell).await;
     act_on(&w.shell);
     start_update(&w.shell).await;
@@ -512,27 +501,17 @@ async fn a_log_that_cannot_be_used_is_a_warning_and_the_update_still_succeeds() 
 
 /// A log file of the current version, made and closed, for a test to slow down or break.
 async fn made_log(db: &Path, fleet: &Path) {
-    common::made_log(OpenParams::new(
-        db.to_path_buf(),
-        identity(),
-        fleet.to_path_buf(),
-    ))
-    .await;
+    common::made_log(common::log_params(db.to_path_buf(), fleet.to_path_buf())).await;
 }
 
-/// A log whose writes block (a lock that is not let go, with budgets long enough that the log
-/// waits it out) does not hold up the update: it ends, with its own result, while the row is
+/// A log whose writes block (a lock that is not let go, with the world's budgets, long enough
+/// that the log waits it out) does not hold up the update: it ends, with its own result, while the row is
 /// still waiting to be written; the row lands once the log is free.
 #[tokio::test]
 async fn a_log_that_blocks_does_not_hold_up_an_update() {
     let Some(t) = tools(&[]) else { return };
     let w = world(&t, "echo done\nexit 0", "exit 99");
     made_log(&w.db, w.fleet.path()).await;
-    w.shell.set_action_log(OpenParams {
-        busy_timeout: PATIENT,
-        call_timeout: PATIENT,
-        ..OpenParams::new(w.db.clone(), identity(), w.fleet.path().to_path_buf())
-    });
     let (release, holder) = hold_write_lock(&w.db);
     ready(&w.shell).await;
     act_on(&w.shell);
@@ -558,6 +537,11 @@ async fn a_log_that_stays_blocked_past_its_deadline_is_a_warning_and_the_update_
     let Some(t) = tools(&[]) else { return };
     let w = world(&t, "echo done\nexit 0", "exit 99");
     made_log(&w.db, w.fleet.path()).await;
+    // About the product's limits, so not the world's long ones.
+    common::use_log(
+        &w.shell,
+        common::product_log_params(w.db.clone(), w.fleet.path()),
+    );
     let (release, holder) = hold_write_lock(&w.db);
     ready(&w.shell).await;
     act_on(&w.shell);
@@ -660,9 +644,8 @@ async fn a_log_that_cannot_finish_a_row_leaves_the_update_succeeded() {
 async fn rows_an_earlier_auspex_left_open_are_closed_at_startup_and_live_ones_are_not() {
     let Some(t) = tools(&[]) else { return };
     let w = world(&t, "exit 0", "exit 99");
-    let log = ActionLog::open(OpenParams::new(
+    let log = ActionLog::open(common::log_params(
         w.db.clone(),
-        identity(),
         w.fleet.path().to_path_buf(),
     ))
     .await
@@ -675,8 +658,7 @@ async fn rows_an_earlier_auspex_left_open_are_closed_at_startup_and_live_ones_ar
     };
     let dead = log.start(new("sol")).await.unwrap();
     let live = log.start(new("luna")).await.unwrap();
-    rusqlite::Connection::open(&w.db)
-        .unwrap()
+    common::raw(&w.db)
         .execute(
             "UPDATE actions SET pid_start = 'gone/1' WHERE id = ?1",
             [dead.get()],

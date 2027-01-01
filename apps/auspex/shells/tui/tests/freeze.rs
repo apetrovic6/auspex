@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use auspex_core::{Config, ConfirmKind, Event, FreezeConfig, Mode, SavedFreezes, ViewModel};
 use auspex_effects::deploylog::{
-    ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, Identity, OpenParams,
+    ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, OpenParams,
 };
 use auspex_effects::freeze::{self, FreezeStore};
 use auspex_tui::app::{load_freezes, setup_freezes};
@@ -379,14 +379,6 @@ async fn when_it_is_unknown_which_machines_are_frozen_every_screen_says_so() {
 // The state file: two runs, two fleets, damage
 // ---------------------------------------------------------------------------------------
 
-fn identity() -> Identity {
-    Identity {
-        who: "tester".to_owned(),
-        host: "testhost".to_owned(),
-        auspex_version: "0.0.0-test".to_owned(),
-    }
-}
-
 /// One run: the demo over a real state file, as `main` builds it.
 struct Run {
     shell: Arc<Shell>,
@@ -404,7 +396,7 @@ async fn run_logged(state: &Path, fleet: &str, declared: &[&str], log: Option<Op
         Duration::from_secs(120),
     );
     if let Some(log) = log {
-        shell.set_action_log(log);
+        common::use_log(&shell, log);
     }
     // The wiring `main` does for a real run: read what was saved, say where to keep the next.
     let mut config = demo_config(declared, SavedFreezes::default());
@@ -646,13 +638,9 @@ async fn a_config_freeze_is_never_written_to_the_state_file() {
 // ---------------------------------------------------------------------------------------
 
 async fn rows(db: &Path, fleet: &Path, machine: &str) -> Vec<auspex_effects::deploylog::Action> {
-    let log = ActionLog::open(OpenParams::new(
-        db.to_path_buf(),
-        identity(),
-        fleet.to_path_buf(),
-    ))
-    .await
-    .expect("the log opens");
+    let log = ActionLog::open(common::log_params(db.to_path_buf(), fleet.to_path_buf()))
+        .await
+        .expect("the log opens");
     let rows = log.recent(machine, 10).await.expect("the log reads");
     log.close().await;
     rows
@@ -664,7 +652,7 @@ async fn every_freeze_and_unfreeze_is_a_row_in_the_action_log() {
     let fleet = tempdir();
     let state = state_file(dir.path());
     let db = dir.path().join("logs").join("log.sqlite");
-    let log = || OpenParams::new(db.clone(), identity(), fleet.path().to_path_buf());
+    let log = || common::log_params(db.clone(), fleet.path().to_path_buf());
 
     let r = run_logged(&state, "/fleet", &[], Some(log())).await;
     r.toggle("luna", true).await; // freeze
@@ -711,11 +699,7 @@ async fn a_freeze_that_could_not_be_saved_is_logged_as_failed_with_the_reason() 
         &state,
         "/fleet",
         &[],
-        Some(OpenParams::new(
-            db.clone(),
-            identity(),
-            fleet.path().to_path_buf(),
-        )),
+        Some(common::log_params(db.clone(), fleet.path().to_path_buf())),
     )
     .await;
     damage(&state, b"garbage {\n");
@@ -745,11 +729,7 @@ async fn a_refused_f_is_not_logged() {
         &state,
         "/fleet",
         &["luna"],
-        Some(OpenParams::new(
-            db.clone(),
-            identity(),
-            fleet.path().to_path_buf(),
-        )),
+        Some(common::log_params(db.clone(), fleet.path().to_path_buf())),
     )
     .await;
     r.select("luna");
@@ -772,9 +752,8 @@ async fn a_log_that_cannot_be_used_is_a_warning_and_the_freeze_is_kept() {
         &state,
         "/fleet",
         &[],
-        Some(OpenParams::new(
+        Some(common::log_params(
             fleet.path().join("log.sqlite"),
-            identity(),
             fleet.path().to_path_buf(),
         )),
     )
@@ -1072,14 +1051,15 @@ async fn a_freeze_does_not_wait_for_a_busy_log() {
     let fleet = tempdir();
     let state = state_file(dir.path());
     let db = dir.path().join("logs").join("log.sqlite");
-    let params = || OpenParams::new(db.clone(), identity(), fleet.path().to_path_buf());
+    // About the product's limits.
+    let params = || common::product_log_params(db.clone(), fleet.path());
     // Create the log (schema and all), then hold its write lock from a second connection.
     ActionLog::open(params())
         .await
         .expect("the log opens")
         .close()
         .await;
-    let holder = rusqlite::Connection::open(&db).unwrap();
+    let holder = common::raw(&db);
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
 
     let r = run_logged(&state, "/fleet", &[], Some(params())).await;
@@ -1427,11 +1407,10 @@ async fn the_shell_never_starts_clan_for_a_machine_frozen_in_the_file() {
     let store = FreezeStore::new(state.clone(), "/fleet".to_owned());
     shell.set_freeze_store(store.clone());
     let db = dir.path().join("logs").join("log.sqlite");
-    shell.set_action_log(OpenParams::new(
-        db.clone(),
-        identity(),
-        fleet.path().to_path_buf(),
-    ));
+    common::use_log(
+        &shell,
+        common::log_params(db.clone(), fleet.path().to_path_buf()),
+    );
     let ran = dir.path().join("clan-ran");
     let op = |id| ActionRequest {
         rollback: None,

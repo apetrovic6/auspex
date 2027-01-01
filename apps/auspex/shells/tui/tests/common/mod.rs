@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use auspex_core::{Event, ViewModel};
+use auspex_effects::deploylog::{Identity, OpenParams};
 use auspex_tui::backend::Backend;
 use auspex_tui::demo::{self, Demo};
 use auspex_tui::keymap::{Key, Keymap};
@@ -491,6 +492,45 @@ pub async fn until_asked(shell: &Arc<Shell>, ui: &mut Ui, keymap: &Keymap) {
 // An action log to slow down or break (AUS-34)
 // ---------------------------------------------------------------------------------------
 
+// Every test takes its log limits, its shell's log and its plain connections from here, so a new
+// one gets the long limits by default (`tests/log_limits.rs` holds them to it).
+
+/// The log at `db` with the product's limits, for a test that is about those limits.
+pub fn product_log_params(db: impl Into<PathBuf>, fleet: impl Into<PathBuf>) -> OpenParams {
+    let identity = Identity {
+        who: "tester".to_owned(),
+        host: "testhost".to_owned(),
+        auspex_version: "0.0.0-test".to_owned(),
+    };
+    OpenParams::new(db.into(), identity, fleet.into())
+}
+
+/// The log at `db` for every other test: a stalled disk holds SQLite's lock past the product's
+/// 2 s and 5 s, and the test fails with "database is locked" or a missing row (AUS-61). A lock
+/// never let go still fails, after [`PATIENT`].
+pub fn log_params(db: impl Into<PathBuf>, fleet: impl Into<PathBuf>) -> OpenParams {
+    OpenParams {
+        busy_timeout: PATIENT,
+        call_timeout: PATIENT,
+        ..product_log_params(db, fleet)
+    }
+}
+
+/// Gives `shell` its log, and a quit that waits [`PATIENT`] for the rows where the product
+/// waits 5 s and then leaves them unwritten.
+pub fn use_log(shell: &Shell, params: OpenParams) {
+    shell.set_log_grace(PATIENT);
+    shell.set_action_log(params);
+}
+
+/// A plain connection to the log file, for a test to read, lock or break it. It waits
+/// [`PATIENT`] for a lock, not rusqlite's own 5 s.
+pub fn raw(db: &Path) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(db).unwrap();
+    c.busy_timeout(PATIENT).unwrap();
+    c
+}
+
 /// A log file of the current version at `params.path`, made and closed, for a test to slow
 /// down or break before the shell opens it.
 pub async fn made_log(params: auspex_effects::deploylog::OpenParams) {
@@ -504,8 +544,7 @@ pub async fn made_log(params: auspex_effects::deploylog::OpenParams) {
 /// How many rows the log file holds, read with a plain connection (in WAL, so while another
 /// holds the write lock too).
 pub fn stored(db: &Path) -> i64 {
-    rusqlite::Connection::open(db)
-        .unwrap()
+    raw(db)
         .query_row("SELECT count(*) FROM actions", [], |r| r.get(0))
         .unwrap()
 }
@@ -517,7 +556,7 @@ pub fn hold_write_lock(db: &Path) -> (std::sync::mpsc::Sender<()>, std::thread::
     let (held, is_held) = std::sync::mpsc::channel::<()>();
     let db = db.to_path_buf();
     let holder = std::thread::spawn(move || {
-        let c = rusqlite::Connection::open(&db).unwrap();
+        let c = raw(&db);
         c.execute_batch("BEGIN IMMEDIATE").unwrap();
         held.send(()).unwrap();
         let _ = wait.recv();
@@ -531,8 +570,7 @@ pub fn hold_write_lock(db: &Path) -> (std::sync::mpsc::Sender<()>, std::thread::
 /// a trigger that raises SQLite's own words for it. The log sees a failed statement, as it
 /// would; the file stays usable for the test to read.
 pub fn fill_the_disk(db: &Path, on: &str) {
-    rusqlite::Connection::open(db)
-        .unwrap()
+    raw(db)
         .execute_batch(&format!(
             "CREATE TRIGGER disk_full BEFORE {on} ON actions \
              BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;"

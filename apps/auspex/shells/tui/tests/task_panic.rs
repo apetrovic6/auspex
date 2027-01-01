@@ -24,7 +24,7 @@ use std::time::Duration;
 use auspex_core::{ConfirmKind, Event, RollState, RollStatus, ViewModel};
 use auspex_domain::roll::RollRule;
 use auspex_domain::status::Badge;
-use auspex_effects::deploylog::{ActionLog, Identity, OpenParams};
+use auspex_effects::deploylog::ActionLog;
 use auspex_tui::app::{Leaving, wind_down};
 use auspex_tui::backend::{Backend, Real};
 use auspex_tui::demo::{self, Demo, Fault};
@@ -1165,18 +1165,8 @@ async fn a_loop_thread_panic_writes_the_cordoned_node_into_its_row() {
     );
     let fleet = tempdir();
     let db = w.path("state").join("log.sqlite");
-    let params = || {
-        OpenParams::new(
-            db.clone(),
-            Identity {
-                who: "tester".to_owned(),
-                host: "testhost".to_owned(),
-                auspex_version: "0.0.0-test".to_owned(),
-            },
-            fleet.path().to_path_buf(),
-        )
-    };
-    w.shell.set_action_log(params());
+    let params = || common::log_params(db.clone(), fleet.path().to_path_buf());
+    common::use_log(&w.shell, params());
     let installed = install(&w.shell).await;
     let shell = Arc::clone(&w.shell);
     installed
@@ -1224,18 +1214,8 @@ async fn a_loop_thread_panic_closes_a_row_with_nothing_cordoned() {
     );
     let fleet = tempdir();
     let db = w.path("state").join("log.sqlite");
-    let params = || {
-        OpenParams::new(
-            db.clone(),
-            Identity {
-                who: "tester".to_owned(),
-                host: "testhost".to_owned(),
-                auspex_version: "0.0.0-test".to_owned(),
-            },
-            fleet.path().to_path_buf(),
-        )
-    };
-    w.shell.set_action_log(params());
+    let params = || common::log_params(db.clone(), fleet.path().to_path_buf());
+    common::use_log(&w.shell, params());
     let installed = install(&w.shell).await;
     let shell = Arc::clone(&w.shell);
     installed
