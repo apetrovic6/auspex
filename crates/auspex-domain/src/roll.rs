@@ -73,25 +73,46 @@ pub struct Candidate<'a> {
 }
 
 /// One machine of a rolling group.
+///
+/// What the cluster is asked (`kubernetes`, `etcd`, `cluster`) comes from every machine of the
+/// fleet's group, in the run or not, so that a machine left out of a run never weakens the checks.
+/// What is done to the machine (`drain`) comes from its own tags only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     /// The machine, which is also its Kubernetes node's name.
     pub name: String,
-    /// One of its rolling tags says `kubernetes = true`.
+    /// A rolling tag of some machine of the group says `kubernetes = true` or `etcd = true`: this
+    /// machine's node is waited for after its update.
     pub kubernetes: bool,
-    /// One of its rolling tags says `drain = true`: the drain's timeout in seconds (the
+    /// One of its own rolling tags says `drain = true`: the drain's timeout in seconds (the
     /// smallest of those tags', so the strictest rule wins), else `None`.
     pub drain: Option<u64>,
-    /// One of its rolling tags says `etcd = true`.
+    /// A rolling tag of some machine of the group says `etcd = true`.
     pub etcd: bool,
+    /// The group is one of the cluster's: `kubernetes`, `etcd` or `drain` is asked for by some
+    /// machine of it.
+    pub cluster: bool,
+    /// What is asked of a node of its own.
+    pub node: OwnNode,
+}
+
+/// Whether auspex expects a node named like the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnNode {
+    /// One of its own rolling tags asks for the cluster, so it has to be a node of it.
+    Required,
+    /// It asks for nothing itself; its node is checked and waited for as its group's are.
+    Shared,
+    /// It asks for nothing itself and the plan found no node of its name: nothing of its own is
+    /// waited for or checked. [`plan`] never says so; whoever has read the nodes does.
+    Absent,
 }
 
 impl Member {
-    /// The machine's node is asked about and put out of service by auspex: it waits for the node
-    /// (`kubernetes`) or drains it.
+    /// The cluster is looked at before this machine's turn, and its group holds the cluster.
     #[must_use]
     pub const fn uses_cluster(&self) -> bool {
-        self.kubernetes || self.drain.is_some()
+        self.cluster
     }
 }
 
@@ -100,9 +121,8 @@ impl Member {
 pub struct Group {
     /// The rolling tags of the members, sorted.
     pub tags: Vec<String>,
-    /// The machines of the run, sorted by name. What the cluster is asked and what is done to
-    /// them is the same for all: one of them that has its node waited for, drained or its etcd
-    /// checked has them all treated so.
+    /// The machines of the run, sorted by name. What the cluster is asked is the same for all of
+    /// them and comes from the whole of `fleet`; each one's drain is its own ([`Member`]).
     pub members: Vec<Member>,
     /// Every machine of the fleet in the group, in the run or not, sorted.
     pub fleet: Vec<String>,
@@ -237,6 +257,17 @@ fn group(
     rules: &RollRules,
     joined: &[&str],
 ) -> Option<Group> {
+    // One cluster, one etcd: what any machine of the fleet's group asks for holds for each
+    // member, whether that machine is in the run or not.
+    let fleet_rules = || {
+        indexes
+            .iter()
+            .flat_map(|&i| rolling_tags(&sorted[i], rules))
+            .filter_map(|t| rules.get(t))
+    };
+    let kubernetes = fleet_rules().any(|r| r.kubernetes || r.etcd);
+    let etcd = fleet_rules().any(|r| r.etcd);
+    let cluster = kubernetes || fleet_rules().any(|r| r.drain);
     let mut tags = BTreeSet::new();
     let mut members = Vec::new();
     for c in indexes.iter().map(|&i| &sorted[i]) {
@@ -248,25 +279,22 @@ fn group(
         let applying = || own.iter().filter_map(|t| rules.get(*t));
         members.push(Member {
             name: c.name.to_owned(),
-            kubernetes: applying().any(|r| r.kubernetes || r.etcd),
-            etcd: applying().any(|r| r.etcd),
+            kubernetes,
+            etcd,
             drain: applying()
                 .filter(|r| r.drain)
                 .map(|r| r.drain_timeout_seconds)
                 .min(),
+            cluster,
+            node: if applying().any(|r| r.kubernetes || r.etcd || r.drain) {
+                OwnNode::Required
+            } else {
+                OwnNode::Shared
+            },
         });
     }
     if members.is_empty() {
         return None;
-    }
-    // One cluster, one etcd: what one member asks for is done for each.
-    let kubernetes = members.iter().any(|m| m.kubernetes);
-    let etcd = members.iter().any(|m| m.etcd);
-    let drain = members.iter().filter_map(|m| m.drain).min();
-    for m in &mut members {
-        m.kubernetes = kubernetes;
-        m.etcd = etcd;
-        m.drain = drain;
     }
     Some(Group {
         tags: tags.into_iter().collect(),
@@ -638,11 +666,11 @@ pub fn cluster_unhealthy(nodes: &[Node]) -> Vec<String> {
 ///
 /// Any node of the cluster that is `NotReady` or cordoned refuses it (not only the members:
 /// a roll takes one more node out of service for a while, and a cluster already short of one is
-/// not the moment), and so does a member that is no node at all.
+/// not the moment), and so does a member that asks for the cluster itself and is no node at all.
 #[must_use]
 pub fn cluster_refusals(nodes: &[Node], members: &[&Member]) -> Vec<String> {
     let mut why = cluster_unhealthy(nodes);
-    for m in members.iter().filter(|m| m.uses_cluster()) {
+    for m in members.iter().filter(|m| m.node == OwnNode::Required) {
         if !nodes.iter().any(|n| n.name == m.name) {
             why.push(format!(
                 "{} is not a node of the cluster (a node is named like its machine)",
@@ -1066,14 +1094,16 @@ mod tests {
                 name: "luna".to_owned(),
                 kubernetes: true,
                 drain: Some(90),
-                etcd: false
+                etcd: false,
+                cluster: true,
+                node: OwnNode::Required,
             },
             "the strictest (smallest) timeout wins"
         );
-        assert_eq!(m[1].drain, Some(90));
-        // The group is treated alike: sol's own rule asks neither for its node nor for 90 s.
+        assert_eq!(m[1].drain, Some(90), "mars is a cp itself");
+        // The cluster's checks are the group's; the drain and its timeout are each machine's own.
         assert!(m[2].kubernetes);
-        assert_eq!(m[2].drain, Some(90));
+        assert_eq!(m[2].drain, Some(300));
         let off = plan_of(&[("luna", &["cp"])], &rules(&[("cp", k8s())]));
         assert_eq!(off.groups[0].members[0].drain, None, "drain is opt-in");
     }
@@ -1150,6 +1180,12 @@ mod tests {
             kubernetes,
             drain: None,
             etcd: false,
+            cluster: kubernetes,
+            node: if kubernetes {
+                OwnNode::Required
+            } else {
+                OwnNode::Shared
+            },
         }
     }
 

@@ -21,13 +21,17 @@
 //!   together. A turn lasts from the checks until the machine is healthy (and uncordoned).
 //! - **Machines that share a rolling tag never update at the same time**, and neither do any two
 //!   machines of the groups that use the cluster (one kubeconfig, one etcd). A group is one
-//!   machine after another, in name order, and a group with a machine that uses the cluster is
-//!   treated so as a whole. The groups are the **whole fleet's**, cut down to the run: a machine
+//!   machine after another, in name order. The groups are the **whole fleet's**, cut down to the run: a machine
 //!   left out of a run still keeps apart the two it joins. `k8s-master` and `taghmata`
 //!   ([`ALWAYS_ROLLING`]) are rolling tags even with no `[rolling]` at all, and machines with
 //!   either are one group.
-//! - **A silent machine of a built-in group holds the group back.** One that did not answer its
-//!   last probe, anywhere in the fleet, refuses the group in the plan; one that does not answer at
+//! - **The checks are the group's, the drain is the machine's.** `kubernetes` and `etcd` come
+//!   from every machine of the fleet's group, so leaving one out weakens nothing; `drain` comes
+//!   from a machine's own tags. A member that asks for nothing and is no node has no node of its
+//!   own checked or waited for.
+//! - **A silent machine of a built-in group holds the group back.** One not known to be up (no
+//!   answer to the last probe, still being probed, no usable target), anywhere in the fleet,
+//!   refuses the group in the plan; one that does not answer at
 //!   its turn skips the rest of the group.
 //! - **The `y` is for the fleet the question was made from**: it is refused when the fleet was
 //!   read again meanwhile.
@@ -76,7 +80,7 @@ use auspex_domain::listing::{arrange, check_known, machines_of, parse_filter};
 use auspex_domain::notify::Counts;
 use auspex_domain::observe::StorePath;
 use auspex_domain::preflight::TreeState;
-use auspex_domain::roll::{self, Candidate, ClusterId, EtcdPod, Group, Member, Node};
+use auspex_domain::roll::{self, Candidate, ClusterId, EtcdPod, Group, Member, Node, OwnNode};
 use auspex_domain::text::{sanitize_line, shell_quote};
 use crux_core::Command;
 use crux_core::render::render;
@@ -180,6 +184,9 @@ struct Entry {
     cordoned: bool,
     /// Its node was drained: said in its log and its action-log row.
     drained: bool,
+    /// What to say of its node, left cordoned, after how it ended. Kept apart from the reason,
+    /// which other machines are skipped with.
+    note: Option<String>,
 }
 
 /// A rolling group while it runs.
@@ -548,6 +555,14 @@ impl Planned {
         }
         for g in &self.groups {
             lines.push(group_line(&g.group));
+            for m in g.group.members.iter().filter(|m| m.node == OwnNode::Absent) {
+                lines.push(format!(
+                    "{} is not a node of the cluster and asks for nothing itself: no node of its \
+                     own is checked or waited for; group {} still holds the cluster",
+                    m.name,
+                    g.group.label()
+                ));
+            }
         }
         if !self.free.is_empty() {
             lines.push(format!("no rolling tag: {}", self.free.join(", ")));
@@ -644,6 +659,9 @@ fn group_line(group: &Group) -> String {
         .collect();
     if !drains.is_empty() {
         how.push(format!("drains and uncordons {}", drains.join(", ")));
+    } else if group.uses_cluster() && !group.kubernetes() {
+        // Only a machine that is not in this run asks for anything.
+        how.push("the cluster is checked before each machine".to_owned());
     }
     format!("rolling {} ({}): {order}", group.label(), how.join("; "))
 }
@@ -715,7 +733,7 @@ impl Draft {
     /// rolled, and its machines are listed as skipped.
     fn finish(mut self, unavailable: Option<&str>) -> Planned {
         let mut groups = Vec::new();
-        for group in std::mem::take(&mut self.plan.groups) {
+        for mut group in std::mem::take(&mut self.plan.groups) {
             if group.uses_cluster() {
                 let why = match (unavailable, &self.cluster, &self.nodes) {
                     (Some(why), _, _) => Some(format!("kubernetes is not usable here: {why}")),
@@ -745,6 +763,13 @@ impl Draft {
                     }
                     continue;
                 }
+                if let Some(Ok(nodes)) = &self.nodes {
+                    for m in &mut group.members {
+                        if m.node == OwnNode::Shared && !nodes.iter().any(|n| n.name == m.name) {
+                            m.node = OwnNode::Absent;
+                        }
+                    }
+                }
             }
             groups.push(PlannedGroup { group });
         }
@@ -757,35 +782,7 @@ impl Draft {
                 _ => None,
             })
             .flatten();
-        // A machine that is a node of the cluster and rolls with no group, or only in a group that
-        // does not use the cluster, would go out of service beside the cluster group's machine,
-        // which is what the group exists to prevent. The node list is already in hand, so say so.
-        let ungrouped_nodes = match &self.nodes {
-            Some(Ok(nodes)) if groups.iter().any(|g| g.group.uses_cluster()) => {
-                let is_node = |name: &str| nodes.iter().any(|n| n.name == name);
-                let mut found: Vec<(String, Option<String>)> = groups
-                    .iter()
-                    .filter(|g| !g.group.uses_cluster())
-                    .flat_map(|g| {
-                        g.group
-                            .members
-                            .iter()
-                            .filter(|m| is_node(&m.name))
-                            .map(|m| (m.name.clone(), Some(g.group.label())))
-                    })
-                    .chain(
-                        self.plan
-                            .free
-                            .iter()
-                            .filter(|f| is_node(f))
-                            .map(|f| (f.clone(), None)),
-                    )
-                    .collect();
-                found.sort();
-                found
-            }
-            _ => Vec::new(),
-        };
+        let ungrouped_nodes = ungrouped(self.nodes.as_ref(), &groups, &self.plan.free);
         let tree_warnings = auspex_domain::preflight::tree_warnings(match &self.tree {
             Some(Ok(t)) => Ok(t),
             Some(Err(why)) => Err(why.as_str()),
@@ -814,6 +811,40 @@ impl Draft {
             uncompared,
             generation: self.generation,
         }
+    }
+}
+
+/// A machine that is a node of the cluster and rolls with no group, or only in a group that does
+/// not use the cluster, would go out of service beside the cluster group's machine, which is what
+/// the group exists to prevent. The node list is already in hand, so say so.
+fn ungrouped(
+    nodes: Option<&Result<Vec<Node>, String>>,
+    groups: &[PlannedGroup],
+    free: &[String],
+) -> Vec<(String, Option<String>)> {
+    match nodes {
+        Some(Ok(nodes)) if groups.iter().any(|g| g.group.uses_cluster()) => {
+            let is_node = |name: &str| nodes.iter().any(|n| n.name == name);
+            let mut found: Vec<(String, Option<String>)> = groups
+                .iter()
+                .filter(|g| !g.group.uses_cluster())
+                .flat_map(|g| {
+                    g.group
+                        .members
+                        .iter()
+                        .filter(|m| is_node(&m.name))
+                        .map(|m| (m.name.clone(), Some(g.group.label())))
+                })
+                .chain(
+                    free.iter()
+                        .filter(|f| is_node(f))
+                        .map(|f| (f.clone(), None)),
+                )
+                .collect();
+            found.sort();
+            found
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -935,20 +966,39 @@ fn select<'a>(
 }
 
 /// Why a group with a built-in tag may not be rolled: the machines of it, anywhere in the fleet,
-/// that did not answer their last probe. They may be down, and one more out can cost the quorum.
+/// that are not known to be up. They may be down, and one more out can cost the quorum.
 fn silent(model: &Model, group: &Group) -> Option<String> {
     use auspex_domain::observe::ProbeOutcome;
     if !group.joined {
         return None;
     }
-    let silent: Vec<&str> = model
-        .rows
-        .iter()
-        .filter(|r| !matches!(r.probe, Some(ProbeOutcome::Observed(_))))
-        .map(|r| r.machine.name.as_str())
-        .filter(|n| group.fleet.iter().any(|f| f == n))
-        .collect();
-    (!silent.is_empty()).then(|| format!("no answer to the last probe from {}", silent.join(", ")))
+    let [mut silent, mut waiting, mut untargeted]: [Vec<&str>; 3] = Default::default();
+    for row in &model.rows {
+        let name = row.machine.name.as_str();
+        if !group.fleet.iter().any(|f| f == name) {
+            continue;
+        }
+        match &row.probe {
+            Some(ProbeOutcome::Observed(_)) => {}
+            _ if row.target.is_err() => untargeted.push(name),
+            None => waiting.push(name),
+            Some(_) => silent.push(name),
+        }
+    }
+    let mut why = Vec::new();
+    if !silent.is_empty() {
+        why.push(format!(
+            "no answer to the last probe from {}",
+            silent.join(", ")
+        ));
+    }
+    for name in waiting {
+        why.push(format!("{name} is still being probed"));
+    }
+    for name in untargeted {
+        why.push(format!("{name} has no usable ssh target"));
+    }
+    (!why.is_empty()).then(|| why.join("; "))
 }
 
 /// The rolling groups and free machines of a run over `candidates`. A built-in group with a silent
@@ -1527,6 +1577,7 @@ fn start(model: &mut Model, planned: &Planned, lock: RequestId) -> Command<Effec
         baseline: Vec::new(),
         cordoned: false,
         drained: false,
+        note: None,
     };
     for (index, planned_group) in planned.groups.iter().enumerate() {
         let group = &planned_group.group;
@@ -1551,6 +1602,8 @@ fn start(model: &mut Model, planned: &Planned, lock: RequestId) -> Command<Effec
                     kubernetes: false,
                     drain: None,
                     etcd: false,
+                    cluster: false,
+                    node: OwnNode::Shared,
                 },
                 None,
             ),
@@ -2150,8 +2203,10 @@ fn start_wait(
         return;
     };
     let run = entry.log;
-    let node = entry.member.kubernetes.then(|| name.to_owned());
-    let etcd = entry.member.etcd;
+    // A member with no node of its own has nothing in the cluster to wait for.
+    let own = entry.member.node != OwnNode::Absent;
+    let node = (entry.member.kubernetes && own).then(|| name.to_owned());
+    let etcd = entry.member.etcd && own;
     let baseline = entry.baseline.clone();
     let expect = entry.path.as_deref().and_then(|p| StorePath::new(p).ok());
     let machine = model.rows.iter().find(|r| r.machine.name == name);
@@ -2299,7 +2354,11 @@ pub(super) fn kube_answered(
                     ));
                 }
                 let mut why = roll::cluster_unhealthy(nodes);
-                if !nodes.iter().any(|n| n.name == name) {
+                let nodeless = roll
+                    .entries
+                    .get(&name)
+                    .is_some_and(|e| e.member.node == OwnNode::Absent);
+                if !nodeless && !nodes.iter().any(|n| n.name == name) {
                     why.push(format!("{name} is not a node of the cluster"));
                 }
                 if why.is_empty() {
@@ -2340,41 +2399,29 @@ pub(super) fn kube_answered(
                 // run's stop, as for a sick cluster.
                 end_member(model, roll, &name, Outcome::Failed(why), false, out);
             }
-            Step::Draining { cancelling } => match answer {
-                Ok(KubeReply::Done) if !cancelling && !roll.stopping() => {
-                    if let Some(run) = roll.entries.get(&name).and_then(|e| e.log) {
-                        out.push(say(run, format!("{name} is drained")));
+            Step::Draining { cancelling } => {
+                // A quit or another machine's failure asked the drain to stop, however it then
+                // ended: the update has not started, so the node is given back, and it is not a
+                // failure of its own.
+                let stopped = cancelling || roll.stopping();
+                let outcome = match answer {
+                    Ok(KubeReply::Done) if !stopped => {
+                        if let Some(run) = roll.entries.get(&name).and_then(|e| e.log) {
+                            out.push(say(run, format!("{name} is drained")));
+                        }
+                        return start_update(model, roll, &name, out);
                     }
-                    start_update(model, roll, &name, out);
-                }
-                // A quit or another machine's failure raced the drain's end: the update has not
-                // started, so the node is given back.
-                Ok(KubeReply::Done | KubeReply::Cancelled) => {
-                    let outcome = roll
+                    answer if stopped || matches!(answer, Ok(KubeReply::Cancelled)) => roll
                         .halted
                         .as_ref()
-                        .map_or(Outcome::Cancelled, |h| Outcome::Skipped(h.reason.clone()));
-                    end_member(model, roll, &name, outcome, false, out);
-                }
-                Ok(_) => end_member(
-                    model,
-                    roll,
-                    &name,
-                    Outcome::Failed(
+                        .map_or(Outcome::Cancelled, |h| Outcome::Skipped(h.reason.clone())),
+                    Ok(_) => Outcome::Failed(
                         "drain failed: kubectl answered with something else".to_owned(),
                     ),
-                    false,
-                    out,
-                ),
-                Err(why) => end_member(
-                    model,
-                    roll,
-                    &name,
-                    Outcome::Failed(format!("drain failed: {why}")),
-                    false,
-                    out,
-                ),
-            },
+                    Err(why) => Outcome::Failed(format!("drain failed: {why}")),
+                };
+                end_member(model, roll, &name, outcome, false, out);
+            }
             Step::Uncordoning { then } => {
                 let uncordoned = matches!(answer, Ok(KubeReply::Done));
                 if let Some(e) = roll.entries.get_mut(&name) {
@@ -2396,11 +2443,16 @@ pub(super) fn kube_answered(
                     "node {name} may still be cordoned: could not uncordon it ({why}); uncordon \
                      it by hand ({by_hand})"
                 );
+                if let Some(e) = roll.entries.get_mut(&name) {
+                    e.note = Some(note);
+                }
                 let outcome = match then {
-                    Outcome::Done => Outcome::Failed(format!("updated, but {note}")),
-                    Outcome::Failed(f) => Outcome::Failed(format!("{f}; {note}")),
-                    Outcome::Cancelled => Outcome::Failed(format!("cancelled; {note}")),
-                    other => Outcome::Failed(format!("{}; {note}", other.line())),
+                    Outcome::Done => {
+                        Outcome::Failed("updated, but its node was not uncordoned".to_owned())
+                    }
+                    Outcome::Failed(f) => Outcome::Failed(f),
+                    Outcome::Cancelled => Outcome::Failed("cancelled".to_owned()),
+                    other => Outcome::Failed(other.line()),
                 };
                 finalize(roll, &name, outcome, out);
             }
@@ -2433,9 +2485,11 @@ fn end_member(
         let by_hand = format!("{} uncordon {name}", roll.kubectl_prefix());
         let note = format!("node {name} is left cordoned (the machine may be broken): {by_hand}");
         roll.left_cordoned.push(name.to_owned());
+        if let Some(e) = roll.entries.get_mut(name) {
+            e.note = Some(note);
+        }
         let outcome = match outcome {
-            Outcome::Failed(f) => Outcome::Failed(format!("{f}; {note}")),
-            Outcome::Cancelled => Outcome::Failed(format!("cancelled; {note}")),
+            Outcome::Cancelled => Outcome::Failed("cancelled".to_owned()),
             other => other,
         };
         return finalize(roll, name, outcome, out);
@@ -2467,11 +2521,7 @@ fn end_member(
 /// taken out of its turn. A quit has its own reason for those, so it is left to [`stop`].
 fn halt(roll: &mut Roll, name: &str, outcome: &Outcome, out: &mut Vec<Command<Effect, Event>>) {
     let (cancelled, reason) = match outcome {
-        // The note about a node left cordoned is said once, on that machine.
-        Outcome::Failed(why) => {
-            let why = why.split("; node ").next().unwrap_or(why);
-            (false, format!("not started: {name} failed ({why})"))
-        }
+        Outcome::Failed(why) => (false, format!("not started: {name} failed ({why})")),
         Outcome::Cancelled => (
             true,
             format!("not started: the update of {name} was cancelled"),
@@ -2543,12 +2593,17 @@ fn finalize(roll: &mut Roll, name: &str, outcome: Outcome, out: &mut Vec<Command
     let Some(entry) = roll.entries.get_mut(name) else {
         return;
     };
+    // The failure as the others are told it, and as the machine's own lines say it.
+    let reason = outcome.clone();
+    let outcome = match (outcome, entry.note.take()) {
+        (Outcome::Failed(why), Some(note)) => Outcome::Failed(format!("{why}; {note}")),
+        (outcome, _) => outcome,
+    };
     let mut line = outcome.line();
     if entry.drained {
         line.push_str(" [node drained first]");
     }
     let result = outcome.result();
-    let ended = outcome.clone();
     entry.step = Step::Ended(outcome);
     let (group, run) = (entry.group, entry.log);
     roll.ids.retain(|_, n| n != name);
@@ -2563,7 +2618,7 @@ fn finalize(roll: &mut Roll, name: &str, outcome: Outcome, out: &mut Vec<Command
     {
         roll.groups[g].busy = None;
     }
-    halt(roll, name, &ended, out);
+    halt(roll, name, &reason, out);
 }
 
 /// Runs `f` for the machine whose request `id` was, with the roll taken out of the model so both
@@ -2682,6 +2737,8 @@ mod tests {
                 kubernetes: true,
                 drain: None,
                 etcd: false,
+                cluster: true,
+                node: OwnNode::Required,
             };
             let entry = Entry {
                 member,
@@ -2693,6 +2750,7 @@ mod tests {
                 before: None,
                 cordoned: false,
                 drained,
+                note: None,
             };
             (name.to_owned(), entry)
         };

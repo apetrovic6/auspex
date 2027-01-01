@@ -405,8 +405,17 @@ the quorum.) A group is one machine after another in name order. With a number a
 run beside each other and beside the machines with no rolling tag, **except** that every group
 with a machine that is drained or waited for in the cluster shares it: at most one machine of all
 those groups is out of service at a time (they have one kubeconfig, and one etcd). The plan says
-how many run at once. Within a group, what one machine of the run asks for is done for all of
-them: one drained, or with `etcd = true`, has every machine of the group drained or checked.
+how many run at once.
+
+**The checks are the group's, the drain is the machine's.** `kubernetes` and `etcd` come from every
+machine of the group, **in the run or not**: a machine that is left out (frozen, up to date,
+without the tag) never weakens the checks of the others, or the cluster's one-at-a-time rule. So
+the plan needs the kubeconfig even when only a left-out machine asks for the cluster. `drain` and
+`drain_timeout` are each machine's own, from its own tags. A machine that asks for nothing itself
+and is no node of the cluster (a load balancer sharing a rolling tag, say) does not get the group
+refused: the group still holds the cluster and the cluster's (and etcd's) health is checked before
+its turn, but no node of its own is checked or waited for, and the plan says so in a line naming
+it. A machine that asks for the cluster itself and is no node refuses the group.
 
 **Groups are the whole fleet's**, then cut down to the run: a machine that is left out (frozen, up
 to date, without the tag) still keeps apart the two it joins. The cluster check reads every node,
@@ -414,8 +423,10 @@ so a node outside the run that is `NotReady`, cordoned or silent still refuses o
 that uses the cluster.
 
 **A silent machine holds a built-in group back** (a group with `k8s-master` or `taghmata`). If any
-machine of it, anywhere in the fleet, did not answer its last probe, the plan refuses the group and
-names the machine: it may be down, and one more out could cost the quorum. If one does not answer
+machine of it, anywhere in the fleet, is not known to be up, the plan refuses the group and names
+the machine: it may be down, and one more out could cost the quorum. The plan says which it is: no
+answer to the last probe, still being probed (ask again), or no usable ssh target (the group stays
+refused until the machine has one). If one does not answer
 at its turn, the rest of its group is skipped; nothing was done to it, so the other machines go
 on. Other rolling tags refuse only the silent machine itself.
 
