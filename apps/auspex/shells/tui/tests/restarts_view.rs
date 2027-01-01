@@ -81,6 +81,7 @@ const fn screen(confirm: Option<ConfirmKind>) -> Screen {
         help_open: false,
         journal: None,
         unit_journal: false,
+        inputs: false,
         unit_asking_for: None,
         history: false,
         vars: false,

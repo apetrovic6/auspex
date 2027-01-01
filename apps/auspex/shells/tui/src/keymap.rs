@@ -180,7 +180,7 @@ impl Action {
             Self::Reboot => "reboot",
             Self::Rollback => "roll back",
             Self::Freeze => "freeze or unfreeze",
-            Self::Command => ":filter :group :journal",
+            Self::Command => ":group :journal :inputs",
             _ => self.description(),
         }
     }
@@ -200,7 +200,7 @@ impl Action {
             Self::SearchPrevious => "previous match",
             Self::Refresh => "scan again",
             Self::Help => "this help",
-            Self::Command => ":q :refresh :filter :group :journal",
+            Self::Command => ":q :filter :group :journal :inputs",
             Self::Detail => "machine detail (narrow)",
             Self::Log => "log tab: action output (Tab: notes)",
             Self::Diff => "update diff (q closes)",

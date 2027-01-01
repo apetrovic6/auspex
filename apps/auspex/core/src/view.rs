@@ -10,7 +10,7 @@ use auspex_domain::listing::ListRow;
 use auspex_domain::report::FleetReport;
 use auspex_domain::vars::VarsReport;
 
-use crate::effects::{ActionEnd, ActionKind, Generation};
+use crate::effects::{ActionEnd, ActionKind, Generation, InputsRead};
 
 /// The preview of what an update would restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +65,8 @@ pub struct ViewModel {
     pub search: Option<SearchView>,
     /// Whether the help overlay is open.
     pub help_open: bool,
+    /// The flake's inputs (`:inputs`), while it is open.
+    pub inputs: Option<InputsView>,
     /// The journal view (`J`), while it is open.
     pub journal: Option<JournalView>,
     /// One unit's journal across the fleet (`:journal`), while it is open.
@@ -290,6 +292,24 @@ pub struct InspectorView {
     pub notice: Option<String>,
     /// Nothing has been answered yet: the flake is still being loaded.
     pub loading: bool,
+}
+
+/// The inputs of the fleet's flake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsView {
+    /// What it shows.
+    pub state: InputsState,
+}
+
+/// What the inputs view shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputsState {
+    /// The lock file is being read.
+    Loading,
+    /// What it says, and when it was read.
+    Read(InputsRead),
+    /// Why there is nothing to show.
+    Failed(String),
 }
 
 /// The journal view: a failed unit of the selected machine.

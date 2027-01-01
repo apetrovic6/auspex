@@ -22,9 +22,9 @@ use std::time::Duration;
 use auspex_core::effects::{
     AccessRequest, AlertsAnswer, BehindRequest, CacheRequest, ClosureAnswer,
     DeployedClosureRequest, EvalRequest, FilesRequest, GenerationsAnswer, GenerationsRequest,
-    InventoryAnswer, JournalAnswer, JournalRequest, PendingClosureRequest, PreflightAnswer,
-    ProbeRequest, PrometheusAnswer, PrometheusRequest, ResolveRequest, TimelineAnswer,
-    UnitJournalAnswer, UnitJournalRequest, VarsAnswer, VarsRequest,
+    InputsAnswer, InputsRead, InventoryAnswer, JournalAnswer, JournalRequest,
+    PendingClosureRequest, PreflightAnswer, ProbeRequest, PrometheusAnswer, PrometheusRequest,
+    ResolveRequest, TimelineAnswer, UnitJournalAnswer, UnitJournalRequest, VarsAnswer, VarsRequest,
 };
 use auspex_core::{
     AlertmanagerConfig, Config, DiffConfig, FilesConfig, FreezeConfig, PrometheusConfig,
@@ -37,6 +37,7 @@ use auspex_domain::eval::{EvalFailure, EvalOutcome, EvalSuccess};
 use auspex_domain::files::FilesAnswer;
 use auspex_domain::fleet::parse_inventory;
 use auspex_domain::history::{Ended, Entry, Generations, Kind, SystemGeneration, Timeline};
+use auspex_domain::inputs::parse_lock;
 use auspex_domain::journal::{Journal, parse_journal};
 use auspex_domain::journals::{Entry as JournalEntry, Found};
 use auspex_domain::observe::{
@@ -63,6 +64,34 @@ pub const LOCAL_SYSTEM: &str = "x86_64-linux";
 
 /// The demo's flake, shown as the fleet's location.
 pub const FLAKE: &str = "demo:omnissiah";
+
+/// When the demo's inputs are read: 2026-11-02.
+const DEMO_NOW: i64 = 1_793_613_600;
+
+/// The demo fleet's `flake.lock`: an old input, a pinned one, one that follows another.
+const DEMO_LOCK: &str = r#"{"version": 7, "root": "root", "nodes": {
+  "root": {"inputs": {"nixpkgs": "nixpkgs", "clan-core": "clan-core",
+    "home-manager": "home-manager", "disko": "disko", "private": "private",
+    "nixpkgs-stable": ["clan-core", "nixpkgs"]}},
+  "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs",
+      "rev": "5f0c3b9a7e1d4c2b8a6f0e9d1c3b5a7f9e2d4c6b", "lastModified": 1791000000},
+    "original": {"type": "github", "owner": "NixOS", "repo": "nixpkgs",
+      "ref": "nixos-unstable"}},
+  "clan-core": {"inputs": {"nixpkgs": "nixpkgs_2", "data-mesher": "data-mesher"},
+    "locked": {"type": "git", "url": "https://git.clan.lol/clan/clan-core",
+      "rev": "dbae2101f0a3c4b5d6e7f8091a2b3c4d5e6f7081", "lastModified": 1790200000},
+    "original": {"type": "git", "url": "https://git.clan.lol/clan/clan-core"}},
+  "home-manager": {"locked": {"type": "github", "owner": "nix-community",
+      "repo": "home-manager", "rev": "9a4d1c7e2b5f8a0c3d6e9f1b4a7c0d3e6f9a2b5c",
+      "lastModified": 1793500000},
+    "original": {"type": "github", "owner": "nix-community", "repo": "home-manager"}},
+  "disko": {"locked": {"type": "github", "owner": "nix-community", "repo": "disko",
+      "rev": "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d", "lastModified": 1757000000},
+    "original": {"type": "github", "owner": "nix-community", "repo": "disko",
+      "rev": "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d"}},
+  "private": {"locked": {"type": "path", "path": "/etc/private"}},
+  "nixpkgs_2": {}, "data-mesher": {}
+}}"#;
 
 /// The demo machine marked public, so its update asks for its name to be typed.
 pub const PUBLIC_MACHINE: &str = "cypramundi";
@@ -850,6 +879,18 @@ impl Demo {
         );
         Ok(access_config(22, "9.9.9.9")
             .and_then(|old| Ok((old, access_config(port, server)?, tree))))
+    }
+
+    /// A lock file of the demo's own, read by the real parser at a fixed time.
+    pub(crate) async fn inputs(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<InputsAnswer, Cancelled> {
+        after(200, cancel).await?;
+        Ok(parse_lock(DEMO_LOCK.as_bytes()).map(|inputs| InputsRead {
+            inputs,
+            now: DEMO_NOW,
+        }))
     }
 
     /// Scripted entries for the machine with a failed unit (cerberus).

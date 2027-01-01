@@ -91,6 +91,9 @@ pub struct Input {
     pub runners_open: bool,
     /// Its first visible line, set and clamped as [`Self::diff_scroll`] is.
     pub runners_scroll: usize,
+    /// The first visible line of the inputs view (`:inputs`). Whether it is open is the core's
+    /// ([`Screen::inputs`]); the drawing clamps it, as it does the other scrolls.
+    pub inputs_scroll: usize,
     /// How many rows the journal view (`J`) is scrolled up from its newest line; 0 follows the
     /// end. Whether the view is open is the core's ([`Screen::journal`]). The drawing
     /// clamps it, as it does the other scrolls.
@@ -140,6 +143,8 @@ pub struct Screen {
     pub journal: Option<ReadFrom>,
     /// The core's `:journal` view is open.
     pub unit_journal: bool,
+    /// The core's inputs view is open.
+    pub inputs: bool,
     /// How long ago that view last asked, while some machine has not answered.
     pub unit_asking_for: Option<Duration>,
     /// The core's history view is open.
@@ -180,6 +185,7 @@ impl Screen {
             help_open: view.help_open,
             journal: view.journal.as_ref().map(crate::journal::read_from),
             unit_journal: view.unit_journal.is_some(),
+            inputs: view.inputs.is_some(),
             // Set by the one that knows when it asked ([`crate::ui::Ui::key`]).
             unit_asking_for: None,
             history: view.history.is_some(),
@@ -213,6 +219,8 @@ const fn core_view_closed(screen: Screen) -> Option<Event> {
         Some(Event::JournalClose)
     } else if screen.unit_journal {
         Some(Event::UnitJournalClose)
+    } else if screen.inputs {
+        Some(Event::InputsClose)
     } else if screen.history {
         Some(Event::HistoryClose)
     } else if screen.vars {
@@ -351,6 +359,7 @@ impl Input {
             || self.runners_open
             || screen.journal.is_some()
             || screen.unit_journal
+            || screen.inputs
             || screen.history
             || screen.vars
             || screen.preview)
@@ -427,20 +436,17 @@ impl Input {
         if screen.unit_journal {
             return self.unit_journal_action(action, n, half, screen);
         }
+        if screen.inputs {
+            return self.inputs_action(action, n, half);
+        }
         if screen.history {
             return self.history_action(action, n, half, screen, keymap);
         }
         if screen.vars {
             return self.vars_action(action, n, half);
         }
-        if self.diff_open {
-            return self.diff_action(action, n, half);
-        }
-        if self.runners_open {
-            return self.runners_action(action, n, half);
-        }
-        if self.log_open {
-            return self.log_action(action, n, half);
+        if let Some(events) = self.overlay_action(action, n, half) {
+            return events;
         }
         match action {
             Action::Act => vec![Event::ToggleAct],
@@ -522,6 +528,19 @@ impl Input {
         }
     }
 
+    /// What an action does in one of the shell's own overlays, when one is open.
+    fn overlay_action(&mut self, action: Action, n: usize, half: usize) -> Option<Vec<Event>> {
+        if self.diff_open {
+            Some(self.diff_action(action, n, half))
+        } else if self.runners_open {
+            Some(self.runners_action(action, n, half))
+        } else if self.log_open {
+            Some(self.log_action(action, n, half))
+        } else {
+            None
+        }
+    }
+
     /// `J`, `H`, `v` and `i`: views of one machine, opened from the list or from one another. The
     /// core closes the one that was open.
     fn open_view(&mut self, action: Action) -> Vec<Event> {
@@ -583,6 +602,30 @@ impl Input {
             | Action::Freeze => {}
         }
         Vec::new()
+    }
+
+    /// What an action does while the inputs view is open: scroll it, read again, or close it.
+    /// Nothing else reaches what it covers.
+    fn inputs_action(&mut self, action: Action, n: usize, half: usize) -> Vec<Event> {
+        let step = n.saturating_mul(half / 2).max(1);
+        match action {
+            Action::Quit => return vec![Event::InputsClose],
+            Action::Refresh => return self.open_inputs(),
+            Action::Down => self.inputs_scroll = self.inputs_scroll.saturating_add(n),
+            Action::Up => self.inputs_scroll = self.inputs_scroll.saturating_sub(n),
+            Action::HalfPageDown => self.inputs_scroll = self.inputs_scroll.saturating_add(step),
+            Action::HalfPageUp => self.inputs_scroll = self.inputs_scroll.saturating_sub(step),
+            Action::Top => self.inputs_scroll = 0,
+            Action::Bottom => self.inputs_scroll = usize::MAX,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// `:inputs`, and `r` in its view: read, and show it from the top.
+    fn open_inputs(&mut self) -> Vec<Event> {
+        self.inputs_scroll = 0;
+        vec![Event::Inputs]
     }
 
     /// What an action does while the journal view is open: scroll it, go to the next failed
@@ -1024,7 +1067,7 @@ impl Input {
         }
     }
 
-    /// `:q`, `:refresh`, `:filter`, `:group` and `:journal`; the plan's other commands are later
+    /// `:q`, `:refresh`, `:filter`, `:group`, `:journal` and `:inputs`; the plan's other commands are later
     /// steps.
     fn command(&mut self, command: &str, screen: Screen) -> Vec<Event> {
         let mut parts = command.split_whitespace();
@@ -1035,6 +1078,7 @@ impl Input {
             "" => Vec::new(),
             "q" | "quit" => vec![Event::Quit],
             "refresh" => self.refresh(screen),
+            "inputs" => self.open_inputs(),
             other => {
                 let mut words = words(other).into_iter();
                 match words.next().as_deref() {
@@ -1042,7 +1086,7 @@ impl Input {
                     Some("group") => vec![Event::Group(words.collect())],
                     _ => {
                         self.message = Some(format!(
-                            "unknown :{} (:q :refresh :filter :group :journal)",
+                            "unknown :{} (:q :refresh :filter :group :journal :inputs)",
                             sanitize_line(other)
                         ));
                         Vec::new()

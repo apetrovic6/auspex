@@ -1260,35 +1260,70 @@ fn git_dir_stamps(
     Ok(common_path)
 }
 
-/// `flake.lock` in `flake_dir`: `None` when absent; refused when it is a symlink, not a
-/// regular file, or larger than [`MAX_LOCK_BYTES`]. Its stamp goes to the guard `g` (it is
-/// usually tracked too, but need not be).
+/// Why `flake.lock` was not read.
+pub(crate) enum LockError {
+    /// The flake directory itself cannot be opened.
+    Dir(String),
+    /// What is wrong with the file: words to follow `flake.lock `.
+    File(String),
+    /// `stop()` said so.
+    Stopped,
+}
+
+/// The bytes of `flake.lock` in `flake_dir` and its stamp: `None` when absent; refused when it
+/// is a symlink, not a regular file, or larger than [`MAX_LOCK_BYTES`]. Shared with
+/// [`crate::inputs`], so that both refuse the same files.
+pub(crate) fn lock_file(
+    flake_dir: &Path,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<(Vec<u8>, Stamp)>, LockError> {
+    let root = open_root(flake_dir).map_err(|e| {
+        LockError::Dir(match e {
+            ReadError::Missing => "it does not exist".to_owned(),
+            ReadError::Io(e) => e.to_string(),
+            e => format!("{e:?}"),
+        })
+    })?;
+    let mut bytes = Vec::new();
+    match read_file(&root, b"flake.lock", MAX_LOCK_BYTES, stop, &mut |b| {
+        bytes.extend_from_slice(b);
+    }) {
+        Ok(read) => Ok(Some((bytes, read.stamp))),
+        Err(ReadError::Missing) => Ok(None),
+        Err(ReadError::NotAFile(what)) => {
+            Err(LockError::File(format!("is {what}; refusing to read it")))
+        }
+        Err(ReadError::TooBig) => Err(LockError::File(format!(
+            "is larger than {MAX_LOCK_BYTES} bytes"
+        ))),
+        Err(ReadError::Stopped) => Err(LockError::Stopped),
+        Err(ReadError::Io(e)) => Err(LockError::File(format!("cannot be read: {e}"))),
+    }
+}
+
+/// [`lock_file`] for the key. Its stamp goes to the guard `g` (it is usually tracked too, but
+/// need not be).
 fn read_lock(
     flake_dir: &Path,
     stop: &dyn Fn() -> bool,
     g: &mut Sha256,
 ) -> Result<Option<Vec<u8>>, Stop> {
-    let no = |why: &str| Stop::NoCache(format!("flake.lock {why}"));
-    let root = open_root(flake_dir)
-        .map_err(|e| Stop::NoCache(format!("cannot open the flake directory: {e:?}")))?;
-    let mut bytes = Vec::new();
-    match read_file(&root, b"flake.lock", MAX_LOCK_BYTES, stop, &mut |b| {
-        bytes.extend_from_slice(b);
-    }) {
-        Ok(read) => {
-            stamp(g, b'L', Some(read.stamp));
+    match lock_file(flake_dir, stop) {
+        Ok(Some((bytes, read))) => {
+            stamp(g, b'L', Some(read));
             Ok(Some(bytes))
         }
-        Err(ReadError::Missing) => {
+        Ok(None) => {
             // An untracked lock appearing is not read by nix; a tracked one is a tracked
             // path, guarded with the others.
             stamp(g, b'M', None);
             Ok(None)
         }
-        Err(ReadError::NotAFile(what)) => Err(no(&format!("is {what}; refusing to read it"))),
-        Err(ReadError::TooBig) => Err(no(&format!("is larger than {MAX_LOCK_BYTES} bytes"))),
-        Err(ReadError::Stopped) => Err(Stop::Stopped),
-        Err(ReadError::Io(e)) => Err(no(&format!("cannot be read: {e}"))),
+        Err(LockError::Dir(why)) => Err(Stop::NoCache(format!(
+            "cannot open the flake directory: {why}"
+        ))),
+        Err(LockError::File(why)) => Err(Stop::NoCache(format!("flake.lock {why}"))),
+        Err(LockError::Stopped) => Err(Stop::Stopped),
     }
 }
 
