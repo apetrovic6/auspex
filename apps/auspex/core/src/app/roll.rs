@@ -27,8 +27,8 @@
 //!   either are one group.
 //! - **The checks are the group's, the drain is the machine's.** `kubernetes` and `etcd` come
 //!   from every machine of the fleet's group, so leaving one out weakens nothing; `drain` comes
-//!   from a machine's own tags. A member that asks for nothing and is no node has no node of its
-//!   own checked or waited for.
+//!   from a machine's own tags. A member that asks for nothing, has no built-in tag and is no node
+//!   has no node of its own checked or waited for, unless the read at its turn finds one.
 //! - **A silent machine of a built-in group holds the group back.** One not known to be up (no
 //!   answer to the last probe, still being probed, no usable target), anywhere in the fleet,
 //!   refuses the group in the plan; one that does not answer at
@@ -652,6 +652,10 @@ fn group_line(group: &Group) -> String {
                 .to_owned(),
         );
     }
+    if group.uses_cluster() && !group.kubernetes() {
+        // Nothing else in the line says that the cluster is looked at.
+        how.push("the cluster is checked before each machine".to_owned());
+    }
     let drains: Vec<String> = group
         .members
         .iter()
@@ -659,9 +663,6 @@ fn group_line(group: &Group) -> String {
         .collect();
     if !drains.is_empty() {
         how.push(format!("drains and uncordons {}", drains.join(", ")));
-    } else if group.uses_cluster() && !group.kubernetes() {
-        // Only a machine that is not in this run asks for anything.
-        how.push("the cluster is checked before each machine".to_owned());
     }
     format!("rolling {} ({}): {order}", group.label(), how.join("; "))
 }
@@ -2354,12 +2355,16 @@ pub(super) fn kube_answered(
                     ));
                 }
                 let mut why = roll::cluster_unhealthy(nodes);
-                let nodeless = roll
-                    .entries
-                    .get(&name)
-                    .is_some_and(|e| e.member.node == OwnNode::Absent);
-                if !nodeless && !nodes.iter().any(|n| n.name == name) {
-                    why.push(format!("{name} is not a node of the cluster"));
+                let listed = nodes.iter().any(|n| n.name == name);
+                if let Some(e) = roll.entries.get_mut(&name) {
+                    match (e.member.node, listed) {
+                        // Its node is there after all: checked and waited for like the others.
+                        (OwnNode::Absent, true) => e.member.node = OwnNode::Shared,
+                        (OwnNode::Required | OwnNode::Shared, false) => {
+                            why.push(format!("{name} is not a node of the cluster"));
+                        }
+                        _ => {}
+                    }
                 }
                 if why.is_empty() {
                     if roll.entries.get(&name).is_some_and(|e| e.member.etcd) {

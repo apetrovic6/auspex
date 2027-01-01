@@ -3876,6 +3876,64 @@ fn a_machine_left_out_still_has_its_group_checked_and_holding_the_cluster() {
     }
 }
 
+/// A control plane that has dropped out of the cluster refuses its group, though the checks are on
+/// another tag than the built-in one. With no cluster rule nothing is asked of any cluster.
+#[test]
+fn a_machine_with_a_built_in_tag_has_to_be_a_node_of_its_groups_cluster() {
+    for builtin in ["k8s-master", "taghmata"] {
+        let (one, both) = ([builtin], [builtin, "cp"]);
+        let machines: [(&str, &[&str]); 3] = [("a1", &one), ("a2", &both), ("a3", &both)];
+        let names = ["a1", "a2", "a3"];
+        let mut config = config_with(etcd_rule(), 1);
+        config.access_check = false;
+        config.rolling.rules = [("cp".to_owned(), etcd_rule())].into();
+        let mut s = scanned(config.clone(), &fleet_of(&machines), &names);
+        s.send(Event::UpdateAll);
+        answer_plan(&mut s, &nodes_named(&["a2", "a3"]));
+        assert!(s.view().confirm.is_none(), "{builtin}: nothing to update");
+        assert!(
+            notice(&s).contains("a1 is not a node of the cluster"),
+            "{}",
+            notice(&s)
+        );
+
+        config.rolling.rules.clear();
+        let mut s = scanned(config, &fleet_of(&machines), &names);
+        s.send(Event::UpdateAll);
+        assert!(s.kubes.is_empty(), "{builtin}: no cluster rule, no cluster");
+        assert!(s.view().confirm.is_some(), "{builtin}");
+    }
+}
+
+#[test]
+fn a_node_that_is_back_at_its_machines_turn_is_waited_for() {
+    for rule in [k8s(), etcd_rule()] {
+        let mut s = bridge(rule, &["n1", "n2"]);
+        s.send(Event::ConfirmAnswer(true));
+        let nodes = nodes_named(&["lb", "n1", "n2"]);
+        full_turn(&mut s, "lb", &nodes, rule.etcd, true);
+        assert_eq!(state(&s, "lb"), RollState::Done);
+    }
+}
+
+#[test]
+fn a_drain_only_group_says_the_cluster_is_checked_though_a_member_drains() {
+    let drain_only = RollRule {
+        drain: true,
+        ..RollRule::default()
+    };
+    let s = bridge(drain_only, &["n1", "n2"]);
+    let lines = s.view().confirm.unwrap().lines;
+    assert!(
+        lines.contains(
+            &"rolling a+b (one at a time; the cluster is checked before each machine; drains and \
+              uncordons n1 (600s), n2 (600s)): lb → n1 → n2"
+                .to_owned()
+        ),
+        "{lines:?}"
+    );
+}
+
 /// A drain is enough to make a group the cluster's, also when only a machine that is left out
 /// asks for it.
 #[test]
@@ -4216,7 +4274,14 @@ fn random_fleets_keep_the_limit_the_groups_the_checks_and_the_stop() {
             |i: usize| groups[i].is_some_and(|g| any(g, &|r| r.kubernetes || r.etcd || r.drain));
         let waits = |i: usize| groups[i].is_some_and(|g| any(g, &|r| r.kubernetes || r.etcd));
         let etcd = |i: usize| groups[i].is_some_and(|g| any(g, &|r| r.etcd));
-        let asks = |i: usize| fleet.rules_of(i).any(|r| r.kubernetes || r.etcd || r.drain);
+        let builtin = |i: usize| {
+            fleet.tags[i]
+                .iter()
+                .any(|t| *t == "k8s-master" || *t == "taghmata")
+        };
+        let asks = |i: usize| {
+            fleet.rules_of(i).any(|r| r.kubernetes || r.etcd || r.drain) || (builtin(i) && holds(i))
+        };
         let host = |m: &str| HOSTS.iter().position(|h| *h == m).expect("a host");
 
         let mut config = config_with(k8s(), parallel);
@@ -4328,6 +4393,11 @@ fn random_fleets_keep_the_limit_the_groups_the_checks_and_the_stop() {
                 let a = &a.operation;
                 let i = host(&a.machine);
                 assert!(!fleet.frozen.contains(&HOSTS[i]), "run {run}: frozen");
+                assert!(
+                    !(builtin(i) && holds(i)) || fleet.nodes.contains(&HOSTS[i]),
+                    "run {run}: clan on {}, which has dropped out of the cluster",
+                    a.machine
+                );
                 assert!(
                     !holds(i) || read.contains(&i),
                     "run {run}: clan on {} with no node read",

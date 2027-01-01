@@ -99,7 +99,8 @@ pub struct Member {
 /// Whether auspex expects a node named like the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnNode {
-    /// One of its own rolling tags asks for the cluster, so it has to be a node of it.
+    /// One of its own rolling tags asks for the cluster, or it has one of the tags [`plan`] was
+    /// told to join and its group is one of the cluster's: it has to be a node of it.
     Required,
     /// It asks for nothing itself; its node is checked and waited for as its group's are.
     Shared,
@@ -277,6 +278,10 @@ fn group(
         let own = rolling_tags(c, rules);
         tags.extend(own.iter().map(|t| (*t).to_owned()));
         let applying = || own.iter().filter_map(|t| rules.get(*t));
+        // A machine with a joined tag is the cluster's own: one that has dropped out of it is not
+        // to be taken for a machine that never was in it.
+        let asks = applying().any(|r| r.kubernetes || r.etcd || r.drain)
+            || (cluster && c.tags.iter().any(|t| joined.contains(&t.as_str())));
         members.push(Member {
             name: c.name.to_owned(),
             kubernetes,
@@ -286,7 +291,7 @@ fn group(
                 .map(|r| r.drain_timeout_seconds)
                 .min(),
             cluster,
-            node: if applying().any(|r| r.kubernetes || r.etcd || r.drain) {
+            node: if asks {
                 OwnNode::Required
             } else {
                 OwnNode::Shared

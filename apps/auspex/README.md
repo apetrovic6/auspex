@@ -412,10 +412,14 @@ machine of the group, **in the run or not**: a machine that is left out (frozen,
 without the tag) never weakens the checks of the others, or the cluster's one-at-a-time rule. So
 the plan needs the kubeconfig even when only a left-out machine asks for the cluster. `drain` and
 `drain_timeout` are each machine's own, from its own tags. A machine that asks for nothing itself
-and is no node of the cluster (a load balancer sharing a rolling tag, say) does not get the group
+has neither built-in tag and is no node of the cluster (a load balancer sharing a rolling tag,
+say) does not get the group
 refused: the group still holds the cluster and the cluster's (and etcd's) health is checked before
 its turn, but no node of its own is checked or waited for, and the plan says so in a line naming
-it. A machine that asks for the cluster itself and is no node refuses the group.
+it; if its node is there when its turn comes, it is checked and waited for like the others. A
+machine that asks for the cluster itself and is no node refuses the group, and so does one with
+`k8s-master` or `taghmata` in a group that uses the cluster: a control plane that has dropped out
+of the cluster is not a load balancer.
 
 **Groups are the whole fleet's**, then cut down to the run: a machine that is left out (frozen, up
 to date, without the tag) still keeps apart the two it joins. The cluster check reads every node,
