@@ -175,3 +175,34 @@ async fn a_bare_update_explains_itself() {
     let notice = shell.view().notice.expect("the usage");
     assert!(notice.starts_with("usage: :update tag=<tag>"), "{notice}");
 }
+
+/// A run that was stopped says how many it skipped.
+#[tokio::test(start_paused = true)]
+async fn the_ended_status_counts_the_skipped_and_the_cancelled() {
+    use auspex_core::{RollMachineView, RollState, RollStatus, RollView};
+    let shell = settled_demo().await;
+    let mut ui = Ui::default();
+    let km = Keymap::defaults();
+    let mut view = shell.view();
+    let machine = |name: &str, state| RollMachineView {
+        name: name.to_owned(),
+        state,
+    };
+    view.roll = Some(RollView {
+        status: RollStatus::Ended,
+        what: "update tag=web".to_owned(),
+        machines: vec![
+            machine("a", RollState::Failed(String::new())),
+            machine("b", RollState::Skipped(String::new())),
+            machine("c", RollState::Skipped(String::new())),
+            machine("d", RollState::Cancelled),
+        ],
+        left_cordoned: Vec::new(),
+    });
+    let frame = render(&view, &mut ui, &km, &[], 140, 30);
+    let status = frame.lines().last().unwrap();
+    assert!(
+        status.contains("update tag=web: ended, 0 done, 1 failed, 2 skipped, 1 cancelled"),
+        "{status}"
+    );
+}

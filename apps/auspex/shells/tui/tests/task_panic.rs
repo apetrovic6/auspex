@@ -219,6 +219,9 @@ fn kubectl_with(drain: &str, uncordon: &str) -> String {
 #[derive(Default)]
 struct Opts {
     fault: Option<Fault>,
+    /// One machine at a time, so that luna's is the only `clan` that runs: otherwise a machine
+    /// with no drain can reach the fault first, which stops the run before luna's update.
+    alone: bool,
     /// The drain ends at once (it never ends, until it is killed, otherwise).
     quick_drain: bool,
     /// The drain ends after this many seconds (0: it does not).
@@ -287,7 +290,7 @@ fn world_with(t: &Tools, opts: &Opts) -> World {
         },
     )]
     .into();
-    config.rolling.parallel = 2;
+    config.rolling.parallel = if opts.alone { 1 } else { 2 };
     config.rolling.ready_timeout_seconds = 20;
     shell.set_loop_thread(std::thread::current().id());
     shell.send(Event::Start(config));
@@ -853,6 +856,7 @@ async fn a_panic_after_clan_started_leaves_the_node_cordoned_and_named() {
         &t,
         &Opts {
             fault: Some(Fault::AfterClanStarted),
+            alone: true,
             quick_drain: true,
             ..Opts::default()
         },

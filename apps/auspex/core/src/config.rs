@@ -191,8 +191,8 @@ impl Default for SavedFreezes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollingConfig {
     /// The rolling tags and what each one asks for. Machines that share any of these tags never
-    /// update at the same time ([`auspex_domain::roll::plan`]). [`ALWAYS_ROLLING`] is one whether
-    /// or not it is here.
+    /// update at the same time ([`auspex_domain::roll::plan`]). [`ALWAYS_ROLLING`] are whether
+    /// or not they are here.
     pub rules: auspex_domain::roll::RollRules,
     /// The most machines in their turn at once in a whole run, rolling groups included
     /// (`update.parallel`). At least 1.
@@ -216,9 +216,12 @@ pub const DEFAULT_PARALLEL: usize = 1;
 /// local build and a copy.
 pub const MAX_PARALLEL: usize = 16;
 
-/// A rolling tag even when the configuration says nothing: two control-plane machines never
-/// update together. `[rolling.k8s-master]` gives it other settings.
-pub const ALWAYS_ROLLING: &str = "k8s-master";
+/// Rolling tags even when the configuration says nothing.
+///
+/// Machines with any of them never update together. `k8s-master` is a control plane, `taghmata`
+/// the fleet's cluster (all of it etcd members). `[rolling.<tag>]` gives a tag its settings and
+/// cannot turn the rule off.
+pub const ALWAYS_ROLLING: [&str; 2] = ["k8s-master", "taghmata"];
 
 /// `update.poll_interval` when the config says nothing: 5 seconds.
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 5;

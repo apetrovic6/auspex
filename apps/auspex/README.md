@@ -336,7 +336,7 @@ in one of:
 nodes) and at the fleet repository (one `git status`), and the question carries what it found:
 
 ```
-update 4 machines:
+update 6 machines:
 cluster: context rke2 (https://10.0.0.1:6443); every kubectl call is pinned to it
 fleet repository: HEAD 1a2b3c4d5e6f
 rolling taghmata (one at a time; each node must be Ready before the next): luna → mars → sol → terra
@@ -344,7 +344,7 @@ no rolling tag: alfrost, cerberus
 at most 1 machine updating at once over the whole run (parallel = 1)
 skipped genetor: frozen
 warning: the fleet repository has uncommitted changes to 2 tracked files: the update deploys them, …
-each machine is checked at its turn: a refusal skips it, the first failure stops the whole run, and a fleet repository that is not as it was at the y (a new warning, another commit, other uncommitted changes) refuses it
+each machine is checked at its turn: a refusal skips it, the first failure stops the whole run (only an update already begun finishes), and a fleet repository that is not as it was at the y (a new warning, another commit, other uncommitted changes) refuses it
 update 6 machines as listed above? y/N
 ```
 
@@ -370,10 +370,13 @@ machine is healthy (and uncordoned), so nobody starts before that. **It changed:
 count only the machines with no rolling tag, with groups running beside them, and it defaulted
 to 2. A configured value is still accepted and now means the whole run.
 
-**Rolling is configuration**, with one default built in: two `k8s-master` machines never update
-together, whatever the number and with no `[rolling]` at all. `[rolling.k8s-master]` gives that
-rule other settings (`kubernetes`, `drain`, `etcd`; by default none) and cannot turn it off. Name
-the other tags whose machines must never update together:
+**Rolling is configuration**, with two tags built in: `k8s-master` and `taghmata`. Machines with
+either of them are **one group**, so no two of them ever update together, whatever the number and
+with no `[rolling]` at all. `[rolling.<tag>]` gives such a tag settings (`kubernetes`, `drain`,
+`etcd`; by default none) and cannot turn the rule off. **The built-in rule checks nothing in the
+cluster**: for the node and etcd checks, `taghmata` still needs `[rolling.taghmata]` with
+`kubernetes = true` and `etcd = true`. Name the other tags whose machines must never update
+together:
 
 ```toml
 [rolling.taghmata]     # machines with this tag update one at a time
@@ -402,10 +405,19 @@ the quorum.) A group is one machine after another in name order. With a number a
 run beside each other and beside the machines with no rolling tag, **except** that every group
 with a machine that is drained or waited for in the cluster shares it: at most one machine of all
 those groups is out of service at a time (they have one kubeconfig, and one etcd). The plan says
-how many run at once. The rules look at the machines of the run; the cluster check reads every
-node, so a node outside the run that is `NotReady`, cordoned or silent still refuses or stops a
-group that uses the cluster. A group that does not use the cluster (`k8s-master` by default) sees
-nothing of machines outside the run.
+how many run at once. Within a group, what one machine of the run asks for is done for all of
+them: one drained, or with `etcd = true`, has every machine of the group drained or checked.
+
+**Groups are the whole fleet's**, then cut down to the run: a machine that is left out (frozen, up
+to date, without the tag) still keeps apart the two it joins. The cluster check reads every node,
+so a node outside the run that is `NotReady`, cordoned or silent still refuses or stops a group
+that uses the cluster.
+
+**A silent machine holds a built-in group back** (a group with `k8s-master` or `taghmata`). If any
+machine of it, anywhere in the fleet, did not answer its last probe, the plan refuses the group and
+names the machine: it may be down, and one more out could cost the quorum. If one does not answer
+at its turn, the rest of its group is skipped; nothing was done to it, so the other machines go
+on. Other rolling tags refuse only the silent machine itself.
 
 ### Updating one tag: `:update tag=<tag>… [parallel=<1..16>]`
 
@@ -414,7 +426,8 @@ reads them; an unknown tag gets `:filter`'s answer). `parallel=` is the number f
 and `:update parallel=3` with no tag is `U` with that number. A bare `:update` explains itself and
 does nothing; unknown or repeated words are refused. The question names the tags, the number at
 once, every machine, what is skipped, and in one line how many other machines have an update
-pending. `:filter` does not change what is updated. Freezes, `public`, the tree checks, the fleet
+pending. `:filter` does not change what is updated. A `y` given after the fleet was read again
+(a refresh, a config change) is refused: ask again. Freezes, `public`, the tree checks, the fleet
 lock and quit are `U`'s.
 
 **Each machine is checked at its turn, as `u` checks it** (the fleet tree as it is then, the
@@ -428,10 +441,15 @@ before `clan` starts), and then:
 | the fleet repository stands on another commit than the plan showed (a `git pull`, or a commit then pushed: no warning changes), or its uncommitted changes are not the ones it showed (the same files saved again), or the changes cannot be fingerprinted now though they could be at the plan | **refused**, with a sentence naming both commits, saying the uncommitted changes changed, or saying they could not be checked; the roll goes on (and the next machine is held to the same plan, so is refused the same way) |
 | the checks warn about the machine itself (unknown closure size or free disk) | written into the machine's part of the Log tab; it goes on |
 | it is marked `public` (its name has to be typed) | left out of the plan: update it with `u` |
-| it does not answer a probe at its turn | refused: its health afterwards could not be told from before |
+| it does not answer a probe at its turn | refused: its health afterwards could not be told from before. In a built-in group the rest of the group is skipped too |
 | the cluster is not healthy when its turn comes (see below) | **the whole run stops** |
 | `etcd = true` and a member's etcd is not ready, or cannot be read, when its turn comes (see below) | **the whole run stops** |
-| `clan` fails, a drain or an uncordon fails, or it does not become healthy | **the whole run stops**: machines already in their turn finish it, those not started are skipped with the reason and the name of the machine that failed |
+| `clan` fails, a drain or an uncordon fails, or it does not become healthy | **the whole run stops**: nothing more starts (see below) |
+
+**After a failure nothing starts.** A machine whose update has begun (`clan` is running, or it is
+being waited for or uncordoned) finishes. One that is still being checked is skipped; one being
+drained has its drain cancelled, is uncordoned and is not updated (an uncordon that fails is named,
+`LEFT CORDONED`). Those not started are skipped. Each says `not started: <machine> failed (…)`.
 
 **Kubernetes** (`kubernetes = true`, or `drain` set). auspex talks to the API with your `kubectl`
 (on `PATH`; a supervised child like every program it runs) and a kubeconfig on this machine, not a

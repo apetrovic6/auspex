@@ -16,8 +16,9 @@
 │  known                               │
 │each machine is checked at its turn:  │
 │  a refusal skips it, the first       │
-│  failure stops the whole run, and a  │
-│  fleet repository that is not as it  │
+│  failure stops the whole run (only an│
+│  update already begun finishes), and │
+│  a fleet repository that is not as it│
 │  was at the y (a new warning, another│
 │  commit, other uncommitted changes)  │
 │  refuses it                          │
@@ -27,7 +28,6 @@
 │                                      │
 │y confirms; any other key cancels     │
 └──────────────────────────────────────┘
-│                                      │
 │                                      │
 └──────────────────────────────────────┘
 log: eval results stored in the cache: …

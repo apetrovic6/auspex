@@ -301,7 +301,7 @@ fn the_plan_is_one_question_listing_the_order_the_parallelism_and_what_is_skippe
             "skipped alfrost: marked public: its name has to be typed, so update it with u",
             "skipped cerberus: frozen",
             "each machine is checked at its turn: a refusal skips it, the first failure stops \
-             the whole run, and a fleet repository that is not as it was at the y (a new warning, another commit, other uncommitted changes) refuses it",
+             the whole run (only an update already begun finishes), and a fleet repository that is not as it was at the y (a new warning, another commit, other uncommitted changes) refuses it",
         ]
     );
     assert_eq!(q.question, "update 4 machines as listed above? y/N");
@@ -644,10 +644,10 @@ fn a_failed_drain_stops_the_run_uncordons_and_never_updates_the_machine() {
         !preflights(&s).contains("mars"),
         "the rest of the group never starts"
     );
-    // The free machine already in its turn goes on; the other never starts.
-    assert_eq!(preflights(&s), ["alfrost".to_owned()].into());
+    // The free machine still in its checks is not updated either.
+    assert!(matches!(state(&s, "alfrost"), RollState::Skipped(_)));
     assert!(matches!(state(&s, "cerberus"), RollState::Skipped(_)));
-    assert_eq!(s.view().roll.unwrap().status, RollStatus::Running);
+    assert_eq!(s.view().roll.unwrap().status, RollStatus::Ended);
 }
 
 #[test]
@@ -725,7 +725,10 @@ fn a_drained_node_stays_cordoned_after_a_failed_update_and_after_a_failed_wait_a
         );
         assert_eq!(result, EndResult::Failed);
         // Everything else of the roll ends, and the notice at the end names the node.
-        finish_machine(&mut s, "alfrost");
+        assert!(
+            matches!(state(&s, "alfrost"), RollState::Skipped(_)),
+            "{failing}"
+        );
         assert!(notice(&s).contains("LEFT CORDONED: luna"), "{}", notice(&s));
     }
 }
@@ -740,6 +743,8 @@ fn a_drained_node_stays_cordoned_after_a_failed_update_and_after_a_failed_wait_a
 fn a_failure_stops_the_whole_run_and_those_in_their_turn_finish() {
     let mut s = settled(config_with(k8s(), 2));
     start(&mut s, healthy_cluster());
+    pass_checks(&mut s, "alfrost");
+    let mut other = take_action(&mut s, "alfrost");
     pass_checks(&mut s, "luna");
     let mut a = take_action(&mut s, "luna");
     s.resolve(&mut a, ended(ActionResult::Failed));
@@ -760,12 +765,14 @@ fn a_failure_stops_the_whole_run_and_those_in_their_turn_finish() {
             other => panic!("{m}: {other:?}"),
         }
     }
-    assert_eq!(preflights(&s), ["alfrost".to_owned()].into());
+    assert!(s.preflights.is_empty());
     assert!(s.awaits.is_empty());
     // The failed machine is refreshed, as for `u`.
     assert!(s.probes.iter().any(|p| p.operation.machine == "luna"));
-    // The one in its turn finishes.
-    finish_machine(&mut s, "alfrost");
+    // The one whose update had begun finishes.
+    s.resolve(&mut other, ended(ActionResult::Succeeded));
+    let mut w = take_await(&mut s, "alfrost");
+    s.resolve(&mut w, Ok(()));
     assert!(s.preflights.is_empty() && s.actions.is_empty());
     assert_eq!(s.view().roll.unwrap().status, RollStatus::Ended);
     assert_eq!(
@@ -1748,7 +1755,7 @@ fn groups_that_use_the_cluster_share_it_and_the_plan_says_what_runs_at_once() {
       "sol":     {"tags": ["b"], "deploy": {"targetHost": "root@192.168.1.13"}},
       "terra":   {"tags": ["b"], "deploy": {"targetHost": "root@192.168.1.14"}}
     }"#;
-    let mut config = config_with(k8s(), 2);
+    let mut config = config_with(k8s(), 3);
     config.rolling.rules = [("a".to_owned(), k8s()), ("b".to_owned(), k8s())].into();
     let mut s = Shell::new();
     s.start_with(config, fleet);
@@ -1768,7 +1775,7 @@ fn groups_that_use_the_cluster_share_it_and_the_plan_says_what_runs_at_once() {
     let lines = s.view().confirm.unwrap().lines;
     assert!(
         lines.contains(
-            &"at most 2 machines updating at once over the whole run (parallel = 2), never two of \
+            &"at most 2 machines updating at once over the whole run (parallel = 3), never two of \
               one rolling group or of the cluster's groups"
                 .to_owned()
         ),
@@ -2275,18 +2282,22 @@ fn told(s: &Shell) -> Vec<Message> {
 fn a_whole_roll_is_told_once_with_its_counts() {
     let mut s = settled(config_with(k8s(), 2));
     start(&mut s, healthy_cluster());
+    pass_checks(&mut s, "alfrost");
+    let mut other = take_action(&mut s, "alfrost");
     pass_checks(&mut s, "luna");
     let mut a = take_action(&mut s, "luna");
     s.resolve(&mut a, ended(ActionResult::TimedOut));
     assert!(told(&s).is_empty(), "nothing per machine");
-    finish_machine(&mut s, "alfrost");
+    s.resolve(&mut other, ended(ActionResult::Succeeded));
+    let mut w = take_await(&mut s, "alfrost");
+    s.resolve(&mut w, Ok(()));
     let counts = Counts {
         done: 1,
         failed: 1,
         skipped: 4,
         ..Counts::default()
     };
-    assert_eq!(told(&s), [Message::Rollout(counts)]);
+    assert_eq!(told(&s), [Message::Rollout(counts, Vec::new())]);
     assert!(s.notifications[0].since.is_some(), "timed from its start");
 }
 
@@ -2409,7 +2420,6 @@ fn a_skipped_machine_that_goes_down_during_a_roll_is_reported_lost_at_the_next_r
     let mut a = take_action(&mut s, "luna");
     s.resolve(&mut a, ended(ActionResult::Failed));
     assert!(matches!(state(&s, "mars"), RollState::Skipped(_)));
-    finish_machine(&mut s, "alfrost");
     assert_eq!(s.view().roll.expect("a roll").status, RollStatus::Ended);
     s.notifications.clear();
 
@@ -2798,7 +2808,9 @@ fn whatever_step_fails_the_run_stops_and_the_others_in_their_turn_finish() {
         for m in ["mars", "terra", "cerberus"] {
             match state(&s, m) {
                 RollState::Skipped(why) => assert!(
-                    why.starts_with("not started: luna failed ("),
+                    why.starts_with("not started: luna failed (")
+                        || (matches!(step, Break::Cancelled)
+                            && why == "not started: the update of luna was cancelled"),
                     "{step:?}: {why}"
                 ),
                 other => panic!("{step:?} {m}: {other:?}"),
@@ -2984,7 +2996,7 @@ fn update_of_one_tag_asks_about_its_machines_and_says_what_is_left_out() {
             "skipped sol: frozen",
             "not in this run: 4 machines with an update pending, not tagged web",
             "each machine is checked at its turn: a refusal skips it, the first failure stops \
-             the whole run, and a fleet repository that is not as it was at the y (a new warning, \
+             the whole run (only an update already begun finishes), and a fleet repository that is not as it was at the y (a new warning, \
              another commit, other uncommitted changes) refuses it",
         ]
     );
@@ -3063,4 +3075,799 @@ fn a_node_outside_the_run_that_is_out_of_service_is_still_seen() {
         other => panic!("{other:?}"),
     }
     assert!(s.actions.is_empty() && s.preflights.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// After the review: nothing starts after a failure, the built-in tags, the fleet's groups
+// ---------------------------------------------------------------------------------------
+
+/// Where the other machine is when something goes wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Checks,
+    Baseline,
+    Nodes,
+    Etcd,
+    Drain,
+    Update,
+    Wait,
+    Uncordon,
+}
+
+const STEPS: [At; 8] = [
+    At::Checks,
+    At::Baseline,
+    At::Nodes,
+    At::Etcd,
+    At::Drain,
+    At::Update,
+    At::Wait,
+    At::Uncordon,
+];
+
+/// Two at once: luna (group `a`, no cluster) is updating, and sol (group `b`, drain and etcd) is
+/// at `step`.
+fn sol_at(step: At) -> Shell {
+    let mut config = two_config(RollRule::default(), 2);
+    config.rolling.rules = [
+        ("a".to_owned(), RollRule::default()),
+        (
+            "b".to_owned(),
+            RollRule {
+                drain: true,
+                ..etcd_rule()
+            },
+        ),
+    ]
+    .into();
+    let mut s = scanned(config, TWO, &ALL);
+    plan_with_etcd(&mut s, etcd_cluster(), Ok(KubeReply::EtcdPods(all_ready())));
+    s.send(Event::ConfirmAnswer(true));
+    assert_eq!(in_turn(&s), ["luna", "sol"]);
+    pass_checks_without_read(&mut s, "luna");
+    if step == At::Checks {
+        return s;
+    }
+    let mut p = take_preflight(&mut s, "sol");
+    s.resolve(&mut p, clean_preflight());
+    if step == At::Baseline {
+        return s;
+    }
+    s.probe("sol", observed(&old("sol"), ""));
+    if step == At::Nodes {
+        return s;
+    }
+    let mut read = take_kube(&mut s);
+    s.resolve(&mut read, Ok(KubeReply::Nodes(etcd_cluster())));
+    if step == At::Etcd {
+        return s;
+    }
+    let mut pods = take_kube(&mut s);
+    s.resolve(&mut pods, Ok(KubeReply::EtcdPods(all_ready())));
+    if step == At::Drain {
+        return s;
+    }
+    let mut drain = take_kube(&mut s);
+    s.resolve(&mut drain, Ok(KubeReply::Done));
+    if step == At::Update {
+        return s;
+    }
+    let mut a = take_action(&mut s, "sol");
+    s.resolve(&mut a, ended(ActionResult::Succeeded));
+    if step == At::Wait {
+        return s;
+    }
+    let mut w = take_await(&mut s, "sol");
+    s.resolve(&mut w, Ok(()));
+    s
+}
+
+fn fail_update_of(s: &mut Shell, machine: &str) {
+    let mut a = take_action(s, machine);
+    s.resolve(&mut a, ended(ActionResult::Failed));
+}
+
+fn drains_asked(s: &Shell) -> usize {
+    s.kubes
+        .iter()
+        .filter(|k| matches!(k.operation.op, KubeOp::Drain { .. }))
+        .count()
+}
+
+/// Answers the uncordon of `sol` that is outstanding.
+fn uncordon_sol(s: &mut Shell, answer: Result<KubeReply, String>) {
+    let i = s
+        .kubes
+        .iter()
+        .position(|k| {
+            k.operation.op
+                == KubeOp::Uncordon {
+                    node: "sol".to_owned(),
+                }
+        })
+        .expect("sol is given back");
+    let mut k = s.kubes.remove(i);
+    s.resolve(&mut k, answer);
+}
+
+/// The drain of sol was asked to stop; it answers, and the node is given back.
+fn end_cancelled_drain(s: &mut Shell, answer: KubeReply, uncordon: Result<KubeReply, String>) {
+    let mut drain = take_kube(s);
+    assert!(s.cancels.contains(&drain.operation.id), "cancelled");
+    s.resolve(&mut drain, Ok(answer));
+    assert!(
+        s.actions.iter().all(|a| a.operation.machine != "sol"),
+        "no clan after the drain"
+    );
+    uncordon_sol(s, uncordon);
+}
+
+#[test]
+fn a_failure_while_the_other_machine_is_at_each_step() {
+    for step in STEPS {
+        let mut s = sol_at(step);
+        let drains = drains_asked(&s);
+        let outstanding: Vec<_> = s
+            .kubes
+            .iter()
+            .map(|k| k.operation.id)
+            .chain(s.preflights.iter().map(|p| p.operation.id))
+            .collect();
+        fail_update_of(&mut s, "luna");
+        assert_eq!(drains_asked(&s), drains, "{step:?}: no new drain");
+        match step {
+            At::Checks | At::Baseline | At::Nodes | At::Etcd => {
+                assert!(
+                    matches!(state(&s, "sol"), RollState::Skipped(ref w)
+                        if w.starts_with("not started: luna failed (")),
+                    "{step:?}: {:?}",
+                    state(&s, "sol")
+                );
+                assert!(
+                    outstanding.iter().all(|id| s.cancels.contains(id)),
+                    "{step:?}"
+                );
+            }
+            At::Drain => end_cancelled_drain(&mut s, KubeReply::Done, Ok(KubeReply::Done)),
+            At::Update => {
+                let mut a = take_action(&mut s, "sol");
+                s.resolve(&mut a, ended(ActionResult::Succeeded));
+                let mut w = take_await(&mut s, "sol");
+                s.resolve(&mut w, Ok(()));
+                uncordon_sol(&mut s, Ok(KubeReply::Done));
+            }
+            At::Wait => {
+                let mut w = take_await(&mut s, "sol");
+                s.resolve(&mut w, Ok(()));
+                uncordon_sol(&mut s, Ok(KubeReply::Done));
+            }
+            At::Uncordon => uncordon_sol(&mut s, Ok(KubeReply::Done)),
+        }
+        let sol = state(&s, "sol");
+        match step {
+            At::Update | At::Wait | At::Uncordon => assert_eq!(sol, RollState::Done, "{step:?}"),
+            _ => assert!(matches!(sol, RollState::Skipped(_)), "{step:?}: {sol:?}"),
+        }
+        s.drop_cancelled();
+        assert!(s.actions.is_empty() && s.preflights.is_empty(), "{step:?}");
+        assert_eq!(s.view().roll.unwrap().status, RollStatus::Ended, "{step:?}");
+        assert!(s.view().roll.unwrap().left_cordoned.is_empty(), "{step:?}");
+    }
+}
+
+#[test]
+fn a_quit_while_the_other_machine_is_at_each_step() {
+    for step in STEPS {
+        let mut s = sol_at(step);
+        s.send(Event::Terminate);
+        match step {
+            At::Checks | At::Baseline | At::Nodes | At::Etcd => {
+                assert_eq!(state(&s, "sol"), RollState::Cancelled, "{step:?}");
+            }
+            At::Drain => end_cancelled_drain(&mut s, KubeReply::Cancelled, Ok(KubeReply::Done)),
+            At::Update => {
+                let mut a = take_action(&mut s, "sol");
+                s.resolve(&mut a, ended(ActionResult::Cancelled));
+                assert_eq!(s.view().roll.unwrap().left_cordoned, ["sol"]);
+            }
+            At::Wait => assert_eq!(s.view().roll.unwrap().left_cordoned, ["sol"]),
+            At::Uncordon => {
+                uncordon_sol(&mut s, Ok(KubeReply::Done));
+                assert_eq!(state(&s, "sol"), RollState::Done);
+            }
+        }
+        let mut a = take_action(&mut s, "luna");
+        s.resolve(&mut a, ended(ActionResult::Cancelled));
+        assert!(s.view().quit, "{step:?}");
+        s.drop_cancelled();
+        assert!(s.actions.is_empty() && s.preflights.is_empty(), "{step:?}");
+    }
+}
+
+#[test]
+fn a_drain_cancelled_by_a_failure_and_not_given_back_is_still_named() {
+    let mut s = sol_at(At::Drain);
+    fail_update_of(&mut s, "luna");
+    end_cancelled_drain(&mut s, KubeReply::Cancelled, Err("no".to_owned()));
+    assert_eq!(s.view().roll.unwrap().left_cordoned, ["sol"]);
+    assert!(notice(&s).contains("LEFT CORDONED: sol"), "{}", notice(&s));
+}
+
+/// A quit after the failure keeps the failure's reason for the machine whose drain is stopping.
+#[test]
+fn a_quit_after_a_failure_keeps_the_reason_of_the_drain_that_is_stopping() {
+    let mut s = sol_at(At::Drain);
+    fail_update_of(&mut s, "luna");
+    s.send(Event::Terminate);
+    let mut drain = take_kube(&mut s);
+    s.resolve(&mut drain, Ok(KubeReply::Cancelled));
+    uncordon_sol(&mut s, Ok(KubeReply::Done));
+    assert!(matches!(state(&s, "sol"), RollState::Skipped(_)));
+}
+
+/// A cancel nobody asked for stops the run and is not called a failure; a skipped machine's line
+/// does not repeat the command that gives a node back.
+#[test]
+fn a_cancelled_update_is_called_cancelled_and_a_skip_is_short() {
+    let mut s = sol_at(At::Update);
+    let mut a = take_action(&mut s, "sol");
+    s.resolve(&mut a, ended(ActionResult::Cancelled));
+    let lines = log_lines(&s);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "sol was cancelled: nothing more of this run is started"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        state(&s, "mars"),
+        RollState::Skipped("not started: the update of sol was cancelled".to_owned())
+    );
+    let mut s = fail_luna(Break::Wait);
+    match state(&s, "mars") {
+        RollState::Skipped(why) => assert!(!why.contains("uncordon"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let mut a = take_action(&mut s, "sol");
+    s.resolve(&mut a, ended(ActionResult::Succeeded));
+}
+
+/// Machines of a fleet given as `(name, tags)`.
+fn fleet_of(machines: &[(&str, &[&str])]) -> String {
+    let entries: Vec<String> = machines
+        .iter()
+        .enumerate()
+        .map(|(i, (name, tags))| {
+            let tags: Vec<String> = tags.iter().map(|t| format!("\"{t}\"")).collect();
+            format!(
+                r#""{name}": {{"tags": [{}], "deploy": {{"targetHost": "root@10.1.0.{i}"}}}}"#,
+                tags.join(",")
+            )
+        })
+        .collect();
+    format!("{{{}}}", entries.join(","))
+}
+
+fn bare(machines: &[(&str, &[&str])], parallel: usize) -> Shell {
+    let mut config = config_with(RollRule::default(), parallel);
+    config.rolling.rules.clear();
+    config.access_check = false;
+    let names: Vec<&str> = machines.iter().map(|(n, _)| *n).collect();
+    scanned(config, &fleet_of(machines), &names)
+}
+
+#[test]
+fn the_built_in_tags_are_one_group_with_no_configuration() {
+    for tags in [
+        ["k8s-master", "k8s-master"],
+        ["taghmata", "taghmata"],
+        ["k8s-master", "taghmata"],
+        ["taghmata", "k8s-master"],
+    ] {
+        let machines: [(&str, &[&str]); 3] = [("m1", &tags[..1]), ("m2", &tags[1..]), ("z", &[])];
+        let mut s = bare(&machines, 16);
+        start(&mut s, Vec::new());
+        assert_eq!(in_turn(&s), ["m1", "z"], "{tags:?}");
+        finish_machine(&mut s, "m1");
+        assert_eq!(in_turn(&s), ["m2", "z"], "{tags:?}");
+    }
+}
+
+const CHAIN: [(&str, &[&str]); 3] = [
+    ("m1", &["x", "web"]),
+    ("m2", &["x", "y"]),
+    ("m3", &["y", "web"]),
+];
+
+/// Two machines joined through a third that is not in the run stay apart.
+#[test]
+fn a_machine_left_out_of_the_run_still_keeps_apart_the_two_it_joins() {
+    for frozen in [false, true] {
+        let mut config = config_with(RollRule::default(), 16);
+        config.rolling.rules = [
+            ("x".to_owned(), RollRule::default()),
+            ("y".to_owned(), RollRule::default()),
+        ]
+        .into();
+        if frozen {
+            config.freeze.declared = ["m2".to_owned()].into();
+        }
+        let mut s = scanned(config, &fleet_of(&CHAIN), &["m1", "m2", "m3"]);
+        if frozen {
+            s.send(Event::UpdateAll);
+        } else {
+            command(&mut s, "tag=web");
+        }
+        let lines = s.view().confirm.unwrap().lines;
+        assert!(
+            lines.contains(&"rolling x+y (one at a time): m1 → m3".to_owned()),
+            "{lines:?}"
+        );
+        s.send(Event::ConfirmAnswer(true));
+        assert_eq!(in_turn(&s), ["m1"]);
+    }
+}
+
+const QUORUM: [(&str, &[&str]); 4] = [
+    ("m1", &["taghmata"]),
+    ("m2", &["k8s-master"]),
+    ("m3", &["taghmata"]),
+    ("z", &[]),
+];
+
+/// [`QUORUM`], where `down` did not answer the scan, with `frozen` frozen.
+fn quorum(down: &str, frozen: &[&str]) -> Shell {
+    let mut config = config_with(RollRule::default(), 1);
+    config.rolling.rules.clear();
+    config.access_check = false;
+    config.freeze.declared = frozen.iter().map(|m| (*m).to_owned()).collect();
+    let mut s = Shell::new();
+    s.start_with(config, &fleet_of(&QUORUM));
+    let mut eval = s.take_eval();
+    for (m, _) in QUORUM {
+        s.eval_item(&mut eval, m, evaluated(m, &new(m)));
+    }
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    for (m, _) in QUORUM {
+        if m == down {
+            s.probe(m, unreachable("no route to host"));
+        } else {
+            s.probe(m, observed(&old(m), ""));
+        }
+    }
+    s.send(Event::ToggleAct);
+    s.send(Event::ConfirmAnswer(true));
+    s
+}
+
+#[test]
+fn a_silent_machine_of_a_built_in_group_refuses_the_group_in_the_plan() {
+    // In the run or not: m1 frozen and down holds the others back as much.
+    for frozen in [&[][..], &["m1"][..]] {
+        let mut s = quorum("m1", frozen);
+        s.send(Event::UpdateAll);
+        let lines = s.view().confirm.unwrap().lines;
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("skipped m2: not rolled with")
+                    && l.ends_with("no answer to the last probe from m1")),
+            "{lines:?}"
+        );
+        s.send(Event::ConfirmAnswer(true));
+        let (began, _) = drive(&mut s);
+        assert_eq!(began, ["z"]);
+    }
+}
+
+#[test]
+fn a_machine_of_a_built_in_group_silent_at_its_turn_skips_the_rest_of_the_group() {
+    let mut s = quorum("", &[]);
+    start(&mut s, Vec::new());
+    let mut p = take_preflight(&mut s, "m1");
+    s.resolve(&mut p, clean_preflight());
+    s.probe("m1", unreachable("gone"));
+    assert!(matches!(state(&s, "m1"), RollState::Refused(_)));
+    for m in ["m2", "m3"] {
+        assert_eq!(
+            state(&s, m),
+            RollState::Skipped("not started: m1 of its group does not answer".to_owned())
+        );
+    }
+    assert_eq!(in_turn(&s), ["z"], "nothing was done: the others go on");
+}
+
+/// Two cluster groups, draining: the second waits for the first one's uncordon.
+#[test]
+fn the_cluster_is_busy_while_a_node_is_uncordoned() {
+    let mut config = two_config(draining(), 2);
+    config.rolling.rules = [("a".to_owned(), draining()), ("b".to_owned(), draining())].into();
+    let mut s = scanned(config, TWO, &ALL);
+    start(&mut s, healthy_cluster());
+    assert_eq!(in_turn(&s), ["alfrost", "luna"]);
+    pass_checks(&mut s, "luna");
+    let mut drain = take_kube(&mut s);
+    s.resolve(&mut drain, Ok(KubeReply::Done));
+    let mut a = take_action(&mut s, "luna");
+    s.resolve(&mut a, ended(ActionResult::Succeeded));
+    let mut w = take_await(&mut s, "luna");
+    s.resolve(&mut w, Ok(()));
+    assert_eq!(state(&s, "luna"), RollState::Uncordoning);
+    assert_eq!(state(&s, "sol"), RollState::Queued);
+}
+
+/// A member of a cluster group that asks for nothing itself holds the cluster as the others do.
+#[test]
+fn a_mixed_group_holds_the_cluster_whichever_member_is_in_its_turn() {
+    for (plain, drained) in [("a1", "a2"), ("a2", "a1")] {
+        let machines: [(&str, &[&str]); 3] = [
+            (plain, &["k8s-master"]),
+            (drained, &["k8s-master", "cp"]),
+            ("w1", &["worker"]),
+        ];
+        let mut sorted = machines;
+        sorted.sort_by_key(|(n, _)| *n);
+        let mut config = config_with(draining(), 2);
+        config.rolling.rules = [
+            ("cp".to_owned(), draining()),
+            ("worker".to_owned(), draining()),
+        ]
+        .into();
+        let mut s = scanned(config, &fleet_of(&sorted), &["a1", "a2", "w1"]);
+        s.send(Event::UpdateAll);
+        answer_nodes(
+            &mut s,
+            ["a1", "a2", "w1"].map(|n| node(n, true, false)).to_vec(),
+        );
+        let lines = s.view().confirm.unwrap().lines;
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("drains and uncordons a1 (600s), a2 (600s)): a1 → a2")),
+            "{lines:?}"
+        );
+        s.send(Event::ConfirmAnswer(true));
+        assert_eq!(in_turn(&s), ["a1"], "{plain}");
+    }
+}
+
+#[test]
+fn a_refusal_after_a_drain_whose_uncordon_fails_stops_the_run() {
+    let mut s = sol_at(At::Update);
+    let mut a = take_action(&mut s, "sol");
+    s.resolve(&mut a, ended(ActionResult::Refused));
+    uncordon_sol(&mut s, Err("no".to_owned()));
+    assert!(matches!(state(&s, "sol"), RollState::Failed(_)));
+    assert!(matches!(state(&s, "mars"), RollState::Skipped(_)));
+}
+
+#[test]
+fn a_number_lowers_the_configured_one_too() {
+    let mut s = two(RollRule::default(), 4);
+    command(&mut s, "parallel=1");
+    s.send(Event::ConfirmAnswer(true));
+    assert_eq!(in_turn(&s), ["luna"]);
+}
+
+#[test]
+fn an_answer_of_the_wrong_kind_to_a_read_or_a_drain_stops_the_run() {
+    for step in [At::Nodes, At::Drain] {
+        let mut s = sol_at(step);
+        let mut k = take_kube(&mut s);
+        s.resolve(&mut k, Ok(KubeReply::Cluster(cluster())));
+        if step == At::Drain {
+            uncordon_sol(&mut s, Ok(KubeReply::Done));
+        }
+        assert!(matches!(state(&s, "sol"), RollState::Failed(_)), "{step:?}");
+        assert!(
+            matches!(state(&s, "mars"), RollState::Skipped(_)),
+            "{step:?}"
+        );
+    }
+}
+
+#[test]
+fn a_machine_that_is_up_to_date_is_not_counted_as_left_out_of_the_run() {
+    let mut s = Shell::new();
+    let mut config = two_config(RollRule::default(), 1);
+    config.access_check = false;
+    s.start_with(config, TWO);
+    let mut eval = s.take_eval();
+    let system = |m: &str| if m == "terra" { old(m) } else { new(m) };
+    for m in ALL {
+        s.eval_item(&mut eval, m, evaluated(m, &system(m)));
+    }
+    s.resolve(&mut eval, EvalAnswer::Finished { error: None });
+    for m in ALL {
+        s.probe(m, observed(&old(m), ""));
+    }
+    s.send(Event::ToggleAct);
+    s.send(Event::ConfirmAnswer(true));
+    command(&mut s, "tag=web");
+    let lines = s.view().confirm.unwrap().lines;
+    assert!(
+        lines.contains(
+            &"not in this run: 3 machines with an update pending, not tagged web".to_owned()
+        ),
+        "{lines:?}"
+    );
+}
+
+/// While a lock is being taken there is no roll yet: `U` is not even asked about.
+#[test]
+fn u_is_refused_while_a_lock_is_being_taken() {
+    let mut s = two(RollRule::default(), 1);
+    command(&mut s, "tag=web");
+    s.hold_lock = true;
+    s.send(Event::ConfirmAnswer(true));
+    assert_eq!(s.held_locks.len(), 1, "the lock is being taken");
+    s.send(Event::UpdateAll);
+    assert_eq!(notice(&s), "update tag=web is already running");
+    assert!(s.view().confirm.is_none());
+}
+
+#[test]
+fn the_y_is_refused_when_the_fleet_was_read_again() {
+    let mut s = two(RollRule::default(), 1);
+    command(&mut s, "tag=web");
+    s.send(Event::Refresh);
+    s.send(Event::ConfirmAnswer(true));
+    assert!(
+        notice(&s).starts_with("the fleet was read again since the question"),
+        "{}",
+        notice(&s)
+    );
+    assert!(s.view().roll.is_none() && s.lock_requests.is_empty() && s.preflights.is_empty());
+}
+
+#[test]
+fn the_access_warning_counts_the_machines_of_the_plan_only() {
+    let mut config = two_config(k8s(), 1);
+    config.access_check = true;
+    let mut s = scanned(config, TWO, &ALL);
+    s.send(Event::UpdateAll);
+    let mut sick = healthy_cluster();
+    sick[0].ready = false;
+    answer_nodes(&mut s, sick);
+    let lines = s.view().confirm.unwrap().lines;
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("warning: the access options of 4 of these machines")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_tagged_run_is_named_in_what_is_refused_meanwhile() {
+    let mut s = two(RollRule::default(), 1);
+    command(&mut s, "tag=web");
+    s.send(Event::ConfirmAnswer(true));
+    for event in [
+        Event::UpdateAll,
+        Event::UpdateSelected,
+        Event::Refresh,
+        Event::ToggleAct,
+    ] {
+        s.send(event.clone());
+        assert!(
+            notice(&s).starts_with("update tag=web is"),
+            "{event:?}: {}",
+            notice(&s)
+        );
+    }
+}
+
+/// xorshift, so that every run of the test is the same.
+struct Dice(u64);
+
+impl Dice {
+    const fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+
+    const fn one_in(&mut self, sides: u64) -> bool {
+        self.roll(sides) == 0
+    }
+}
+
+const MIXED: [(&str, &[&str]); 10] = [
+    ("f1", &[]),
+    ("f2", &[]),
+    ("m1", &["k8s-master"]),
+    ("o1", &["other"]),
+    ("o2", &["other"]),
+    ("t1", &["taghmata"]),
+    ("t2", &["taghmata"]),
+    ("u1", &["taghmata", "k8s-master"]),
+    ("w1", &["workers"]),
+    ("w2", &["workers"]),
+];
+/// The groups of [`MIXED`]: the first two are the cluster's.
+const MIXED_GROUPS: [&[&str]; 3] = [&["m1", "t1", "t2", "u1"], &["w1", "w2"], &["o1", "o2"]];
+
+fn mixed_nodes() -> Vec<Node> {
+    MIXED
+        .iter()
+        .map(|(n, _)| Node {
+            etcd: true,
+            ..node(n, true, false)
+        })
+        .collect()
+}
+
+fn mixed_pods() -> KubeReply {
+    let ready: Vec<(&str, bool)> = MIXED.iter().map(|(n, _)| (*n, true)).collect();
+    KubeReply::EtcdPods(pods(&ready))
+}
+
+/// Answers one outstanding request, chosen and answered by the dice. `false`: none is left.
+fn answer_one(s: &mut Shell, dice: &mut Dice) -> bool {
+    let checking = in_turn(s);
+    // The baseline of a machine in its turn is its latest probe.
+    let baselines: Vec<usize> = checking
+        .iter()
+        .filter(|m| state(s, m) == RollState::Checking)
+        .filter_map(|m| s.probes.iter().rposition(|p| &p.operation.machine == m))
+        .collect();
+    let kinds = [
+        s.preflights.len(),
+        baselines.len(),
+        s.kubes.len(),
+        s.actions.len(),
+        s.awaits.len(),
+    ];
+    let total: usize = kinds.iter().sum();
+    if total == 0 {
+        return false;
+    }
+    let mut pick = usize::try_from(dice.roll(total as u64)).unwrap();
+    let mut kind = 0;
+    while pick >= kinds[kind] {
+        pick -= kinds[kind];
+        kind += 1;
+    }
+    let bad = dice.one_in(12);
+    match kind {
+        0 => {
+            let mut p = s.preflights.remove(pick);
+            s.resolve(&mut p, clean_preflight());
+        }
+        1 => {
+            let mut p = s.probes.remove(baselines[pick]);
+            let outcome = if bad {
+                unreachable("gone")
+            } else {
+                observed(&old(&p.operation.machine), "")
+            };
+            s.resolve(&mut p, outcome);
+        }
+        2 => {
+            let mut k = s.kubes.remove(pick);
+            let answer = match (&k.operation.op, bad) {
+                (_, true) => Err("no".to_owned()),
+                (KubeOp::Nodes, false) => Ok(KubeReply::Nodes(mixed_nodes())),
+                (KubeOp::EtcdPods, false) => Ok(mixed_pods()),
+                _ => Ok(KubeReply::Done),
+            };
+            s.resolve(&mut k, answer);
+        }
+        3 => {
+            let mut a = s.actions.remove(pick);
+            let result = if bad {
+                ActionResult::Failed
+            } else {
+                ActionResult::Succeeded
+            };
+            s.resolve(&mut a, ended(result));
+        }
+        _ => {
+            let mut w = s.awaits.remove(pick);
+            s.resolve(&mut w, if bad { Err("sick".to_owned()) } else { Ok(()) });
+        }
+    }
+    true
+}
+
+/// Whole runs answered in random order with random failures and quits: never more than the number,
+/// never two of a group or of the cluster's groups, and no drain and no `clan` after a failure or
+/// a quit.
+#[test]
+fn random_runs_keep_the_limit_the_groups_and_the_stop() {
+    let mut dice = Dice(0x5eed_0059_2027_0101);
+    let (mut failed, mut quit, mut clans) = (0, 0, 0);
+    for run in 0..300 {
+        let parallel = [1, 2, 3, 16][run % 4];
+        let mut config = config_with(draining(), parallel);
+        config.access_check = false;
+        config.rolling.rules = [
+            (
+                "taghmata".to_owned(),
+                RollRule {
+                    drain: true,
+                    ..etcd_rule()
+                },
+            ),
+            ("workers".to_owned(), draining()),
+            ("other".to_owned(), RollRule::default()),
+        ]
+        .into();
+        let names: Vec<&str> = MIXED.iter().map(|(n, _)| *n).collect();
+        let mut s = scanned(config, &fleet_of(&MIXED), &names);
+        s.probes.clear();
+        s.send(Event::UpdateAll);
+        while let Some(mut k) = s.kubes.pop() {
+            let answer = match k.operation.op {
+                KubeOp::Context => KubeReply::Cluster(cluster()),
+                KubeOp::Nodes => KubeReply::Nodes(mixed_nodes()),
+                _ => mixed_pods(),
+            };
+            s.resolve(&mut k, Ok(answer));
+        }
+        s.send(Event::ConfirmAnswer(true));
+        let mut stopped = false;
+        let mut drains = BTreeSet::new();
+        for step in 0.. {
+            assert!(step < 1000, "run {run} never ends");
+            let roll = s.view().roll.expect("a roll");
+            let turn = in_turn(&s);
+            assert!(turn.len() <= parallel, "run {run}: {turn:?}");
+            let of = |g: &[&str]| turn.iter().filter(|m| g.contains(&m.as_str())).count();
+            for g in MIXED_GROUPS {
+                assert!(of(g) <= 1, "run {run}: {turn:?}");
+            }
+            assert!(
+                of(MIXED_GROUPS[0]) + of(MIXED_GROUPS[1]) <= 1,
+                "run {run}: {turn:?}"
+            );
+            if roll.status == RollStatus::Ended {
+                break;
+            }
+            let before = s.issued_actions.len();
+            if dice.one_in(150) {
+                quit += 1;
+                s.send(Event::Terminate);
+                if s.view().quit && s.view().roll.is_some_and(|r| r.status == RollStatus::Ended) {
+                    break;
+                }
+            } else if !answer_one(&mut s, &mut dice) {
+                // What a quit cancelled still has to answer.
+                panic!("run {run} is stuck: {:?}", s.view().roll);
+            }
+            let new_drains = s
+                .kubes
+                .iter()
+                .filter(|k| matches!(k.operation.op, KubeOp::Drain { .. }))
+                .filter(|k| drains.insert(k.operation.id))
+                .count();
+            let now = s
+                .view()
+                .roll
+                .is_some_and(|r| r.status == RollStatus::Stopping)
+                || log_lines(&s)
+                    .iter()
+                    .any(|l| l.ends_with("nothing more of this run is started"));
+            if now || stopped {
+                assert_eq!(
+                    s.issued_actions.len(),
+                    before,
+                    "run {run}: clan after the stop"
+                );
+                assert_eq!(new_drains, 0, "run {run}: a drain after the stop");
+            }
+            if now && !stopped {
+                failed += 1;
+            }
+            stopped = now;
+        }
+        clans += s.issued_actions.len();
+    }
+    // The dice did reach what is being checked.
+    assert!(
+        failed > 50 && quit > 10 && clans > 300,
+        "{failed} {quit} {clans}"
+    );
 }

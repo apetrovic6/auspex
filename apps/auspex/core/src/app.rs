@@ -1272,7 +1272,11 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
             model.notice("a reboot is starting: refresh when it has started")
         }
         Event::Refresh if model.roll_active() || model.lock_wait.is_some() => {
-            model.notice("an update of all machines is running: refresh when it has ended")
+            let text = format!(
+                "{} is running: refresh when it has ended",
+                model.run_called()
+            );
+            model.notice(text)
         }
         Event::Refresh if model.config.is_some() => refresh(model),
         Event::Refresh => Command::done(),

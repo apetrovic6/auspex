@@ -1266,7 +1266,7 @@ impl Demo {
 }
 
 impl Demo {
-    /// `Effect::Kube`: the demo has no cluster. Its one rolling tag is `k8s-master` (mars), whose
+    /// `Effect::Kube`: the demo has no cluster. Its one built-in rolling tag is `k8s-master` (mars), whose
     /// default rule does not use it, so `U` and `:update` never ask; a call that arrives anyway
     /// says so. A run with real adapters (a test with
     /// a fake `kubectl`) asks them.

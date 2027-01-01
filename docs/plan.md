@@ -331,8 +331,8 @@ Acceptance:
   - `s` suspends the TUI and opens `ssh <m>`, restoring the TUI on exit.
 - **`U` updates every `↑` machine.** One machine at a time over the whole run (`update.parallel`,
   default 1), waiting until it probes healthy before the next; the first failure stops the run.
-  Rolling tags keep their machines apart at any number, and two `k8s-master` machines never
-  update together. `:update tag=<t>` (AUS-59) is the same run over one tag's machines. For the k8s tags, drain before and uncordon
+  Rolling tags keep their machines apart at any number, and machines tagged `k8s-master` or
+  `taghmata` never update together. `:update tag=<t>` (AUS-59) is the same run over one tag's machines. For the k8s tags, drain before and uncordon
   after, and refuse if any node is already NotReady.
 - **Freezing:** `f` freezes a machine so `U` skips it. A freeze made with `f` persists in a state
   file (`$XDG_STATE_HOME/auspex/state.toml`, per fleet), not the config: a home-manager

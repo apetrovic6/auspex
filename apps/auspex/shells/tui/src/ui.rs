@@ -2548,12 +2548,19 @@ fn roll_text(r: &auspex_core::RollView) -> String {
                 |f: fn(&RollState) -> bool| r.machines.iter().filter(|m| f(&m.state)).count();
             let bad = count(|s| matches!(s, RollState::Failed(_)));
             let refused = count(|s| matches!(s, RollState::Refused(_)));
+            let skipped = count(|s| matches!(s, RollState::Skipped(_)));
+            let cancelled = count(|s| *s == RollState::Cancelled);
             let mut text = format!(
                 "{}: ended, {} done",
                 r.what,
                 count(|s| *s == RollState::Done)
             );
-            for (n, what) in [(bad, "failed"), (refused, "refused")] {
+            for (n, what) in [
+                (bad, "failed"),
+                (refused, "refused"),
+                (skipped, "skipped"),
+                (cancelled, "cancelled"),
+            ] {
                 if n > 0 {
                     let _ = write!(text, ", {n} {what}");
                 }
