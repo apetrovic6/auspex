@@ -2348,6 +2348,9 @@ mod tests {
         let lock = dir.path().join("flake.lock");
         std::fs::write(&lock, "{}").unwrap();
         let before = guard();
+        // The inode and size end up the same, so only the change time tells, and the kernel's
+        // clock for it may tick every 10 ms: write in a later tick.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(&lock, "changed").unwrap();
         std::fs::write(&lock, "{}").unwrap();
         assert_ne!(guard(), before, "written and put back");

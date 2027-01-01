@@ -60,6 +60,7 @@ fn read_now(flake: &str, stop: &dyn Fn() -> bool) -> Result<Inputs, String> {
             sanitize_line(&match e {
                 ReadError::Missing => "it does not exist".to_owned(),
                 ReadError::Io(e) => e.to_string(),
+                ReadError::NotAFile(_) => "it is not a directory".to_owned(),
                 e => format!("{e:?}"),
             })
         )),

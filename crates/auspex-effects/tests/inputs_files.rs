@@ -54,6 +54,9 @@ async fn no_lock_and_no_directory_are_said() {
     assert!(why(d.path()).await.contains("no flake.lock"));
     let gone = why(&d.path().join("gone")).await;
     assert!(gone.contains("cannot open the flake directory"), "{gone}");
+    let file = d.path().join("file");
+    fs::write(&file, "").unwrap();
+    assert!(why(&file).await.contains("it is not a directory"));
 }
 
 #[tokio::test]
