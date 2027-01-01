@@ -373,12 +373,13 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "one question per kind")]
 fn question(model: &Model, confirm: &Confirm) -> String {
     match confirm {
         Confirm::Act => "turn on act mode? updates will be possible. y/N".to_owned(),
         Confirm::Checking { machine, .. } => {
-            format!("checking {machine} before the update (and asking what it has)… any key cancels")
+            format!(
+                "checking {machine} before the update (and asking what it has)… any key cancels"
+            )
         }
         Confirm::Update {
             machine,
@@ -399,9 +400,7 @@ fn question(model: &Model, confirm: &Confirm) -> String {
                 } else {
                     "it could lock you out"
                 };
-                format!(
-                    "update {machine} to {to}? {why}: type {machine}, then Enter. Esc cancels"
-                )
+                format!("update {machine} to {to}? {why}: type {machine}, then Enter. Esc cancels")
             } else {
                 format!("update {machine} to {to}? y/N")
             }
@@ -436,16 +435,11 @@ fn question(model: &Model, confirm: &Confirm) -> String {
         Confirm::Unfreeze { machine } => {
             format!("unfreeze {machine}? updates to it will be possible again. y/N")
         }
-        Confirm::CheckingCluster { .. } => {
-            "looking at the cluster and the fleet repository before the update of all is planned… any key cancels".to_owned()
-        }
-        Confirm::UpdateAll(planned) => {
-            let n = planned.machines();
-            format!(
-                "update {n} machine{} as listed above? y/N",
-                if n == 1 { "" } else { "s" }
-            )
-        }
+        Confirm::CheckingCluster { draft, .. } => format!(
+            "looking at the cluster and the fleet repository before {} is planned… any key cancels",
+            draft.called()
+        ),
+        Confirm::UpdateAll(planned) => planned.question(),
         Confirm::Preview { machine, .. } => {
             format!("preview what the update of {machine} would restart? y/N")
         }
@@ -455,9 +449,7 @@ fn question(model: &Model, confirm: &Confirm) -> String {
             }
             let what = model.action.as_ref().map_or_else(
                 || "an action".to_owned(),
-                |a| {
-                    format!("{} of {}", article(a.kind), a.machine)
-                },
+                |a| format!("{} of {}", article(a.kind), a.machine),
             );
             // An update and a reboot have a remote side: stopping the local ssh does not take back
             // what the machine was already told.
@@ -470,7 +462,6 @@ fn question(model: &Model, confirm: &Confirm) -> String {
                 }
                 Some(ActionKind::Preview) => {
                     " (a dry run already started on the machine ends by itself)"
-
                 }
                 Some(ActionKind::Rollback) => {
                     " (a switch already under way on the machine goes on)"
@@ -501,8 +492,10 @@ pub(super) fn toggle_act(model: &mut Model) -> Command<Effect, Event> {
         return model.notice("act mode is not available in this run");
     }
     if model.act && model.roll_active() {
-        return model
-            .notice("an update of all machines is running: act mode stays on until it ends");
+        return model.notice(format!(
+            "{} is running: act mode stays on until it ends",
+            model.run_called()
+        ));
     }
     if model.act {
         model.act = false;
@@ -554,7 +547,7 @@ pub(super) fn request(model: &mut Model, kind: ActionKind) -> Command<Effect, Ev
 /// taken: nothing else is asked for or started meanwhile.
 pub(super) fn busy(model: &Model) -> Option<String> {
     if model.roll_active() {
-        return Some("an update of all machines is running".to_owned());
+        return Some(format!("{} is running", model.run_called()));
     }
     if let Some(wait) = &model.lock_wait {
         let what = match wait {
@@ -1967,7 +1960,8 @@ pub(super) fn event(model: &mut Model, event: Event) -> Command<Effect, Event> {
             commands.push(render());
             Command::all(commands)
         }
-        Event::UpdateAll => roll::request(model),
+        Event::UpdateAll => roll::request(model, Vec::new(), None),
+        Event::UpdateCommand(words) => roll::command(model, &words),
         Event::KubeAnswered { id, answer } => {
             roll::kube_answered(model, id, &answer).unwrap_or_else(Command::done)
         }

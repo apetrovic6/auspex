@@ -71,8 +71,9 @@ pub enum Message {
         /// How.
         outcome: Outcome,
     },
-    /// An update of all is over: one message, never one per machine.
-    Rollout(Counts),
+    /// A run of `U` or `:update` is over: one message, never one per machine. The tags are
+    /// `:update`'s, empty for `U`.
+    Rollout(Counts, Vec<String>),
     /// Machines that answered at the last look and do not now.
     Unreachable {
         /// Their names.
@@ -84,11 +85,11 @@ impl Message {
     /// An update of all that the operator did not stop: `None` when nothing was ever started
     /// (every machine refused or skipped), which is a refusal and not an ending.
     #[must_use]
-    pub const fn rollout(counts: Counts) -> Option<Self> {
+    pub fn rollout(counts: Counts, tags: Vec<String>) -> Option<Self> {
         if counts.done == 0 && counts.failed == 0 {
             None
         } else {
-            Some(Self::Rollout(counts))
+            Some(Self::Rollout(counts, tags))
         }
     }
 
@@ -139,7 +140,14 @@ impl Message {
                 };
                 format!("{action} of {}{end}", name(machine))
             }
-            Self::Rollout(c) => {
+            Self::Rollout(c, tags) => {
+                let run = if tags.is_empty() {
+                    "update of all".to_owned()
+                } else {
+                    let words: Vec<String> =
+                        tags.iter().map(|t| format!("tag={}", name(t))).collect();
+                    format!("update {}", words.join(" "))
+                };
                 let outcome = if c.failed > 0 {
                     "failed"
                 } else if c.refused + c.skipped + c.cancelled > 0 {
@@ -148,7 +156,7 @@ impl Message {
                     "succeeded"
                 };
                 format!(
-                    "update of all {outcome}: {} done, {} refused, {} failed, {} skipped, \
+                    "{run} {outcome}: {} done, {} refused, {} failed, {} skipped, \
                      {} cancelled",
                     c.done, c.refused, c.failed, c.skipped, c.cancelled
                 )
@@ -267,8 +275,13 @@ mod tests {
             ..Counts::default()
         };
         assert_eq!(
-            Message::Rollout(counts).body(Some(Duration::from_secs(9))),
+            Message::Rollout(counts, Vec::new()).body(Some(Duration::from_secs(9))),
             "update of all failed: 3 done, 0 refused, 1 failed, 0 skipped, 0 cancelled after 9 s"
+        );
+        assert!(
+            Message::Rollout(counts, vec!["web".to_owned()])
+                .body(None)
+                .starts_with("update tag=web failed: 3 done")
         );
         let skipped = Counts {
             done: 1,
@@ -276,7 +289,7 @@ mod tests {
             ..Counts::default()
         };
         assert!(
-            Message::Rollout(skipped)
+            Message::Rollout(skipped, Vec::new())
                 .body(None)
                 .contains("all finished:")
         );
@@ -284,7 +297,11 @@ mod tests {
             done: 1,
             ..Counts::default()
         };
-        assert!(Message::Rollout(done).body(None).contains("all succeeded:"));
+        assert!(
+            Message::Rollout(done, Vec::new())
+                .body(None)
+                .contains("all succeeded:")
+        );
     }
 
     #[test]
@@ -294,12 +311,12 @@ mod tests {
             skipped: 1,
             ..Counts::default()
         };
-        assert_eq!(Message::rollout(refused), None);
+        assert_eq!(Message::rollout(refused, Vec::new()), None);
         let failed = Counts {
             failed: 1,
             ..Counts::default()
         };
-        assert!(Message::rollout(failed).is_some());
+        assert!(Message::rollout(failed, Vec::new()).is_some());
     }
 
     #[test]
@@ -316,7 +333,7 @@ mod tests {
         }
         assert!(update.goes_to_desktop(None) && build.goes_to_desktop(None));
         assert!(!lost.goes_to_desktop(None));
-        assert!(Message::Rollout(Counts::default()).goes_to_desktop(None));
+        assert!(Message::Rollout(Counts::default(), Vec::new()).goes_to_desktop(None));
     }
 
     #[test]

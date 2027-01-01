@@ -58,7 +58,8 @@ pub struct Settings {
     pub keymap: BTreeMap<String, Vec<String>>,
     /// `[theme] file`, with a leading `~/` expanded, or `None` for the terminal's ANSI 16.
     pub theme_file: Option<PathBuf>,
-    /// `[rolling.<tag>]`: machines carrying one of these tags update one at a time under `U`.
+    /// `[rolling.<tag>]`: machines carrying one of these tags update one at a time under `U` and
+    /// `:update` (`k8s-master` does with no entry).
     pub rolling: RollRules,
     /// `[update]`.
     pub update: UpdateSettings,
@@ -95,7 +96,7 @@ pub struct NtfySettings {
 /// `[update]`: how `U` runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpdateSettings {
-    /// `update.parallel`: how many machines with no rolling tag update at once.
+    /// `update.parallel`: the most machines updating at once in a whole run.
     pub parallel: u64,
     /// `update.ready_timeout`: seconds to wait for an updated machine to be healthy (and its node
     /// Ready).
@@ -118,7 +119,7 @@ impl Default for UpdateSettings {
 pub const MAX_POLL_INTERVAL: u64 = 60;
 
 /// The most machines `update.parallel` may name: each is a local build and a copy.
-pub const MAX_PARALLEL: u64 = 16;
+pub const MAX_PARALLEL: u64 = auspex_core::config::MAX_PARALLEL as u64;
 
 /// `[diff]`: the package preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

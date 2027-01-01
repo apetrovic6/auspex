@@ -269,7 +269,7 @@ pub(super) fn still(model: &Model, machine: &str, path: &StorePath) -> Result<()
         ));
     }
     if model.roll_active() {
-        return Err("an update of all machines is running".to_owned());
+        return Err(format!("{} is running", model.run_called()));
     }
     if pending(model, machine).as_ref() != Some(path) {
         return Err(format!(

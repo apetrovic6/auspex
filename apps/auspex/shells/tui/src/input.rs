@@ -1067,7 +1067,8 @@ impl Input {
         }
     }
 
-    /// `:q`, `:refresh`, `:filter`, `:group`, `:journal` and `:inputs`; the plan's other commands are later
+    /// `:q`, `:refresh`, `:filter`, `:group`, `:journal`, `:inputs` and `:update`; the plan's other
+    /// commands are later
     /// steps.
     fn command(&mut self, command: &str, screen: Screen) -> Vec<Event> {
         let mut parts = command.split_whitespace();
@@ -1084,9 +1085,10 @@ impl Input {
                 match words.next().as_deref() {
                     Some("filter") => vec![Event::Filter(words.collect())],
                     Some("group") => vec![Event::Group(words.collect())],
+                    Some("update") => vec![Event::UpdateCommand(words.collect())],
                     _ => {
                         self.message = Some(format!(
-                            "unknown :{} (:q :refresh :filter :group :journal :inputs)",
+                            "unknown :{} (:q :refresh :filter :group :journal :inputs :update)",
                             sanitize_line(other)
                         ));
                         Vec::new()

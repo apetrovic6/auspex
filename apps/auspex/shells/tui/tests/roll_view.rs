@@ -57,7 +57,7 @@ async fn the_plan_at_120_and_40_columns() {
     let wide = render(&shell.view(), &mut ui, &km, &shell.log.lines(), 120, 30);
     for line in [
         "update 2 machines:",
-        "in parallel, at most 2 at a time: luna, sol",
+        "no rolling tag: luna, sol",
         "skipped cypramundi: marked public: its name has to be typed, so update it",
         "update 2 machines as listed above? y/N",
         "y confirms; any other key cancels",
@@ -143,5 +143,66 @@ async fn the_status_bar_and_the_log_follow_a_roll() {
     assert!(
         tab.contains("luna: done") || tab.contains("update luna"),
         "{tab}"
+    );
+}
+
+/// `:update tag=…` from the command line: the plan of the tag's machines, nothing before the `y`.
+#[tokio::test(start_paused = true)]
+async fn update_of_a_tag_asks_about_that_tags_machines() {
+    let shell = settled_demo().await;
+    let mut ui = Ui::default();
+    let km = Keymap::defaults();
+    type_keys_seen(&shell, &mut ui, &km, "Ay");
+    type_keys_seen(&shell, &mut ui, &km, ":update tag=k8s-server parallel=2\n");
+    until_plan(&shell, &mut ui, &km).await;
+    let confirm = shell.view().confirm.expect("the plan");
+    assert_eq!(confirm.kind, ConfirmKind::UpdateAll);
+    assert_eq!(
+        confirm.question,
+        "update 2 machines tagged k8s-server, at most 2 at a time, as listed above? y/N"
+    );
+    assert!(shell.view().roll.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bare_update_explains_itself() {
+    let shell = settled_demo().await;
+    let mut ui = Ui::default();
+    let km = Keymap::defaults();
+    type_keys_seen(&shell, &mut ui, &km, "Ay");
+    type_keys_seen(&shell, &mut ui, &km, ":update\n");
+    assert!(shell.view().confirm.is_none() && shell.view().roll.is_none());
+    let notice = shell.view().notice.expect("the usage");
+    assert!(notice.starts_with("usage: :update tag=<tag>"), "{notice}");
+}
+
+/// A run that was stopped says how many it skipped.
+#[tokio::test(start_paused = true)]
+async fn the_ended_status_counts_the_skipped_and_the_cancelled() {
+    use auspex_core::{RollMachineView, RollState, RollStatus, RollView};
+    let shell = settled_demo().await;
+    let mut ui = Ui::default();
+    let km = Keymap::defaults();
+    let mut view = shell.view();
+    let machine = |name: &str, state| RollMachineView {
+        name: name.to_owned(),
+        state,
+    };
+    view.roll = Some(RollView {
+        status: RollStatus::Ended,
+        what: "update tag=web".to_owned(),
+        machines: vec![
+            machine("a", RollState::Failed(String::new())),
+            machine("b", RollState::Skipped(String::new())),
+            machine("c", RollState::Skipped(String::new())),
+            machine("d", RollState::Cancelled),
+        ],
+        left_cordoned: Vec::new(),
+    });
+    let frame = render(&view, &mut ui, &km, &[], 140, 30);
+    let status = frame.lines().last().unwrap();
+    assert!(
+        status.contains("update tag=web: ended, 0 done, 1 failed, 2 skipped, 1 cancelled"),
+        "{status}"
     );
 }

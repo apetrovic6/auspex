@@ -12,7 +12,7 @@
 //! tagged `a` with everything tagged `b`. (The fleet this was written for has three etcd members
 //! in one cluster carrying overlapping tags: two of them updating at once could cost the quorum,
 //! and "different tags, so in parallel" would have allowed exactly that.) Machines with no rolling
-//! tag are *free*: the core updates a few of them at a time.
+//! tag are *free*. How many machines update at once, over the whole run, is the core's.
 //!
 //! # Kubernetes
 //!
@@ -73,35 +73,62 @@ pub struct Candidate<'a> {
 }
 
 /// One machine of a rolling group.
+///
+/// What the cluster is asked (`kubernetes`, `etcd`, `cluster`) comes from every machine of the
+/// fleet's group, in the run or not, so that a machine left out of a run never weakens the checks.
+/// What is done to the machine (`drain`) comes from its own tags only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     /// The machine, which is also its Kubernetes node's name.
     pub name: String,
-    /// One of its rolling tags says `kubernetes = true`.
+    /// A rolling tag of some machine of the group says `kubernetes = true` or `etcd = true`: this
+    /// machine's node is waited for after its update.
     pub kubernetes: bool,
-    /// One of its rolling tags says `drain = true`: the drain's timeout in seconds (the
+    /// One of its own rolling tags says `drain = true`: the drain's timeout in seconds (the
     /// smallest of those tags', so the strictest rule wins), else `None`.
     pub drain: Option<u64>,
-    /// One of its rolling tags says `etcd = true`.
+    /// A rolling tag of some machine of the group says `etcd = true`.
     pub etcd: bool,
+    /// The group is one of the cluster's: `kubernetes`, `etcd` or `drain` is asked for by some
+    /// machine of it.
+    pub cluster: bool,
+    /// What is asked of a node of its own.
+    pub node: OwnNode,
+}
+
+/// Whether auspex expects a node named like the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnNode {
+    /// One of its own rolling tags asks for the cluster, or it has one of the tags [`plan`] was
+    /// told to join and its group is one of the cluster's: it has to be a node of it.
+    Required,
+    /// It asks for nothing itself; its node is checked and waited for as its group's are.
+    Shared,
+    /// It asks for nothing itself and the plan found no node of its name: nothing of its own is
+    /// waited for or checked. [`plan`] never says so; whoever has read the nodes does.
+    Absent,
 }
 
 impl Member {
-    /// The machine's node is asked about and put out of service by auspex: it waits for the node
-    /// (`kubernetes`) or drains it.
+    /// The cluster is looked at before this machine's turn, and its group holds the cluster.
     #[must_use]
     pub const fn uses_cluster(&self) -> bool {
-        self.kubernetes || self.drain.is_some()
+        self.cluster
     }
 }
 
 /// Machines that never update at the same time, in the order they update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
-    /// The rolling tags that bind the group, sorted.
+    /// The rolling tags of the members, sorted.
     pub tags: Vec<String>,
-    /// Sorted by name.
+    /// The machines of the run, sorted by name. What the cluster is asked is the same for all of
+    /// them and comes from the whole of `fleet`; each one's drain is its own ([`Member`]).
     pub members: Vec<Member>,
+    /// Every machine of the fleet in the group, in the run or not, sorted.
+    pub fleet: Vec<String>,
+    /// Some machine of the fleet's group carries one of the tags [`plan`] was told to join.
+    pub joined: bool,
 }
 
 impl Group {
@@ -137,7 +164,7 @@ impl Group {
 pub struct Plan {
     /// Rolling groups, ordered by their first machine's name.
     pub groups: Vec<Group>,
-    /// Machines in no group, sorted: updated a few at a time.
+    /// Machines in no group, sorted.
     pub free: Vec<String>,
 }
 
@@ -159,14 +186,22 @@ const fn find(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-/// Splits `candidates` into rolling groups and free machines.
+/// Splits the machines of a run into rolling groups and free machines.
 ///
-/// A candidate is in a group when it carries a tag `rules` names; two candidates are in the same
-/// group when a chain of shared rolling tags joins them. Order is by name throughout, so the same
-/// fleet always rolls the same way.
+/// A machine is in a group when it carries a tag `rules` names; two are in the same group when a
+/// chain of shared rolling tags joins them. The chain is looked for over the **whole** `fleet`, and
+/// the groups are then cut down to the machines in `run`: a machine left out of a run (frozen, up
+/// to date, not of its tag) must not let two others update together. The tags in `joined` count as
+/// one: machines with any of them are one group. Order is by name throughout, so the same fleet
+/// always rolls the same way.
 #[must_use]
-pub fn plan<'a>(candidates: &[Candidate<'a>], rules: &RollRules) -> Plan {
-    let mut sorted: Vec<Candidate<'a>> = candidates.to_vec();
+pub fn plan<'a>(
+    fleet: &[Candidate<'a>],
+    run: &BTreeSet<&str>,
+    rules: &RollRules,
+    joined: &[&str],
+) -> Plan {
+    let mut sorted: Vec<Candidate<'a>> = fleet.to_vec();
     sorted.sort_by(|a, b| a.name.cmp(b.name));
     sorted.dedup_by(|a, b| a.name == b.name);
     let rolling = |c: &Candidate<'a>| rolling_tags(c, rules);
@@ -176,6 +211,11 @@ pub fn plan<'a>(candidates: &[Candidate<'a>], rules: &RollRules) -> Plan {
     let mut first_with_tag: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, c) in sorted.iter().enumerate() {
         for tag in rolling(c) {
+            // The joined tags are looked up under the first of them.
+            let tag = match joined.first() {
+                Some(&one) if joined.contains(&tag) => one,
+                _ => tag,
+            };
             match first_with_tag.get(tag) {
                 Some(&j) => {
                     let (a, b) = (find(&mut parent, i), find(&mut parent, j));
@@ -191,42 +231,84 @@ pub fn plan<'a>(candidates: &[Candidate<'a>], rules: &RollRules) -> Plan {
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut free = Vec::new();
     for (i, c) in sorted.iter().enumerate() {
-        if rolling(c).is_empty() {
-            free.push(c.name.to_owned());
-        } else {
+        if !rolling(c).is_empty() {
             let root = find(&mut parent, i);
             groups.entry(root).or_default().push(i);
+        } else if run.contains(c.name) {
+            free.push(c.name.to_owned());
         }
     }
-    let groups = groups
+    let mut groups: Vec<Group> = groups
         .into_values()
-        .map(|indexes| {
-            let mut tags = BTreeSet::new();
-            let members = indexes
-                .iter()
-                .map(|&i| {
-                    let c = &sorted[i];
-                    let own = rolling(c);
-                    tags.extend(own.iter().map(|t| (*t).to_owned()));
-                    let applying = || own.iter().filter_map(|t| rules.get(*t));
-                    Member {
-                        name: c.name.to_owned(),
-                        kubernetes: applying().any(|r| r.kubernetes || r.etcd),
-                        etcd: applying().any(|r| r.etcd),
-                        drain: applying()
-                            .filter(|r| r.drain)
-                            .map(|r| r.drain_timeout_seconds)
-                            .min(),
-                    }
-                })
-                .collect();
-            Group {
-                tags: tags.into_iter().collect(),
-                members,
-            }
-        })
+        .filter_map(|indexes| group(&sorted, &indexes, run, rules, joined))
         .collect();
+    groups.sort_by(|a, b| {
+        let first = |g: &Group| g.members.first().map(|m| m.name.clone());
+        first(a).cmp(&first(b))
+    });
     Plan { groups, free }
+}
+
+/// The fleet's group of the machines at `indexes`, cut down to the run. `None`: none of them is
+/// in it.
+fn group(
+    sorted: &[Candidate<'_>],
+    indexes: &[usize],
+    run: &BTreeSet<&str>,
+    rules: &RollRules,
+    joined: &[&str],
+) -> Option<Group> {
+    // One cluster, one etcd: what any machine of the fleet's group asks for holds for each
+    // member, whether that machine is in the run or not.
+    let fleet_rules = || {
+        indexes
+            .iter()
+            .flat_map(|&i| rolling_tags(&sorted[i], rules))
+            .filter_map(|t| rules.get(t))
+    };
+    let kubernetes = fleet_rules().any(|r| r.kubernetes || r.etcd);
+    let etcd = fleet_rules().any(|r| r.etcd);
+    let cluster = kubernetes || fleet_rules().any(|r| r.drain);
+    let mut tags = BTreeSet::new();
+    let mut members = Vec::new();
+    for c in indexes.iter().map(|&i| &sorted[i]) {
+        if !run.contains(c.name) {
+            continue;
+        }
+        let own = rolling_tags(c, rules);
+        tags.extend(own.iter().map(|t| (*t).to_owned()));
+        let applying = || own.iter().filter_map(|t| rules.get(*t));
+        // A machine with a joined tag is the cluster's own: one that has dropped out of it is not
+        // to be taken for a machine that never was in it.
+        let asks = applying().any(|r| r.kubernetes || r.etcd || r.drain)
+            || (cluster && c.tags.iter().any(|t| joined.contains(&t.as_str())));
+        members.push(Member {
+            name: c.name.to_owned(),
+            kubernetes,
+            etcd,
+            drain: applying()
+                .filter(|r| r.drain)
+                .map(|r| r.drain_timeout_seconds)
+                .min(),
+            cluster,
+            node: if asks {
+                OwnNode::Required
+            } else {
+                OwnNode::Shared
+            },
+        });
+    }
+    if members.is_empty() {
+        return None;
+    }
+    Some(Group {
+        tags: tags.into_iter().collect(),
+        members,
+        fleet: indexes.iter().map(|&i| sorted[i].name.to_owned()).collect(),
+        joined: indexes
+            .iter()
+            .any(|&i| sorted[i].tags.iter().any(|t| joined.contains(&t.as_str()))),
+    })
 }
 
 /// One node of the cluster.
@@ -589,11 +671,11 @@ pub fn cluster_unhealthy(nodes: &[Node]) -> Vec<String> {
 ///
 /// Any node of the cluster that is `NotReady` or cordoned refuses it (not only the members:
 /// a roll takes one more node out of service for a while, and a cluster already short of one is
-/// not the moment), and so does a member that is no node at all.
+/// not the moment), and so does a member that asks for the cluster itself and is no node at all.
 #[must_use]
 pub fn cluster_refusals(nodes: &[Node], members: &[&Member]) -> Vec<String> {
     let mut why = cluster_unhealthy(nodes);
-    for m in members.iter().filter(|m| m.uses_cluster()) {
+    for m in members.iter().filter(|m| m.node == OwnNode::Required) {
         if !nodes.iter().any(|n| n.name == m.name) {
             why.push(format!(
                 "{} is not a node of the cluster (a node is named like its machine)",
@@ -841,7 +923,7 @@ pub fn failed_units(probe: &ProbeOutcome) -> Option<Vec<String>> {
 ///
 /// `baseline` is the machine's failed units when its turn began. A unit that was already failed
 /// is not the update's doing (and would otherwise fail the machine on every roll, for as long as
-/// someone leaves it failed); a unit that is newly failed is, and stops the group. `degraded` is
+/// someone leaves it failed); a unit that is newly failed is, and stops the run. `degraded` is
 /// accepted only when every failed unit is in the baseline, and never when the list could not be
 /// read. `starting` and an unreadable systemd state on a NixOS machine are "not yet".
 ///
@@ -924,7 +1006,8 @@ mod tests {
             .iter()
             .map(|(n, t)| Candidate { name: n, tags: t })
             .collect();
-        plan(&candidates, rules)
+        let all = owned.iter().map(|(n, _)| n.as_str()).collect();
+        plan(&candidates, &all, rules, &[])
     }
 
     fn names(g: &Group) -> Vec<&str> {
@@ -1016,12 +1099,15 @@ mod tests {
                 name: "luna".to_owned(),
                 kubernetes: true,
                 drain: Some(90),
-                etcd: false
+                etcd: false,
+                cluster: true,
+                node: OwnNode::Required,
             },
             "the strictest (smallest) timeout wins"
         );
-        assert_eq!(m[1].drain, Some(90));
-        assert!(!m[2].kubernetes);
+        assert_eq!(m[1].drain, Some(90), "mars is a cp itself");
+        // The cluster's checks are the group's; the drain and its timeout are each machine's own.
+        assert!(m[2].kubernetes);
         assert_eq!(m[2].drain, Some(300));
         let off = plan_of(&[("luna", &["cp"])], &rules(&[("cp", k8s())]));
         assert_eq!(off.groups[0].members[0].drain, None, "drain is opt-in");
@@ -1099,6 +1185,12 @@ mod tests {
             kubernetes,
             drain: None,
             etcd: false,
+            cluster: kubernetes,
+            node: if kubernetes {
+                OwnNode::Required
+            } else {
+                OwnNode::Shared
+            },
         }
     }
 
@@ -1688,5 +1780,52 @@ mod tests {
         assert!(p.groups[0].etcd());
         assert!(!p.groups[1].members[0].etcd);
         assert!(!p.groups[1].etcd());
+    }
+
+    /// A chain through a machine that is not in the run still binds, and the group says only the
+    /// tags of the machines that are.
+    #[test]
+    fn groups_are_the_fleets_cut_down_to_the_run() {
+        let owned: Vec<(String, Vec<String>)> = [
+            ("m1", &["x"][..]),
+            ("m2", &["x", "y"]),
+            ("m3", &["y"]),
+            ("m4", &[]),
+        ]
+        .iter()
+        .map(|(n, t)| ((*n).to_owned(), tags(t)))
+        .collect();
+        let fleet: Vec<Candidate<'_>> = owned
+            .iter()
+            .map(|(n, t)| Candidate { name: n, tags: t })
+            .collect();
+        let both = rules(&[("x", RollRule::default()), ("y", RollRule::default())]);
+        let p = plan(&fleet, &["m1", "m3"].into(), &both, &[]);
+        assert_eq!(p.groups.len(), 1);
+        assert_eq!(names(&p.groups[0]), ["m1", "m3"]);
+        assert_eq!(p.groups[0].fleet, ["m1", "m2", "m3"]);
+        assert!(!p.groups[0].joined);
+        assert!(p.free.is_empty(), "m4 is not in the run");
+        let p = plan(&fleet, &["m2"].into(), &both, &["y"]);
+        assert_eq!(p.groups[0].tags, ["x", "y"]);
+        assert!(p.groups[0].joined);
+    }
+
+    #[test]
+    fn joined_tags_are_one_group_though_no_machine_has_both() {
+        let owned: Vec<(String, Vec<String>)> = [("a", &["one"][..]), ("b", &["two"])]
+            .iter()
+            .map(|(n, t)| ((*n).to_owned(), tags(t)))
+            .collect();
+        let fleet: Vec<Candidate<'_>> = owned
+            .iter()
+            .map(|(n, t)| Candidate { name: n, tags: t })
+            .collect();
+        let both = rules(&[("one", RollRule::default()), ("two", RollRule::default())]);
+        let run = ["a", "b"].into();
+        assert_eq!(plan(&fleet, &run, &both, &[]).groups.len(), 2);
+        let p = plan(&fleet, &run, &both, &["one", "two"]);
+        assert_eq!(p.groups.len(), 1);
+        assert_eq!(p.groups[0].label(), "one+two");
     }
 }

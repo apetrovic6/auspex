@@ -66,7 +66,8 @@ colour, and `A` turns it off again at once. In observe mode `u`, `s`, `X` and `B
 | Key | What it does |
 |---|---|
 | `u` | Act mode only. Runs the checks below, then asks `update luna to 0a1b2c3d nixos-system-luna-…? y/N` (the pending system as the detail panel shows it, hash prefix first; the machine's name typed, for a public one), then runs exactly `clan machines update --host-key-check strict --flake <fleet> -- luna` with the fleet's pinned `clan` (found from its lock, never from `PATH`). One machine, named, validated against the inventory; one action at a time. Tab in the question asks what the update would restart (see below). |
-| `U` | Act mode only. Updates **every machine with an update pending**, rolling per tag (see *Updating everything* below): one question for the whole plan (the order, what runs in parallel, what is skipped and why), then each machine goes through the checks of `u` at its turn. Frozen machines are skipped, and while it is unknown which are frozen `U` refuses outright, as `u` does. TUI only: `--plain` and `--json` never have it. |
+| `U` | Act mode only. Updates **every machine with an update pending**, rolling per tag (see *Updating everything* below): one question for the whole plan (the order, how many at once, what is skipped and why), then each machine goes through the checks of `u` at its turn. Frozen machines are skipped, and while it is unknown which are frozen `U` refuses outright, as `u` does. TUI only: `--plain` and `--json` never have it. |
+| `:update tag=<t>… [parallel=<n>]` | Act mode only. `U` over the pending machines that have every one of the tags (see *Updating one tag* below). |
 | `b` | Builds the machine's pending system here (`nix build --no-link --print-out-paths --no-write-lock-file <fleet>#nixosConfigurations.luna.config.system.build.toplevel`; `darwinConfigurations.<m>.system` for darwin). Changes nothing on any machine, so it needs no act mode. Refused for a machine of another system than this one. |
 | `s` | Act mode only. Suspends the TUI and opens `ssh` to the selected machine (see below); when ssh ends the TUI is back, and the status bar says `ssh to luna exited (code N)`. |
 | `X` | Act mode only. Reboots the machine, after its name is typed (see *Rebooting a machine* below). |
@@ -335,15 +336,15 @@ in one of:
 nodes) and at the fleet repository (one `git status`), and the question carries what it found:
 
 ```
-update 4 machines:
+update 6 machines:
 cluster: context rke2 (https://10.0.0.1:6443); every kubectl call is pinned to it
 fleet repository: HEAD 1a2b3c4d5e6f
 rolling taghmata (one at a time; each node must be Ready before the next): luna → mars → sol → terra
-in parallel, at most 2 at a time: alfrost, cerberus
-at most 3 machines updating at once: one of the cluster's group + 2 of the machines in parallel
+no rolling tag: alfrost, cerberus
+at most 1 machine updating at once over the whole run (parallel = 1)
 skipped genetor: frozen
 warning: the fleet repository has uncommitted changes to 2 tracked files: the update deploys them, …
-each machine is checked at its turn: a refusal skips it, a failure stops its rolling group, and a fleet repository that is not as it was at the y (a new warning, another commit, other uncommitted changes) refuses it
+each machine is checked at its turn: a refusal skips it, the first failure stops the whole run (only an update already begun finishes), and a fleet repository that is not as it was at the y (a new warning, another commit, other uncommitted changes) refuses it
 update 6 machines as listed above? y/N
 ```
 
@@ -363,8 +364,19 @@ flake reference as written). Two operators, one operator on two machines, a seco
 same fleet, and a remote flake reference beside a local checkout each take a different lock and are
 **not** kept apart by it.
 
-**Rolling is configuration, not tag names built into auspex.** Name the tags whose machines must
-never update together:
+**One machine at a time, over the whole run.** `update.parallel` is the most machines in their
+turn at once, rolling groups and the others together; a turn lasts from the checks until the
+machine is healthy (and uncordoned), so nobody starts before that. **It changed:** it used to
+count only the machines with no rolling tag, with groups running beside them, and it defaulted
+to 2. A configured value is still accepted and now means the whole run.
+
+**Rolling is configuration**, with two tags built in: `k8s-master` and `taghmata`. Machines with
+either of them are **one group**, so no two of them ever update together, whatever the number and
+with no `[rolling]` at all. `[rolling.<tag>]` gives such a tag settings (`kubernetes`, `drain`,
+`etcd`; by default none) and cannot turn the rule off. **The built-in rule checks nothing in the
+cluster**: for the node and etcd checks, `taghmata` still needs `[rolling.taghmata]` with
+`kubernetes = true` and `etcd = true`. Name the other tags whose machines must never update
+together:
 
 ```toml
 [rolling.taghmata]     # machines with this tag update one at a time
@@ -374,7 +386,7 @@ drain_timeout = 600    # kubectl drain's --timeout, seconds (default 600)
 etcd = false           # RKE2 control plane: every etcd member must be healthy before a machine goes out (default false)
 
 [update]
-parallel = 2           # machines with no rolling tag, at once (1..16, default 2)
+parallel = 1           # machines updating at once, over the whole run (1..16, default 1)
 ready_timeout = 600    # wait for an updated machine to be healthy, seconds (default 600)
 poll_interval = 5      # seconds between looks while waiting (1..60, default 5)
 
@@ -389,11 +401,49 @@ Machines that share **any** rolling tag are one group and never update at the sa
 relation chains: a machine tagged `a` and `b` joins everything tagged `a` with everything tagged
 `b`. (On the fleet this was written for, `taghmata` is the RKE2 cluster, `fabricator` its control
 plane and `skitarii` its workers; all four machines are etcd members, so two at once could cost
-the quorum.) A group is one machine after another in name order; machines with no rolling tag go
-`update.parallel` at a time, since `clan` builds locally and copies every closure. Groups run
-beside each other and beside the free machines, **except** that every group with a machine that
-is drained or waited for in the cluster shares it: at most one machine of all those groups is out
-of service at a time (they have one kubeconfig, and one etcd). The plan says what runs at once.
+the quorum.) A group is one machine after another in name order. With a number above 1, groups
+run beside each other and beside the machines with no rolling tag, **except** that every group
+with a machine that is drained or waited for in the cluster shares it: at most one machine of all
+those groups is out of service at a time (they have one kubeconfig, and one etcd). The plan says
+how many run at once.
+
+**The checks are the group's, the drain is the machine's.** `kubernetes` and `etcd` come from every
+machine of the group, **in the run or not**: a machine that is left out (frozen, up to date,
+without the tag) never weakens the checks of the others, or the cluster's one-at-a-time rule. So
+the plan needs the kubeconfig even when only a left-out machine asks for the cluster. `drain` and
+`drain_timeout` are each machine's own, from its own tags. A machine that asks for nothing itself
+has neither built-in tag and is no node of the cluster (a load balancer sharing a rolling tag,
+say) does not get the group
+refused: the group still holds the cluster and the cluster's (and etcd's) health is checked before
+its turn, but no node of its own is checked or waited for, and the plan says so in a line naming
+it; if its node is there when its turn comes, it is checked and waited for like the others. A
+machine that asks for the cluster itself and is no node refuses the group, and so does one with
+`k8s-master` or `taghmata` in a group that uses the cluster: a control plane that has dropped out
+of the cluster is not a load balancer.
+
+**Groups are the whole fleet's**, then cut down to the run: a machine that is left out (frozen, up
+to date, without the tag) still keeps apart the two it joins. The cluster check reads every node,
+so a node outside the run that is `NotReady`, cordoned or silent still refuses or stops a group
+that uses the cluster.
+
+**A silent machine holds a built-in group back** (a group with `k8s-master` or `taghmata`). If any
+machine of it, anywhere in the fleet, is not known to be up, the plan refuses the group and names
+the machine: it may be down, and one more out could cost the quorum. The plan says which it is: no
+answer to the last probe, still being probed (ask again), or no usable ssh target (the group stays
+refused until the machine has one). If one does not answer
+at its turn, the rest of its group is skipped; nothing was done to it, so the other machines go
+on. Other rolling tags refuse only the silent machine itself.
+
+### Updating one tag: `:update tag=<tag>… [parallel=<1..16>]`
+
+The same run as `U`, over the pending machines that have **every** one of the tags (as `:filter`
+reads them; an unknown tag gets `:filter`'s answer). `parallel=` is the number for that run only,
+and `:update parallel=3` with no tag is `U` with that number. A bare `:update` explains itself and
+does nothing; unknown or repeated words are refused. The question names the tags, the number at
+once, every machine, what is skipped, and in one line how many other machines have an update
+pending. `:filter` does not change what is updated. A `y` given after the fleet was read again
+(a refresh, a config change) is refused: ask again. Freezes, `public`, the tree checks, the fleet
+lock and quit are `U`'s.
 
 **Each machine is checked at its turn, as `u` checks it** (the fleet tree as it is then, the
 closure's size and the free disk, the duplicate-address rule, the freeze file once more right
@@ -406,10 +456,15 @@ before `clan` starts), and then:
 | the fleet repository stands on another commit than the plan showed (a `git pull`, or a commit then pushed: no warning changes), or its uncommitted changes are not the ones it showed (the same files saved again), or the changes cannot be fingerprinted now though they could be at the plan | **refused**, with a sentence naming both commits, saying the uncommitted changes changed, or saying they could not be checked; the roll goes on (and the next machine is held to the same plan, so is refused the same way) |
 | the checks warn about the machine itself (unknown closure size or free disk) | written into the machine's part of the Log tab; it goes on |
 | it is marked `public` (its name has to be typed) | left out of the plan: update it with `u` |
-| it does not answer a probe at its turn | refused: its health afterwards could not be told from before |
-| the cluster is not healthy when its turn comes (see below) | **its rolling group stops** |
-| `etcd = true` and a member's etcd is not ready, or cannot be read, when its turn comes (see below) | **its rolling group stops** |
-| `clan` fails, a drain fails, or it does not become healthy | **its rolling group stops** (the rest is skipped); other groups carry on |
+| it does not answer a probe at its turn | refused: its health afterwards could not be told from before. In a built-in group the rest of the group is skipped too |
+| the cluster is not healthy when its turn comes (see below) | **the whole run stops** |
+| `etcd = true` and a member's etcd is not ready, or cannot be read, when its turn comes (see below) | **the whole run stops** |
+| `clan` fails, a drain or an uncordon fails, or it does not become healthy | **the whole run stops**: nothing more starts (see below) |
+
+**After a failure nothing starts.** A machine whose update has begun (`clan` is running, or it is
+being waited for or uncordoned) finishes. One that is still being checked is skipped; one being
+drained has its drain cancelled, is uncordoned and is not updated (an uncordon that fails is named,
+`LEFT CORDONED`). Those not started are skipped. Each says `not started: <machine> failed (…)`.
 
 **Kubernetes** (`kubernetes = true`, or `drain` set). auspex talks to the API with your `kubectl`
 (on `PATH`; a supervised child like every program it runs) and a kubeconfig on this machine, not a
@@ -423,7 +478,7 @@ client of its own and not `kubectl` over ssh.
   skipped, with the reason), and so does a machine that is no node of the cluster (a node is named
   like its machine). So does a node that says `Ready` but whose kubelet has gone quiet (below).
   A machine that **is** a node of the cluster but has no rolling group, or only a group that does not
-  use the cluster (neither `kubernetes` nor `drain`), would update beside the cluster's group; the
+  use the cluster (neither `kubernetes` nor `drain`), could update beside the cluster's group; the
   plan says so in a `warning:` line naming it (and its group), and does not refuse anything. It
   looks at the machines of this roll only, and at node names as the cluster lists them.
 - **A kubelet that has gone quiet is not healthy.** A node whose kubelet stopped keeps
@@ -432,7 +487,7 @@ client of its own and not `kubectl` over ssh.
   the condition's own heartbeat is rewritten only every few minutes and says nothing about a live
   kubelet) is **more than 25 s older** than the newest lease of any node in the same read counts as
   not healthy (two missed renewals plus a margin for the read's own timing; the usual jitter of a
-  renewal or two is well inside it): it refuses the group in the plan and stops it before the next
+  renewal or two is well inside it): it refuses the group in the plan and stops the run before the next
   machine, with a sentence naming the node, the age and the node that is the reference (`node mars
   is Ready, but its kubelet has been silent for 30 s by luna's clock (the newest lease in this
   read)`). The age is node against node, never against this machine's clock, so a skew between the
@@ -446,7 +501,7 @@ client of its own and not `kubectl` over ssh.
   Log line says so.
 - **Before every machine** that uses the cluster, the nodes are read again (so also right after the
   `y`, for the first of each group, however long the plan sat on screen): any node that is `NotReady`
-  or cordoned, **whoever cordoned it**, stops the group, and a node is drained only when it was
+  or cordoned, **whoever cordoned it**, stops the whole run, and a node is drained only when it was
   schedulable a moment ago, which is what makes it auspex's to uncordon. A node someone else
   cordoned is never drained or uncordoned by auspex.
 - **etcd** (`etcd = true`, off by default; implies `kubernetes`). On RKE2 a control-plane node is an
@@ -455,7 +510,7 @@ client of its own and not `kubectl` over ssh.
   kube-system -l component=etcd`, one per member) and the nodes' `node-role.kubernetes.io/etcd`
   label, in the plan and again **before every machine of the group**: every labelled node must have
   an etcd pod that is `Running` and `Ready`, otherwise the group is refused in the plan, or its next
-  machine fails (**the group stops**) before anything is cordoned or drained. The rule is stricter
+  machine fails (**the whole run stops**) before anything is cordoned or drained. The rule is stricter
   than the quorum on purpose: *every* member, not "enough", and it applies to any machine of the
   group, members or not. What cannot be told counts as unhealthy: a pod list that cannot be read, no
   node with the label at all, an etcd pod on a node without it. After an update the machine is not
@@ -694,7 +749,7 @@ drain = false
 etcd = false
 
 [update]
-parallel = 2        # machines with no rolling tag updated at once by `U`
+parallel = 1        # machines updating at once in a whole run of `U` or `:update`
 
 [kubernetes]
 kubeconfig = "~/.kube/config"

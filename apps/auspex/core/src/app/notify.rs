@@ -68,8 +68,12 @@ pub(super) fn ended(
 }
 
 /// An update of all, whose run in the Log tab is `run`, is over and was not stopped.
-pub(super) fn rolled(counts: Counts, run: RequestId) -> Option<Command<Effect, Event>> {
-    Message::rollout(counts).map(|message| tell(message, Some(run)))
+pub(super) fn rolled(
+    counts: Counts,
+    tags: Vec<String>,
+    run: RequestId,
+) -> Option<Command<Effect, Event>> {
+    Message::rollout(counts, tags).map(|message| tell(message, Some(run)))
 }
 
 /// Run after every event.

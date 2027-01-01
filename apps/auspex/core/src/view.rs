@@ -92,7 +92,7 @@ pub struct ViewModel {
     pub mode: Mode,
     /// The action in progress, or the last one to end; `None` before the first.
     pub action: Option<ActionView>,
-    /// The update of all (`U`) in progress, or the last one to end; `None` before the first.
+    /// The run of `U` or `:update` in progress, or the last one to end; `None` before the first.
     pub roll: Option<RollView>,
     /// A question waiting for y or N.
     pub confirm: Option<ConfirmView>,
@@ -669,11 +669,13 @@ impl ActionView {
     }
 }
 
-/// The update of all (`U`) in progress, or the last one to end.
+/// The run of `U` or `:update` in progress, or the last one to end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollView {
     /// Where it is.
     pub status: RollStatus,
+    /// The run's name: `update all`, or `update tag=…`.
+    pub what: String,
     /// Every machine of the plan, in the order the plan lists them (rolling groups first, each in
     /// its own order, then the free machines), with where it is.
     pub machines: Vec<RollMachineView>,
@@ -737,7 +739,7 @@ pub enum RollState {
     Done,
     /// The checks (or the freeze) refused it; it was not touched and the roll went on.
     Refused(String),
-    /// It was started and failed: the rest of its rolling group was not started.
+    /// It was started and failed: nothing more of the run was started.
     Failed(String),
     /// Not started, because of what happened to another machine, or a quit.
     Skipped(String),

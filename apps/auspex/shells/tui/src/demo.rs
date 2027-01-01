@@ -1266,8 +1266,9 @@ impl Demo {
 }
 
 impl Demo {
-    /// `Effect::Kube`: the demo has no cluster (and none of its machines has a rolling tag, so
-    /// `U` never asks); a call that arrives anyway says so. A run with real adapters (a test with
+    /// `Effect::Kube`: the demo has no cluster. Its one built-in rolling tag is `k8s-master` (mars), whose
+    /// default rule does not use it, so `U` and `:update` never ask; a call that arrives anyway
+    /// says so. A run with real adapters (a test with
     /// a fake `kubectl`) asks them.
     pub(crate) async fn kube(
         &self,

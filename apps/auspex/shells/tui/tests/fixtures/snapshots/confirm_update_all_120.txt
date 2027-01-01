@@ -2,20 +2,20 @@
 │›✓    alfrost              in sync                  ││badges    ✓ in sync                                             │
 │ ✓    callisto             in sync                  ││status    in sync                                               │
 │ ✓⚠   cerberus             in sync                  ││reason    —                                                     │
-│ ↑    cypramundi           update pending           ││host      root@203.0.113.7 (inventory deploy.targetHost)        │
-│ ?    deimos        ┌ confirm ───────────────────────────────────────────────────────────────────┐                    │
-│ ✓    europa        │update 2 machines:                                                          │                    │
-│ ✓⟳   ganymede      │fleet repository: HEAD 5e1f0c9a47b3                                         │1.20261101.6a2f1c0  │
-│ ✓    genetor       │in parallel, at most 2 at a time: luna, sol                                 │1.20261101.6a2f1c0  │
-│ ✓    io            │at most 2 machines updating at once: 2 of the machines in parallel          │                    │
-│ ↑◆   luna          │skipped cypramundi: marked public: its name has to be typed, so update it   │                    │
-│ ✗⚠   mars          │  with u                                                                    │                    │
-│ ✓    mechanicus-for│warning: the access options of 2 of these machines were not compared (U     │D                   │
-│ ✓    phobos        │  only uses what u or d already asked for), so a lockout risk there is not  │                    │
-│ ↑◆   sol           │  known                                                                     │GiB free            │
-│ ✓⚠   terra         │each machine is checked at its turn: a refusal skips it, a failure stops    │                    │
-│ ✓    titan         │  its rolling group, and a fleet repository that is not as it was at the y  │                    │
-│ ✗    triton        │  (a new warning, another commit, other uncommitted changes) refuses it     │eus)                │
+│ ↑    cypramundi    ┌ confirm ───────────────────────────────────────────────────────────────────┐.targetHost)        │
+│ ?    deimos        │update 2 machines:                                                          │                    │
+│ ✓    europa        │fleet repository: HEAD 5e1f0c9a47b3                                         │                    │
+│ ✓⟳   ganymede      │no rolling tag: luna, sol                                                   │1.20261101.6a2f1c0  │
+│ ✓    genetor       │at most 1 machine updating at once over the whole run (parallel = 1)        │1.20261101.6a2f1c0  │
+│ ✓    io            │skipped cypramundi: marked public: its name has to be typed, so update it   │                    │
+│ ↑◆   luna          │  with u                                                                    │                    │
+│ ✗⚠   mars          │warning: the access options of 2 of these machines were not compared (U     │                    │
+│ ✓    mechanicus-for│  only uses what u or d already asked for), so a lockout risk there is not  │D                   │
+│ ✓    phobos        │  known                                                                     │                    │
+│ ↑◆   sol           │each machine is checked at its turn: a refusal skips it, the first failure  │GiB free            │
+│ ✓⚠   terra         │  stops the whole run (only an update already begun finishes), and a fleet  │                    │
+│ ✓    titan         │  repository that is not as it was at the y (a new warning, another commit, │                    │
+│ ✗    triton        │  other uncommitted changes) refuses it                                     │eus)                │
 │ !    vulcan        │                                                                            │                    │
 │                    │update 2 machines as listed above? y/N                                      │                    │
 │                    │                                                                            │                    │
