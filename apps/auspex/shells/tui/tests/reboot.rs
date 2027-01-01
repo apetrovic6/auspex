@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use auspex_core::{ActionEnd, ActionResult, ActionStatus, ConfirmKind, Event, ViewModel};
 use auspex_effects::deploylog::{
-    Action, ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, Identity, OpenParams,
+    Action, ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult,
 };
 use auspex_effects::freeze::FreezeStore;
 use auspex_effects::reboot::RebootEnd;
@@ -28,14 +28,6 @@ use common::{
 };
 
 const FLEET: &str = "/fleet";
-
-fn identity() -> Identity {
-    Identity {
-        who: "tester".to_owned(),
-        host: "testhost".to_owned(),
-        auspex_version: "0.0.0-test".to_owned(),
-    }
-}
 
 struct World {
     dir: tempfile::TempDir,
@@ -65,11 +57,10 @@ async fn build(ssh: Option<(&Tools, &str)>, mut demo: Demo) -> World {
     }
     let shell = Shell::new(Backend::Demo(demo), Log::memory(), Duration::from_secs(120));
     let db = dir.path().join("state").join("log.sqlite");
-    shell.set_action_log(OpenParams::new(
-        db.clone(),
-        identity(),
-        fleet.path().to_path_buf(),
-    ));
+    common::use_log(
+        &shell,
+        common::log_params(db.clone(), fleet.path().to_path_buf()),
+    );
     shell.set_freeze_store(FreezeStore::new(
         dir.path().join("freeze").join("state.toml"),
         FLEET.to_owned(),
@@ -135,7 +126,7 @@ async fn ended(shell: &Arc<Shell>) -> ActionEnd {
 
 /// The machine's one row, once it is finished.
 async fn row(db: &Path, fleet: &Path, machine: &str) -> Action {
-    let open = || OpenParams::new(db.to_path_buf(), identity(), fleet.to_path_buf());
+    let open = || common::log_params(db.to_path_buf(), fleet.to_path_buf());
     let start = std::time::Instant::now();
     loop {
         let log = ActionLog::open(open()).await.expect("the log opens");

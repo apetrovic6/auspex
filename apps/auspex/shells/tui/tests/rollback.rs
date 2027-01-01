@@ -15,7 +15,7 @@ use std::time::Duration;
 use auspex_core::{
     ActionStatus, Event, GenerationsState, OfferTrouble, OfferView, OfferedGeneration, ViewModel,
 };
-use auspex_effects::deploylog::{ActionLog, Identity, OpenParams};
+use auspex_effects::deploylog::ActionLog;
 use auspex_effects::freeze::FreezeStore;
 use auspex_tui::backend::{Backend, Real};
 use auspex_tui::demo::{self, Demo};
@@ -74,16 +74,10 @@ printf '%s\n' "$s" | @sh@ -s"#,
     };
     let shell = Shell::new(Backend::Demo(demo), Log::memory(), Duration::from_secs(120));
     let db = dir.path().join("state").join("log.sqlite");
-    let identity = || Identity {
-        who: "tester".to_owned(),
-        host: "testhost".to_owned(),
-        auspex_version: "0.0.0-test".to_owned(),
-    };
-    shell.set_action_log(OpenParams::new(
-        db.clone(),
-        identity(),
-        fleet.path().to_path_buf(),
-    ));
+    common::use_log(
+        &shell,
+        common::log_params(db.clone(), fleet.path().to_path_buf()),
+    );
     shell.set_freeze_store(FreezeStore::new(
         dir.path().join("freeze").join("state.toml"),
         FLEET.to_owned(),
@@ -153,13 +147,9 @@ printf '%s\n' "$s" | @sh@ -s"#,
 
     let start = std::time::Instant::now();
     loop {
-        let log = ActionLog::open(OpenParams::new(
-            db.clone(),
-            identity(),
-            fleet.path().to_path_buf(),
-        ))
-        .await
-        .expect("the log opens");
+        let log = ActionLog::open(common::log_params(db.clone(), fleet.path().to_path_buf()))
+            .await
+            .expect("the log opens");
         let rows = log.recent(&machine, 10).await.expect("the log reads");
         log.close().await;
         if rows.len() == 1 && rows[0].result.is_some() {

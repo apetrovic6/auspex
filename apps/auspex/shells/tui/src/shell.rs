@@ -222,6 +222,10 @@ pub struct Shell {
     left_lines: OnceLock<Vec<String>>,
     /// How many rows' tasks are not done with the log yet.
     at_the_log: Arc<AtomicUsize>,
+    /// Every task that writes the action log, for the second wait of [`Shell::shutdown`].
+    log_tasks: TaskTracker,
+    /// How long a quit waits for the log's writes ([`REAP_GRACE`]; tests lengthen it).
+    log_grace: Mutex<Duration>,
     /// The id of each deploy's row, by [`DeployedNote::action`], sent once the row is finished:
     /// where what the deploy made is written ([`Shell::record_deployed`]).
     made: Mutex<HashMap<RequestId, oneshot::Receiver<ActionId>>>,
@@ -289,6 +293,8 @@ impl Shell {
             left: CancellationToken::new(),
             left_lines: OnceLock::new(),
             at_the_log: Arc::default(),
+            log_tasks: TaskTracker::new(),
+            log_grace: Mutex::new(REAP_GRACE),
             made: Mutex::new(HashMap::new()),
             view_ssh: Semaphore::new(1),
             unit_journals: Arc::new(Semaphore::new(MAX_UNIT_JOURNALS)),
@@ -596,6 +602,12 @@ impl Shell {
         {
             self.log
                 .line("some adapter calls did not finish within the grace period");
+        }
+        // Nothing with the product's grace, which the wait above has used up.
+        let more = lock(&self.log_grace).saturating_sub(REAP_GRACE);
+        if !more.is_zero() {
+            self.log_tasks.close();
+            let _ = tokio::time::timeout(more, self.log_tasks.wait()).await;
         }
         // After the rest: an action's end may have sent one just now.
         self.notifier.drain().await;
@@ -1012,7 +1024,7 @@ impl Shell {
             return;
         };
         let shell = Arc::clone(self);
-        self.tasks.spawn(async move {
+        self.spawn_log_task(async move {
             // No row (not logged) sends nothing.
             let Ok(id) = row.await else {
                 return;
@@ -1393,6 +1405,13 @@ impl Shell {
         *lock(&self.last_resort_bound) = bound;
     }
 
+    /// Lengthens (for a test) how long a quit waits for the action log's writes, in
+    /// [`Shell::shutdown`] and [`Shell::record_left`]: a stalled disk must not fail a test that
+    /// is not about that bound. The wait for the adapters stays [`REAP_GRACE`].
+    pub fn set_log_grace(&self, grace: Duration) {
+        *lock(&self.log_grace) = grace;
+    }
+
     /// Nodes auspex could not give back, and nodes it left cordoned on purpose, each with the
     /// command that uncordons it: what the caller says loudly on the way out.
     #[must_use]
@@ -1429,6 +1448,12 @@ impl Shell {
             .flatten()
     }
 
+    /// Spawns a task that writes the action log: in `tasks`, so that a quit waits for it, and in
+    /// `log_tasks`, for a test's longer wait. Every such task goes through here.
+    fn spawn_log_task(&self, task: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.spawn(self.log_tasks.track_future(task));
+    }
+
     /// At startup: closes, as interrupted, the rows an earlier auspex left open (it crashed, was
     /// killed, or quit while a log write was still waiting), so they do not read as running for
     /// ever to whatever reads the file without looking at processes. The log decides which
@@ -1443,7 +1468,7 @@ impl Shell {
             return;
         };
         let shell = Arc::clone(self);
-        self.tasks.spawn(async move {
+        self.spawn_log_task(async move {
             if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
                 return;
             }
@@ -1509,7 +1534,7 @@ impl Shell {
             lock(&self.made).insert(deploy, row);
         }
         let at_the_log = AtTheLog::new(&self.at_the_log);
-        self.tasks.spawn(async move {
+        self.spawn_log_task(async move {
             let _at_the_log = at_the_log;
             let Some(log) = shell.action_log().await else {
                 return;
@@ -1579,7 +1604,7 @@ impl Shell {
         // After the sends above, which the rows' tasks then see first.
         let _ = self.left_lines.set(lines.to_vec());
         self.left.cancel();
-        let until = std::time::Instant::now() + REAP_GRACE;
+        let until = std::time::Instant::now() + *lock(&self.log_grace);
         while self.at_the_log.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -3062,6 +3087,136 @@ mod tests {
         assert!(why.starts_with("journal query timed out after 1s"), "{why}");
     }
 
+    /// The log's limits for a test that is not about them: a stalled disk holds SQLite's lock
+    /// past the product's (AUS-61). The integration tests' `common::log_params`.
+    fn patient(params: OpenParams) -> OpenParams {
+        OpenParams {
+            busy_timeout: PATIENT,
+            call_timeout: PATIENT,
+            ..params
+        }
+    }
+    const PATIENT: Duration = Duration::from_secs(300);
+
+    /// [`Shell::set_action_log`], and a quit that waits as long for the rows.
+    fn use_log(shell: &Shell, params: &OpenParams) {
+        shell.set_log_grace(PATIENT);
+        shell.set_action_log(params.clone());
+    }
+
+    // What a quit owes the log (AUS-61). The integration tests lengthen the wait, so that a
+    // stalled disk does not fail them; these hold the product to its own, with no disk.
+
+    /// A shell as the product makes it, as far as the log's tasks go.
+    fn bare_shell() -> Arc<Shell> {
+        Shell::new(
+            Backend::Demo(crate::demo::Demo::default()),
+            Log::memory(),
+            Duration::from_secs(1),
+        )
+    }
+
+    #[test]
+    fn a_new_shell_waits_for_the_log_as_long_as_for_the_adapters() {
+        assert_eq!(*lock(&bare_shell().log_grace), REAP_GRACE);
+    }
+
+    /// The tasks a quit waits for, and those among them that write the log. Nothing has been
+    /// awaited since the spawn, so none of them has run.
+    fn counted(shell: &Shell) -> (usize, usize) {
+        (shell.tasks.len(), shell.log_tasks.len())
+    }
+
+    #[tokio::test]
+    async fn the_task_of_a_row_is_one_a_quit_waits_for() {
+        let shell = bare_shell();
+        let _sender = shell.log_row(
+            NewAction {
+                kind: LoggedKind::Reboot,
+                machine: "luna".to_owned(),
+                fleet_commit: None,
+                fleet_dirty: None,
+            },
+            None,
+        );
+        assert_eq!(counted(&shell), (1, 1));
+        assert_eq!(shell.at_the_log.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_task_of_what_a_deploy_made_is_one_a_quit_waits_for() {
+        let shell = bare_shell();
+        let (_written, row) = oneshot::channel();
+        lock(&shell.made).insert(RequestId(1), row);
+        shell.record_deployed(DeployedNote {
+            action: RequestId(1),
+            machine: "luna".to_owned(),
+            system: auspex_domain::observe::StorePath::new(MADE).unwrap(),
+            revision: None,
+        });
+        assert_eq!(counted(&shell), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn the_task_that_closes_old_rows_is_one_a_quit_waits_for() {
+        let shell = bare_shell();
+        shell.set_action_log(OpenParams::new(
+            std::path::PathBuf::from("/nonexistent-auspex-test/log.sqlite"),
+            Identity::current("test"),
+            std::path::PathBuf::from("/nonexistent-auspex-test-fleet"),
+        ));
+        shell.close_interrupted_rows();
+        assert_eq!(counted(&shell), (1, 1));
+    }
+
+    /// A quit with a log task that takes `takes`: how long the quit took, and whether the task
+    /// had ended by then. On tokio's paused clock.
+    async fn quit_beside_a_log_task(takes: Duration) -> (Duration, bool) {
+        let shell = bare_shell();
+        let ended = Arc::new(AtomicBool::new(false));
+        let end = Arc::clone(&ended);
+        shell.spawn_log_task(async move {
+            tokio::time::sleep(takes).await;
+            end.store(true, Ordering::SeqCst);
+        });
+        let began = tokio::time::Instant::now();
+        shell.shutdown().await;
+        (began.elapsed(), ended.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quit_waits_for_a_log_task_that_ends_within_the_grace() {
+        let (_, ended) = quit_beside_a_log_task(REAP_GRACE * 4 / 5).await;
+        assert!(ended);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quit_gives_up_on_a_log_task_at_the_grace() {
+        let (took, ended) = quit_beside_a_log_task(REAP_GRACE * 1000).await;
+        assert!(!ended);
+        assert!(
+            took >= REAP_GRACE && took < REAP_GRACE + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+
+    /// The panic hook's wait, for a row that is still being written: a task holds its count of
+    /// `at_the_log` until it is done, as a row's task does (above).
+    #[tokio::test]
+    async fn a_loop_panic_waits_for_a_row_that_is_still_being_written() {
+        let shell = bare_shell();
+        let writing = AtTheLog::new(&shell.at_the_log);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(writing);
+        });
+
+        shell.record_left(&[]);
+
+        assert_eq!(shell.at_the_log.load(Ordering::SeqCst), 0);
+        writer.join().unwrap();
+    }
+
     /// A shell over the real adapters, with `ssh` as the fake and a log in `dir`.
     #[cfg(unix)]
     fn history_over(dir: &std::path::Path, ssh: &str, nix: &str) -> Arc<Shell> {
@@ -3074,11 +3229,14 @@ mod tests {
             Log::memory(),
             Duration::from_secs(1),
         );
-        shell.set_action_log(OpenParams::new(
-            dir.join("state/log.sqlite"),
-            auspex_effects::deploylog::Identity::current("test"),
-            std::path::PathBuf::from("/nonexistent-auspex-test-fleet"),
-        ));
+        use_log(
+            &shell,
+            &patient(OpenParams::new(
+                dir.join("state/log.sqlite"),
+                auspex_effects::deploylog::Identity::current("test"),
+                std::path::PathBuf::from("/nonexistent-auspex-test-fleet"),
+            )),
+        );
         shell
     }
 
@@ -3550,7 +3708,7 @@ if [ ! -e '{first}' ]; then : > '{first}'; exec sleep 300; fi
     }
 
     fn logged_shell(dir: &std::path::Path) -> (Arc<Shell>, OpenParams) {
-        let params = OpenParams::new(
+        let params = patient(OpenParams::new(
             dir.join("state").join("log.sqlite"),
             Identity {
                 who: "tester".to_owned(),
@@ -3559,13 +3717,13 @@ if [ ! -e '{first}' ]; then : > '{first}'; exec sleep 300; fi
             },
             // Not the log's own place: the log refuses to live in the fleet's repository.
             dir.join("fleet"),
-        );
+        ));
         let shell = Shell::new(
             Backend::Demo(crate::demo::Demo::default()),
             Log::memory(),
             Duration::from_secs(1),
         );
-        shell.set_action_log(params.clone());
+        use_log(&shell, &params);
         (shell, params)
     }
 
@@ -3665,7 +3823,7 @@ exec sleep 60"#,
             Duration::from_secs(1),
         );
         let (_, params) = logged_shell(dir);
-        shell.set_action_log(params.clone());
+        use_log(&shell, &params);
         let store = auspex_domain::observe::StorePath::new(MADE).unwrap();
         let op = auspex_core::effects::ActionRequest {
             wait_seconds: 1,

@@ -22,7 +22,7 @@ use std::time::Duration;
 use auspex_core::{ConfirmKind, Event, RollState, RollStatus, ViewModel};
 use auspex_domain::roll::RollRule;
 use auspex_effects::deploylog::{
-    ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult, Identity, OpenParams,
+    ActionKind as LoggedKind, ActionLog, ActionResult as LoggedResult,
 };
 use auspex_effects::freeze::FreezeStore;
 use auspex_tui::backend::{Backend, Real};
@@ -91,14 +91,6 @@ fn lines(p: &Path) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
-}
-
-fn identity() -> Identity {
-    Identity {
-        who: "tester".to_owned(),
-        host: "testhost".to_owned(),
-        auspex_version: "0.0.0-test".to_owned(),
-    }
 }
 
 const NODES_READY: &str = r#"{"items":[
@@ -321,11 +313,10 @@ fn world_polling(
     });
     let shell = Shell::new(backend, Log::memory(), Duration::from_secs(120));
     let db = dir.path().join("state").join("log.sqlite");
-    shell.set_action_log(OpenParams::new(
-        db.clone(),
-        identity(),
-        fleet.path().to_path_buf(),
-    ));
+    common::use_log(
+        &shell,
+        common::log_params(db.clone(), fleet.path().to_path_buf()),
+    );
     if let Some(state) = state {
         shell.set_freeze_store(FreezeStore::new(
             state.join("state.toml"),
@@ -450,13 +441,9 @@ fn most_at_once(events: &[String], only: &[&str]) -> usize {
 }
 
 async fn rows(db: &Path, fleet: &Path, machine: &str) -> Vec<auspex_effects::deploylog::Action> {
-    let log = ActionLog::open(OpenParams::new(
-        db.to_path_buf(),
-        identity(),
-        fleet.to_path_buf(),
-    ))
-    .await
-    .expect("the log opens");
+    let log = ActionLog::open(common::log_params(db.to_path_buf(), fleet.to_path_buf()))
+        .await
+        .expect("the log opens");
     let rows = log.recent(machine, 10).await.expect("the log reads");
     log.close().await;
     rows
@@ -592,13 +579,7 @@ async fn a_log_that_blocks_does_not_hold_up_a_roll() {
         kube_rule(false),
         20,
     );
-    let params = OpenParams::new(w.db.clone(), identity(), w.fleet.path().to_path_buf());
-    made_log(params.clone()).await;
-    w.shell.set_action_log(OpenParams {
-        busy_timeout: PATIENT,
-        call_timeout: PATIENT,
-        ..params
-    });
+    made_log(common::log_params(w.db.clone(), w.fleet.path())).await;
     let (release, holder) = hold_write_lock(&w.db);
     settled(&w.shell).await;
     act_on(&w.shell);
@@ -634,9 +615,8 @@ async fn a_log_that_fails_neither_stops_nor_fails_a_roll() {
         kube_rule(false),
         20,
     );
-    made_log(OpenParams::new(
+    made_log(common::log_params(
         w.db.clone(),
-        identity(),
         w.fleet.path().to_path_buf(),
     ))
     .await;
@@ -1099,6 +1079,8 @@ async fn a_second_signal_cuts_the_grace_short_and_a_hung_uncordon_is_killed_and_
     );
     let w = world(&t, &clan_body("0.1"), &kubectl, kube_rule(true), READY);
     w.shell.set_last_resort_bound(Duration::from_secs(1));
+    // How long leaving takes is what is tested, so the quit waits for the log as the product does.
+    w.shell.set_log_grace(auspex_tui::shell::REAP_GRACE);
     settled(&w.shell).await;
     act_on(&w.shell);
     roll(&w.shell).await;
@@ -1129,8 +1111,18 @@ async fn a_second_signal_cuts_the_grace_short_and_a_hung_uncordon_is_killed_and_
         "{report:?}"
     );
     // MF, and N7 from the other side: the row was held open (the core never ended luna), is closed
-    // as interrupted, and names the node, because it really is left cordoned.
-    let r = rows(&w.db, w.fleet.path(), "luna").await;
+    // as interrupted, and names the node, because it really is left cordoned. A slow disk may
+    // still be writing it after the product's wait: waited for here, off the clock above. That
+    // a row is written when the quit returns is held by `shell`'s unit tests of the quit
+    // (`a_quit_waits_for_a_log_task…` and the tests that count each log task).
+    let waiting = std::time::Instant::now();
+    let r = loop {
+        let r = rows(&w.db, w.fleet.path(), "luna").await;
+        if r.iter().any(|a| a.result.is_some()) || waiting.elapsed() >= PATIENT {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(r.len(), 1, "{r:?}");
     assert_eq!(r[0].result, Some(LoggedResult::Interrupted), "{r:?}");
     let detail = r[0].detail.clone().unwrap_or_default();
@@ -2184,11 +2176,10 @@ fn world_whose_head_moves_after_the_plan(t: &Tools, rule: RollRule) -> World {
     });
     let shell = Shell::new(backend, Log::memory(), Duration::from_secs(120));
     let db = dir.path().join("state").join("log.sqlite");
-    shell.set_action_log(OpenParams::new(
-        db.clone(),
-        identity(),
-        fleet.path().to_path_buf(),
-    ));
+    common::use_log(
+        &shell,
+        common::log_params(db.clone(), fleet.path().to_path_buf()),
+    );
     let mut config = demo::config();
     fleet.path().to_str().unwrap().clone_into(&mut config.flake);
     config.public_machines.clear();

@@ -59,7 +59,8 @@ pub struct Settings {
     /// `[theme] file`, with a leading `~/` expanded, or `None` for the terminal's ANSI 16.
     pub theme_file: Option<PathBuf>,
     /// `[rolling.<tag>]`: machines carrying one of these tags update one at a time under `U` and
-    /// `:update` (`k8s-master` does with no entry).
+    /// `:update` (`k8s-master` and `taghmata` do with no entry:
+    /// [`auspex_core::config::ALWAYS_ROLLING`]).
     pub rolling: RollRules,
     /// `[update]`.
     pub update: UpdateSettings,

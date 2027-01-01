@@ -576,11 +576,10 @@ fn the_tui_closes_rows_an_earlier_auspex_left_open_at_startup() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let log = ActionLog::open(OpenParams::new(
-            db.clone(),
-            Identity::current("0.0.0-earlier"),
-            dir.path().join("fleet"),
-        ))
+        let log = ActionLog::open(OpenParams {
+            identity: Identity::current("0.0.0-earlier"),
+            ..common::log_params(db.clone(), dir.path().join("fleet"))
+        })
         .await
         .unwrap();
         log.start(NewAction {
@@ -594,15 +593,13 @@ fn the_tui_closes_rows_an_earlier_auspex_left_open_at_startup() {
         log.close().await;
     });
     let row = |db: &Path| -> (Option<String>, Option<String>) {
-        rusqlite::Connection::open(db)
-            .unwrap()
+        common::raw(db)
             .query_row("SELECT result, detail FROM actions", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap()
     };
-    rusqlite::Connection::open(&db)
-        .unwrap()
+    common::raw(&db)
         .execute("UPDATE actions SET pid_start = 'gone/1'", [])
         .unwrap();
     assert_eq!(row(&db), (None, None));
