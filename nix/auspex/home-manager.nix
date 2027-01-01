@@ -69,7 +69,7 @@ let
       value;
   # Except inside `rolling`: a tag with no keys is the rule "these machines update one at a time",
   # with the defaults, and pruning it away (as an empty section is) silently made its machines
-  # free, updated `update.parallel` at a time. It is written as `[rolling.<tag>]`.
+  # free, updated beside each other. It is written as `[rolling.<tag>]`.
   pruned =
     prune cfg.settings
     // lib.optionalAttrs (cfg.settings.rolling != { }) {
@@ -211,16 +211,16 @@ in
         };
         rolling = mkOption {
           default = { };
-          description = "Rolling tags for `U` (update every machine with an update pending), keyed by tag name. Machines that share any of these tags never update at the same time: one after another, in name order, however the tags overlap.";
+          description = "Rolling tags for `U` and `:update` (update the machines with an update pending), keyed by tag name. Machines that share any of these tags never update at the same time: one after another, in name order, however the tags overlap. `k8s-master` is a rolling tag even with no entry here; an entry for it changes its settings but cannot turn the rule off.";
           type = types.attrsOf (table {
             kubernetes = optional types.bool "The tag's machines are nodes of a Kubernetes cluster (default false): before the roll starts, refuse it if any node is NotReady or cordoned, and between machines wait until the updated machine's node is Ready. Needs a kubeconfig (kubernetes.kubeconfig).";
-            drain = optional types.bool "Cordon and drain the node before its machine is updated and uncordon it after (default false: a NixOS switch does not reboot the node, and RKE2's containers survive a restart of the service). A failed or timed-out drain stops the roll and leaves the node uncordoned.";
+            drain = optional types.bool "Cordon and drain the node before its machine is updated and uncordon it after (default false: a NixOS switch does not reboot the node, and RKE2's containers survive a restart of the service). A failed or timed-out drain stops the whole run and leaves the node uncordoned.";
             drain_timeout = timeout "kubectl drain's --timeout, in seconds (default 600).";
-            etcd = optional types.bool "The tag's machines are the control plane of an RKE2 cluster (default false; implies kubernetes): before the roll and before every machine, refuse unless every etcd member (a node labelled node-role.kubernetes.io/etcd) has a Ready etcd pod in kube-system, and wait for the updated machine's etcd pod to be Ready again. Anything that cannot be read counts as unhealthy, and an unhealthy etcd stops the tag's roll. Leave it off for a cluster with no etcd pods (k3s with sqlite, managed, external etcd). Verify RKE2's etcd readinessProbe on your cluster before relying on it (see the auspex README).";
+            etcd = optional types.bool "The tag's machines are the control plane of an RKE2 cluster (default false; implies kubernetes): before the roll and before every machine, refuse unless every etcd member (a node labelled node-role.kubernetes.io/etcd) has a Ready etcd pod in kube-system, and wait for the updated machine's etcd pod to be Ready again. Anything that cannot be read counts as unhealthy, and an unhealthy etcd stops the whole run. Leave it off for a cluster with no etcd pods (k3s with sqlite, managed, external etcd). Verify RKE2's etcd readinessProbe on your cluster before relying on it (see the auspex README).";
           });
         };
         update = section {
-          parallel = optional (types.ints.between 1 16) "How many machines with no rolling tag `U` updates at once (default 2): clan builds locally and copies each closure.";
+          parallel = optional (types.ints.between 1 16) "The most machines `U` or `:update` has updating at once in the whole run, rolling groups included (default 1): clan builds locally and copies each closure. Before AUS-59 it counted only the machines with no rolling tag, and defaulted to 2.";
           ready_timeout = timeout "How long `U` waits for an updated machine to be healthy (and its node Ready) before it gives the machine up, in seconds (default 600). `update.poll_interval` must not be more than it.";
           poll_interval = optional (types.ints.between 1 60) "How often `U` looks again while it waits for an updated machine (and its node) to be healthy, in seconds (default 5). Must not be more than ready_timeout (checked here when both are set); left unset it is 5, or ready_timeout when that is shorter.";
         };

@@ -12,7 +12,7 @@
 //! tagged `a` with everything tagged `b`. (The fleet this was written for has three etcd members
 //! in one cluster carrying overlapping tags: two of them updating at once could cost the quorum,
 //! and "different tags, so in parallel" would have allowed exactly that.) Machines with no rolling
-//! tag are *free*: the core updates a few of them at a time.
+//! tag are *free*. How many machines update at once, over the whole run, is the core's.
 //!
 //! # Kubernetes
 //!
@@ -137,7 +137,7 @@ impl Group {
 pub struct Plan {
     /// Rolling groups, ordered by their first machine's name.
     pub groups: Vec<Group>,
-    /// Machines in no group, sorted: updated a few at a time.
+    /// Machines in no group, sorted.
     pub free: Vec<String>,
 }
 
@@ -841,7 +841,7 @@ pub fn failed_units(probe: &ProbeOutcome) -> Option<Vec<String>> {
 ///
 /// `baseline` is the machine's failed units when its turn began. A unit that was already failed
 /// is not the update's doing (and would otherwise fail the machine on every roll, for as long as
-/// someone leaves it failed); a unit that is newly failed is, and stops the group. `degraded` is
+/// someone leaves it failed); a unit that is newly failed is, and stops the run. `degraded` is
 /// accepted only when every failed unit is in the baseline, and never when the list could not be
 /// read. `starting` and an unreadable systemd state on a NixOS machine are "not yet".
 ///

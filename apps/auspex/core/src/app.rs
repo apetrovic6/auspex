@@ -504,9 +504,12 @@ pub enum Event {
     /// Update the selected machine (`u`). Act mode only; asks "update luna to …? y/N" first.
     UpdateSelected,
     /// Update every machine with an update pending, rolling per tag (`U`). Act mode only; asks
-    /// one question for the whole plan (the order, what runs in parallel, what is skipped), and
+    /// one question for the whole plan (the order, how many at once, what is skipped), and
     /// each machine is checked at its turn. See `app/roll.rs`.
     UpdateAll,
+    /// The words after `:update` (`tag=<t>`…, `parallel=<n>`): [`Event::UpdateAll`] over the
+    /// machines with every one of the tags. No word explains the command and does nothing.
+    UpdateCommand(Vec<String>),
     /// Build the selected machine's pending system here (`b`). Changes nothing on any machine,
     /// so it needs no act mode; refused for another system's machine.
     BuildSelected,
@@ -1393,6 +1396,7 @@ fn route(event: Event, model: &mut Model) -> Command<Effect, Event> {
         | Event::Watched { .. }
         | Event::OfferGenerations { .. }
         | Event::UpdateAll
+        | Event::UpdateCommand(_)
         | Event::KubeAnswered { .. }
         | Event::AwaitAnswered { .. }
         | Event::TreeChecked { .. }
@@ -2508,6 +2512,7 @@ fn view_update(model: &mut Model, event: Event) {
         | Event::AddressesResolved { .. }
         | Event::ToggleAct
         | Event::UpdateAll
+        | Event::UpdateCommand(_)
         | Event::KubeAnswered { .. }
         | Event::AwaitAnswered { .. }
         | Event::TreeChecked { .. }

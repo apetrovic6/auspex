@@ -373,7 +373,6 @@ fn confirm_view(model: &Model, confirm: &Confirm) -> ConfirmView {
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "one question per kind")]
 fn question(model: &Model, confirm: &Confirm) -> String {
     match confirm {
         Confirm::Act => "turn on act mode? updates will be possible. y/N".to_owned(),
@@ -439,13 +438,7 @@ fn question(model: &Model, confirm: &Confirm) -> String {
         Confirm::CheckingCluster { .. } => {
             "looking at the cluster and the fleet repository before the update of all is planned… any key cancels".to_owned()
         }
-        Confirm::UpdateAll(planned) => {
-            let n = planned.machines();
-            format!(
-                "update {n} machine{} as listed above? y/N",
-                if n == 1 { "" } else { "s" }
-            )
-        }
+        Confirm::UpdateAll(planned) => planned.question(),
         Confirm::Preview { machine, .. } => {
             format!("preview what the update of {machine} would restart? y/N")
         }
@@ -1967,7 +1960,8 @@ pub(super) fn event(model: &mut Model, event: Event) -> Command<Effect, Event> {
             commands.push(render());
             Command::all(commands)
         }
-        Event::UpdateAll => roll::request(model),
+        Event::UpdateAll => roll::request(model, Vec::new(), None),
+        Event::UpdateCommand(words) => roll::command(model, &words),
         Event::KubeAnswered { id, answer } => {
             roll::kube_answered(model, id, &answer).unwrap_or_else(Command::done)
         }

@@ -59,7 +59,7 @@ pub struct Config {
     pub watch_seconds: u64,
     /// Which machines are frozen: declared in `config.toml` and saved by `f` (see [`FreezeConfig`]).
     pub freeze: FreezeConfig,
-    /// How `U` rolls: which tags update one at a time, and how many other machines at once.
+    /// How `U` rolls: which tags update one at a time, and how many machines at once.
     pub rolling: RollingConfig,
     /// Counting the commits that touch a behind machine's files (`behind.files`), or `None`
     /// for not at all (the default: a core that is not told to never asks).
@@ -191,9 +191,11 @@ impl Default for SavedFreezes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollingConfig {
     /// The rolling tags and what each one asks for. Machines that share any of these tags never
-    /// update at the same time ([`auspex_domain::roll::plan`]). Empty: every machine is free.
+    /// update at the same time ([`auspex_domain::roll::plan`]). [`ALWAYS_ROLLING`] is one whether
+    /// or not it is here.
     pub rules: auspex_domain::roll::RollRules,
-    /// How many machines with no rolling tag update at once (`update.parallel`). At least 1.
+    /// The most machines in their turn at once in a whole run, rolling groups included
+    /// (`update.parallel`). At least 1.
     pub parallel: usize,
     /// How long to wait for an updated machine to be healthy (and its node `Ready`) before the
     /// roll gives up on it (`update.ready_timeout`), in seconds.
@@ -208,7 +210,15 @@ pub struct RollingConfig {
 }
 
 /// `update.parallel` when the config says nothing.
-pub const DEFAULT_PARALLEL: usize = 2;
+pub const DEFAULT_PARALLEL: usize = 1;
+
+/// The most machines at once that `update.parallel` or `:update parallel=` may name: each is a
+/// local build and a copy.
+pub const MAX_PARALLEL: usize = 16;
+
+/// A rolling tag even when the configuration says nothing: two control-plane machines never
+/// update together. `[rolling.k8s-master]` gives it other settings.
+pub const ALWAYS_ROLLING: &str = "k8s-master";
 
 /// `update.poll_interval` when the config says nothing: 5 seconds.
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 5;

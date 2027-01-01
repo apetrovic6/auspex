@@ -3,10 +3,9 @@
 ┌ confirm ─────────────────────────────┐
 │update 2 machines:                    │
 │fleet repository: HEAD 5e1f0c9a47b3   │
-│in parallel, at most 2 at a time:     │
-│  luna, sol                           │
-│at most 2 machines updating at once:  │
-│  2 of the machines in parallel       │
+│no rolling tag: luna, sol             │
+│at most 1 machine updating at once    │
+│  over the whole run (parallel = 1)   │
 │skipped cypramundi: marked public:    │
 │  its name has to be typed, so update │
 │  it with u                           │
@@ -16,10 +15,10 @@
 │  for), so a lockout risk there is not│
 │  known                               │
 │each machine is checked at its turn:  │
-│  a refusal skips it, a failure stops │
-│  its rolling group, and a fleet      │
-│  repository that is not as it was at │
-│  the y (a new warning, another       │
+│  a refusal skips it, the first       │
+│  failure stops the whole run, and a  │
+│  fleet repository that is not as it  │
+│  was at the y (a new warning, another│
 │  commit, other uncommitted changes)  │
 │  refuses it                          │
 │                                      │
@@ -28,6 +27,7 @@
 │                                      │
 │y confirms; any other key cancels     │
 └──────────────────────────────────────┘
+│                                      │
 │                                      │
 └──────────────────────────────────────┘
 log: eval results stored in the cache: …

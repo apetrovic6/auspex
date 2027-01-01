@@ -190,9 +190,17 @@ fn the_command_prompt_knows_q_and_refresh_only() {
     };
     assert_eq!(cmd(&mut i, "q"), ev(&[Event::Quit]));
     assert_eq!(cmd(&mut i, "refresh"), ev(&[Event::Refresh]));
-    assert_eq!(cmd(&mut i, "update terra"), NOTHING);
+    // The words go to the core, which explains what it does not understand.
+    assert_eq!(
+        cmd(&mut i, "update tag=a parallel=2"),
+        ev(&[Event::UpdateCommand(vec![
+            "tag=a".to_owned(),
+            "parallel=2".to_owned()
+        ])])
+    );
+    assert_eq!(cmd(&mut i, "reboot terra"), NOTHING);
     assert!(
-        i.message.as_deref().unwrap().contains(":update terra"),
+        i.message.as_deref().unwrap().contains(":reboot terra"),
         "{:?}",
         i.message
     );
