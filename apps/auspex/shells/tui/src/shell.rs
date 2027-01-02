@@ -26,6 +26,7 @@
 //! as a failure, which the core turns into a `failed` preview.
 
 mod inspect;
+mod unwritten;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -42,7 +43,9 @@ use auspex_core::effects::{
     ShellRequest, TimelineAnswer, TimelineRequest, UnitJournalAnswer, UnitJournalRequest,
     WatchAnswer, WatchRequest,
 };
-use auspex_core::{ActionEnd, ActionKind, ActionResult, Auspex, Core, Effect, Event, ViewModel};
+use auspex_core::{
+    ActionEnd, ActionKind, ActionResult, Auspex, ConfirmKind, Core, Effect, Event, ViewModel,
+};
 use auspex_domain::fleet::MachineClass;
 use auspex_domain::history::Timeline;
 use auspex_domain::observe::ProbeOutcome;
@@ -64,6 +67,7 @@ use crux_core::capability::Operation;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::task::TaskTracker;
+use unwritten::{RowSender, Stage, Unwritten};
 
 use crate::backend::Backend;
 use crate::cordon::{Cordons, LAST_RESORT_BOUND};
@@ -111,7 +115,7 @@ pub const REAP_GRACE: Duration = Duration::from_secs(5);
 
 /// An action-log row held open for one machine of an update of all.
 struct RowSlot {
-    sender: oneshot::Sender<Outcome>,
+    sender: RowSender,
     exit_code: Option<i32>,
     /// What happened to the machine before its row closes: the drain, the update's summary.
     notes: Vec<String>,
@@ -228,7 +232,10 @@ pub struct Shell {
     log_grace: Mutex<Duration>,
     /// The id of each deploy's row, by [`DeployedNote::action`], sent once the row is finished:
     /// where what the deploy made is written ([`Shell::record_deployed`]).
-    made: Mutex<HashMap<RequestId, oneshot::Receiver<ActionId>>>,
+    /// With the row's entry in `unwritten`.
+    made: Mutex<HashMap<RequestId, (u64, oneshot::Receiver<ActionId>)>>,
+    /// The log's writes that have not landed, for the exit to say.
+    unwritten: Arc<Unwritten>,
     /// Held by the one ssh a view (`J`, `H`) has running: the next starts when it has been
     /// killed and reaped, so two never ask for an approval at once.
     view_ssh: Semaphore,
@@ -296,6 +303,7 @@ impl Shell {
             log_tasks: TaskTracker::new(),
             log_grace: Mutex::new(REAP_GRACE),
             made: Mutex::new(HashMap::new()),
+            unwritten: Arc::default(),
             view_ssh: Semaphore::new(1),
             unit_journals: Arc::new(Semaphore::new(MAX_UNIT_JOURNALS)),
             exit_report: Mutex::new(Vec::new()),
@@ -536,6 +544,19 @@ impl Shell {
 
     /// Sends `event` to the core and fulfils whatever it asks for.
     pub fn send(self: &Arc<Self>, event: Event) {
+        // From the `y` to `q`'s question on, what the log cannot write is for the exit to say:
+        // the screen that shows a warning is about to go.
+        let leaving = match event {
+            Event::Terminate => true,
+            Event::ConfirmAnswer(true) => self
+                .view()
+                .confirm
+                .is_some_and(|c| c.kind == ConfirmKind::Quit),
+            _ => false,
+        };
+        if leaving {
+            self.unwritten.quit();
+        }
         if let Some(effects) = self.core_call(|core| core.process_event(event)) {
             self.fulfil_all(effects);
         }
@@ -556,6 +577,7 @@ impl Shell {
     /// row of a machine whose run never ended names only the nodes that really stay cordoned: a row
     /// closed first said "nodes still cordoned: luna" about a node the next line uncordoned.
     pub async fn shutdown(&self) {
+        self.unwritten.quit();
         // Before anything is cancelled: the core may still be ending its machines, and a machine it
         // ends after a cancel says "may still be cordoned" about a node the uncordon below is about
         // to give back. (A drain still running meanwhile is killed a moment later, below, and it
@@ -611,6 +633,13 @@ impl Shell {
         }
         // After the rest: an action's end may have sent one just now.
         self.notifier.drain().await;
+        // Last, so that what lands while leaving is not named; and after the cordon lines, which
+        // matter more.
+        let missing = self.unwritten.take_lines();
+        for line in &missing {
+            self.log.line(line);
+        }
+        lock(&self.exit_report).extend(missing);
     }
 
     fn fulfil_all(self: &Arc<Self>, effects: Vec<Effect>) {
@@ -1020,16 +1049,23 @@ impl Shell {
     /// just ended, then, if that system is in this store, its closure size. A task of its own,
     /// like every log call: nothing waits for it, and a failure is a warning.
     fn record_deployed(self: &Arc<Self>, note: DeployedNote) {
-        let Some(row) = lock(&self.made).remove(&note.action) else {
+        let Some((row_entry, row)) = lock(&self.made).remove(&note.action) else {
             return;
         };
+        let entry = self.note_write(
+            LoggedKind::Deploy,
+            &note.machine,
+            Stage::Made { row: row_entry },
+        );
         let shell = Arc::clone(self);
         self.spawn_log_task(async move {
             // No row (not logged) sends nothing.
             let Ok(id) = row.await else {
+                shell.unwritten.done(entry);
                 return;
             };
             let Some(log) = shell.action_log().await else {
+                shell.unwritten.unopened(entry);
                 return;
             };
             let revision = note.revision.as_deref();
@@ -1046,17 +1082,31 @@ impl Shell {
             };
             // Written before the size is asked for, so a quit does not lose it.
             if let Err(e) = log.record_made(id, made.clone()).await {
+                let why = format!("the log could not be written: {e}");
+                shell.unwritten.failed(entry, &why);
                 shell.warn(&format!(
                     "action log: what the deploy made was not logged: {e}"
                 ));
                 return;
             }
+            shell.unwritten.stage(entry, Stage::Size);
             let token = shell.root.child_token();
             made.closure_bytes = shell.backend.closure_bytes(&note.system, &token).await;
-            if made.closure_bytes.is_some()
-                && let Err(e) = log.record_made(id, made).await
-            {
+            if made.closure_bytes.is_none() {
+                // Not in this store, and so never known; or the quit stopped the question.
+                if token.is_cancelled() {
+                    shell
+                        .unwritten
+                        .failed(entry, "auspex quit before the size was known");
+                } else {
+                    shell.unwritten.done(entry);
+                }
+            } else if let Err(e) = log.record_made(id, made).await {
+                let why = format!("the log could not be written: {e}");
+                shell.unwritten.failed(entry, &why);
                 shell.warn(&format!("action log: the closure size was not logged: {e}"));
+            } else {
+                shell.unwritten.done(entry);
             }
         });
     }
@@ -1373,6 +1423,7 @@ impl Shell {
     /// all give nodes back. What could not be, and what was left on purpose, is
     /// in [`Shell::exit_report`], for the caller to say after the terminal is restored.
     pub async fn terminate_with(self: &Arc<Self>, interrupt: impl Future<Output = ()>) {
+        self.unwritten.quit();
         self.send(Event::Terminate);
         let stopped = async {
             while !self.core_failed() && !self.view().quit {
@@ -1413,7 +1464,8 @@ impl Shell {
     }
 
     /// Nodes auspex could not give back, and nodes it left cordoned on purpose, each with the
-    /// command that uncordons it: what the caller says loudly on the way out.
+    /// command that uncordons it, then what the action log may be missing: what the caller says
+    /// loudly on the way out.
     #[must_use]
     pub fn exit_report(&self) -> Vec<String> {
         lock(&self.exit_report).clone()
@@ -1436,6 +1488,7 @@ impl Shell {
                 match ActionLog::open(params).await {
                     Ok(log) => Ok(Some(log)),
                     Err(e) => {
+                        self.unwritten.open_failed(&e.to_string());
                         self.warn(&format!("action log: not logging: {e}"));
                         // A lock somebody holds is let go of: the next call tries again.
                         if e.is_busy() { Err(()) } else { Ok(None) }
@@ -1452,6 +1505,19 @@ impl Shell {
     /// `log_tasks`, for a test's longer wait. Every such task goes through here.
     fn spawn_log_task(&self, task: impl Future<Output = ()> + Send + 'static) {
         self.tasks.spawn(self.log_tasks.track_future(task));
+    }
+
+    /// Notes a write of the log that is about to be made, so that an exit that comes before it
+    /// lands says so. Nothing is noted for a log that is off, or that could not be opened and
+    /// was warned about while auspex ran.
+    fn note_write(&self, kind: LoggedKind, machine: &str, stage: Stage) -> u64 {
+        let id = self.unwritten.id();
+        let unusable =
+            matches!(self.action_log.get(), Some(None)) && !self.unwritten.open_failed_late();
+        if lock(&self.action_log_params).is_some() && !unusable {
+            self.unwritten.add(id, kind, machine, stage);
+        }
+        id
     }
 
     /// At startup: closes, as interrupted, the rows an earlier auspex left open (it crashed, was
@@ -1496,10 +1562,7 @@ impl Shell {
     /// written by a task of its own, the action never waits for it, and a failure is a warning,
     /// never the action's result. The task is tracked, so a quit waits for the row to be
     /// finished (`cancelled`) before the process exits.
-    fn log_action(
-        self: &Arc<Self>,
-        op: &auspex_core::effects::ActionRequest,
-    ) -> oneshot::Sender<Outcome> {
+    fn log_action(self: &Arc<Self>, op: &auspex_core::effects::ActionRequest) -> RowSender {
         self.log_row(
             NewAction {
                 kind: match op.kind {
@@ -1522,26 +1585,29 @@ impl Shell {
     /// action's result, tracked so a quit waits for it).
     ///
     /// `deploy` is what a later [`DeployedNote`] names this row by.
-    fn log_row(
-        self: &Arc<Self>,
-        new: NewAction,
-        deploy: Option<RequestId>,
-    ) -> oneshot::Sender<Outcome> {
+    fn log_row(self: &Arc<Self>, new: NewAction, deploy: Option<RequestId>) -> RowSender {
         let (done, outcome) = oneshot::channel();
         let shell = Arc::clone(self);
         let (written, row) = oneshot::channel();
+        let entry = self.note_write(new.kind, &new.machine, Stage::NoRow);
         if let Some(deploy) = deploy {
-            lock(&self.made).insert(deploy, row);
+            lock(&self.made).insert(deploy, (entry, row));
         }
         let at_the_log = AtTheLog::new(&self.at_the_log);
         self.spawn_log_task(async move {
             let _at_the_log = at_the_log;
             let Some(log) = shell.action_log().await else {
+                shell.unwritten.unopened(entry);
                 return;
             };
             let id = match log.start(new).await {
-                Ok(id) => id,
+                Ok(id) => {
+                    shell.unwritten.stage(entry, Stage::Open);
+                    id
+                }
                 Err(e) => {
+                    let why = format!("the log could not be written: {e}");
+                    shell.unwritten.failed(entry, &why);
                     shell.warn(&format!("action log: this action is not logged: {e}"));
                     return;
                 }
@@ -1567,18 +1633,30 @@ impl Shell {
             };
             match log.finish(id, outcome).await {
                 // Nobody waits unless the machine says what it runs.
-                Ok(()) => drop(written.send(id)),
-                Err(e) => shell.warn(&format!("action log: the result was not logged: {e}")),
+                Ok(()) => {
+                    shell.unwritten.done(entry);
+                    let _ = written.send(id);
+                }
+                Err(e) => {
+                    let why = format!("the log could not be written: {e}");
+                    shell.unwritten.failed(entry, &why);
+                    shell.warn(&format!("action log: the result was not logged: {e}"));
+                }
             }
         });
-        done
+        RowSender {
+            sender: done,
+            unwritten: Arc::clone(&self.unwritten),
+            id: entry,
+        }
     }
 
     /// The loop thread panicked and auspex is going, with no way out that closes rows: closes
     /// every open one now, naming what is still cordoned with the commands (`lines`), and waits
     /// for them to be written, at most [`REAP_GRACE`]. Called from the panic hook, so no wait
-    /// here is without a limit.
-    pub fn record_left(&self, lines: &[String]) {
+    /// here is without a limit. Returns what the log may then be missing, for the hook to say.
+    pub fn record_left(&self, lines: &[String]) -> Vec<String> {
+        self.unwritten.quit();
         // Tried again and again: a task holds this lock for a moment. Where the panicking thread
         // holds it itself (a panic inside `open_row`) no try gets it: those rows still close,
         // below, with `lines`, but without their notes (the drain, the update's summary) and
@@ -1595,7 +1673,8 @@ impl Shell {
             }
         };
         for slot in held.into_values() {
-            let _ = slot.sender.send(Outcome {
+            // Past the wrapper, which would wait for a lock to note a result there is not.
+            let _ = slot.sender.sender.send(Outcome {
                 result: LoggedResult::Interrupted,
                 exit_code: slot.exit_code,
                 detail: Some(left_detail(slot.notes, lines)),
@@ -1608,6 +1687,7 @@ impl Shell {
         while self.at_the_log.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.unwritten.try_take_lines(ROWS_LOCK_WAIT)
     }
 
     /// Where `f` keeps freezes: call before the first one. Without it a freeze lasts for the run
@@ -3147,7 +3227,7 @@ mod tests {
     async fn the_task_of_what_a_deploy_made_is_one_a_quit_waits_for() {
         let shell = bare_shell();
         let (_written, row) = oneshot::channel();
-        lock(&shell.made).insert(RequestId(1), row);
+        lock(&shell.made).insert(RequestId(1), (0, row));
         shell.record_deployed(DeployedNote {
             action: RequestId(1),
             machine: "luna".to_owned(),
@@ -3891,4 +3971,6 @@ exec sleep 60"#,
             ]
         );
     }
+
+    mod exit_history;
 }
