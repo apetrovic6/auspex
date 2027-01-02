@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use auspex_domain::text::sanitize_line;
-use auspex_effects::deploylog::{ActionKind as LoggedKind, ActionResult as LoggedResult, Outcome};
+use auspex_effects::deploylog::{
+    ActionKind as LoggedKind, ActionResult as LoggedResult, Error, Outcome,
+};
 use tokio::sync::oneshot;
 
 /// The most machines one line names: the rest are counted.
@@ -30,7 +32,8 @@ pub(super) enum Stage {
     /// The row is finished; what the deploy made is not written. `row` is the row's own entry,
     /// which speaks for both while it is there.
     Made { row: u64 },
-    /// Only the size of what it made is missing.
+    /// The size of what it made is known and not written. One that `nix` has not given yet is
+    /// not noted: a quit right after an update says nothing while the log is fine.
     Size,
 }
 
@@ -51,6 +54,9 @@ pub(super) struct Unwritten {
     next: AtomicU64,
     /// Auspex is leaving: a failure from here on is seen by nobody unless the exit says it.
     quitting: AtomicBool,
+    /// The panic hook is leaving: it closes the open rows itself, past [`RowSender`], and waits
+    /// for nothing but rows.
+    hooked: AtomicBool,
     /// Why the log could not be opened, when that happened during the quit.
     open_failed: Mutex<Option<String>>,
 }
@@ -62,6 +68,11 @@ impl Unwritten {
 
     pub(super) fn quit(&self) {
         self.quitting.store(true, Ordering::SeqCst);
+    }
+
+    /// The panic hook is leaving. An atomic, for the hook.
+    pub(super) fn hook(&self) {
+        self.hooked.store(true, Ordering::SeqCst);
     }
 
     /// A new id; `add` makes the entry, or not (a log that is off has none).
@@ -95,22 +106,23 @@ impl Unwritten {
         self.locked().remove(&id);
     }
 
-    /// The write failed, or was given up on for `why`.
-    pub(super) fn failed(&self, id: u64, why: &str) {
+    /// The write failed.
+    pub(super) fn failed(&self, id: u64, error: &Error) {
         if self.quitting.load(Ordering::SeqCst) {
-            self.change(id, |e| e.why = Some(sanitize_line(why)));
+            let why = reason("written", error);
+            self.change(id, |e| e.why = Some(why));
         } else {
             self.done(id);
         }
     }
 
     /// The log could not be opened, and that was warned about just now.
-    pub(super) fn open_failed(&self, why: &str) {
+    pub(super) fn open_failed(&self, error: &Error) {
         if self.quitting.load(Ordering::SeqCst) {
             *self
                 .open_failed
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(sanitize_line(why));
+                .unwrap_or_else(PoisonError::into_inner) = Some(reason("opened", error));
         }
     }
 
@@ -130,27 +142,27 @@ impl Unwritten {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         match late {
-            Some(why) => self.change(id, |e| {
-                e.why = Some(format!("the log could not be opened: {why}"));
-            }),
+            Some(why) => self.change(id, |e| e.why = Some(why)),
             None => self.done(id),
         }
     }
 
     /// The lines of what is not written, which are then forgotten: said once.
     pub(super) fn take_lines(&self) -> Vec<String> {
-        lines(&std::mem::take(&mut *self.locked()))
+        let hooked = self.hooked.load(Ordering::SeqCst);
+        lines(&std::mem::take(&mut *self.locked()), hooked)
     }
 
     /// [`Unwritten::take_lines`] for the panic hook: never waits longer than `wait` for the
     /// lock, which the panicking thread itself may hold.
     pub(super) fn try_take_lines(&self, wait: Duration) -> Vec<String> {
+        let hooked = self.hooked.load(Ordering::SeqCst);
         let until = Instant::now() + wait;
         loop {
             match self.entries.try_lock() {
-                Ok(mut entries) => return lines(&std::mem::take(&mut *entries)),
+                Ok(mut entries) => return lines(&std::mem::take(&mut *entries), hooked),
                 Err(TryLockError::Poisoned(entries)) => {
-                    return lines(&std::mem::take(&mut *entries.into_inner()));
+                    return lines(&std::mem::take(&mut *entries.into_inner()), hooked);
                 }
                 Err(TryLockError::WouldBlock) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -206,11 +218,35 @@ const fn said(result: Option<LoggedResult>) -> Option<&'static str> {
     }
 }
 
-/// One line per kind of action, stage, result and reason, with every machine it is about.
-fn lines(entries: &BTreeMap<u64, Entry>) -> Vec<String> {
+/// Why a write that failed did, short enough for one line. A busy log is what a held lock gives.
+fn reason(what: &str, error: &Error) -> String {
+    if error.is_busy() {
+        "the log was busy".to_owned()
+    } else {
+        sanitize_line(&format!("the log could not be {what}: {error}"))
+    }
+}
+
+/// What a line says is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// The row.
+    Row,
+    /// How it ended: the row reads as interrupted, which is not so.
+    Result,
+    /// The row reads as interrupted, which is right, and says no more.
+    Details,
+    /// There is no result: the action was still running.
+    Running,
+    Made,
+    Size,
+}
+
+/// One line per kind of action, loss, result and reason, with every machine it is about.
+fn lines(entries: &BTreeMap<u64, Entry>, hooked: bool) -> Vec<String> {
     struct Group<'a> {
         kind: LoggedKind,
-        stage: Stage,
+        lost: Lost,
         result: Option<&'static str>,
         why: &'a str,
         machines: Vec<String>,
@@ -218,23 +254,33 @@ fn lines(entries: &BTreeMap<u64, Entry>) -> Vec<String> {
     }
     let mut groups: Vec<Group<'_>> = Vec::new();
     for entry in entries.values() {
-        let stage = match entry.stage {
+        let lost = match entry.stage {
             Stage::Made { row } if entries.contains_key(&row) => continue,
-            Stage::Made { .. } => Stage::Made { row: 0 },
-            stage => stage,
+            Stage::Made { .. } => Lost::Made,
+            Stage::Size => Lost::Size,
+            Stage::NoRow => Lost::Row,
+            Stage::Open => match entry.result {
+                Some(LoggedResult::Interrupted) => Lost::Details,
+                Some(_) => Lost::Result,
+                // Closed by the hook, or by a sender that was dropped (a write of it failed).
+                None if hooked || entry.why.is_some() => Lost::Details,
+                None => Lost::Running,
+            },
         };
-        let result = match stage {
-            Stage::NoRow | Stage::Open => said(entry.result),
-            Stage::Made { .. } | Stage::Size => None,
+        let result = match lost {
+            Lost::Row | Lost::Result => said(entry.result),
+            _ => None,
         };
-        let why = entry
-            .why
-            .as_deref()
-            .unwrap_or("the log did not answer in time");
+        let why = entry.why.as_deref().unwrap_or(match lost {
+            Lost::Running => "the action had not ended when auspex left",
+            // The hook waits for rows only: these were given no time.
+            Lost::Made | Lost::Size if hooked => "auspex left before it was written",
+            _ => "the log did not answer in time",
+        });
         let machine = sanitize_line(&entry.machine);
         let at = groups
             .iter()
-            .position(|g| (g.kind, g.stage, g.result, g.why) == (entry.kind, stage, result, why));
+            .position(|g| (g.kind, g.lost, g.result, g.why) == (entry.kind, lost, result, why));
         if let Some(group) = at.and_then(|at| groups.get_mut(at)) {
             group.count += 1;
             if !group.machines.contains(&machine) {
@@ -243,7 +289,7 @@ fn lines(entries: &BTreeMap<u64, Entry>) -> Vec<String> {
         } else {
             groups.push(Group {
                 kind: entry.kind,
-                stage,
+                lost,
                 result,
                 why,
                 machines: vec![machine],
@@ -261,14 +307,13 @@ fn lines(entries: &BTreeMap<u64, Entry>) -> Vec<String> {
                 machines = format!("{machines} and {more} more");
             }
             let what = format!("the {}{s} of {machines}", noun(g.kind));
+            let result = g.result.map_or_else(String::new, |r| format!(" ({r})"));
             let why = g.why;
-            match g.stage {
-                Stage::NoRow => {
-                    let result = g.result.map_or_else(String::new, |r| format!(" ({r})"));
+            match g.lost {
+                Lost::Row => {
                     format!("action log: {what}{result} may be missing from the history ({why})")
                 }
-                Stage::Open => {
-                    let result = g.result.map_or_else(String::new, |r| format!(" ({r})"));
+                Lost::Result => {
                     let (its, was) = if many {
                         ("their results", "were")
                     } else {
@@ -279,10 +324,20 @@ fn lines(entries: &BTreeMap<u64, Entry>) -> Vec<String> {
                          {its}{result} {was} not written ({why})"
                     )
                 }
-                Stage::Made { .. } => {
+                Lost::Details => {
+                    let its = if many { "their" } else { "its" };
+                    format!(
+                        "action log: {what} may stay in the history as \"interrupted\" without \
+                         {its} details ({why})"
+                    )
+                }
+                Lost::Running => {
+                    format!("action log: {what} may show as \"interrupted\" in the history ({why})")
+                }
+                Lost::Made => {
                     format!("action log: the history may lack what {what} made ({why})")
                 }
-                Stage::Size => {
+                Lost::Size => {
                     format!("action log: the history may lack the size of what {what} made ({why})")
                 }
             }
@@ -300,8 +355,19 @@ impl Unwritten {
             .count()
     }
 
+    /// How many known sizes are not written.
+    pub(super) fn sizes(&self) -> usize {
+        self.locked()
+            .values()
+            .filter(|e| e.stage == Stage::Size)
+            .count()
+    }
+
     /// Holds the lock, as a panicking thread might.
     pub(super) fn hold(&self) -> impl Drop + '_ {
         self.locked()
     }
 }
+
+#[cfg(test)]
+mod tests;

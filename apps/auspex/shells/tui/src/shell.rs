@@ -1082,28 +1082,22 @@ impl Shell {
             };
             // Written before the size is asked for, so a quit does not lose it.
             if let Err(e) = log.record_made(id, made.clone()).await {
-                let why = format!("the log could not be written: {e}");
-                shell.unwritten.failed(entry, &why);
+                shell.unwritten.failed(entry, &e);
                 shell.warn(&format!(
                     "action log: what the deploy made was not logged: {e}"
                 ));
                 return;
             }
-            shell.unwritten.stage(entry, Stage::Size);
+            shell.unwritten.done(entry);
             let token = shell.root.child_token();
             made.closure_bytes = shell.backend.closure_bytes(&note.system, &token).await;
+            // Not in this store, or a quit stopped the question: there is nothing to write.
             if made.closure_bytes.is_none() {
-                // Not in this store, and so never known; or the quit stopped the question.
-                if token.is_cancelled() {
-                    shell
-                        .unwritten
-                        .failed(entry, "auspex quit before the size was known");
-                } else {
-                    shell.unwritten.done(entry);
-                }
-            } else if let Err(e) = log.record_made(id, made).await {
-                let why = format!("the log could not be written: {e}");
-                shell.unwritten.failed(entry, &why);
+                return;
+            }
+            let entry = shell.note_write(LoggedKind::Deploy, &note.machine, Stage::Size);
+            if let Err(e) = log.record_made(id, made).await {
+                shell.unwritten.failed(entry, &e);
                 shell.warn(&format!("action log: the closure size was not logged: {e}"));
             } else {
                 shell.unwritten.done(entry);
@@ -1488,7 +1482,7 @@ impl Shell {
                 match ActionLog::open(params).await {
                     Ok(log) => Ok(Some(log)),
                     Err(e) => {
-                        self.unwritten.open_failed(&e.to_string());
+                        self.unwritten.open_failed(&e);
                         self.warn(&format!("action log: not logging: {e}"));
                         // A lock somebody holds is let go of: the next call tries again.
                         if e.is_busy() { Err(()) } else { Ok(None) }
@@ -1606,8 +1600,7 @@ impl Shell {
                     id
                 }
                 Err(e) => {
-                    let why = format!("the log could not be written: {e}");
-                    shell.unwritten.failed(entry, &why);
+                    shell.unwritten.failed(entry, &e);
                     shell.warn(&format!("action log: this action is not logged: {e}"));
                     return;
                 }
@@ -1638,8 +1631,7 @@ impl Shell {
                     let _ = written.send(id);
                 }
                 Err(e) => {
-                    let why = format!("the log could not be written: {e}");
-                    shell.unwritten.failed(entry, &why);
+                    shell.unwritten.failed(entry, &e);
                     shell.warn(&format!("action log: the result was not logged: {e}"));
                 }
             }
@@ -1657,6 +1649,7 @@ impl Shell {
     /// here is without a limit. Returns what the log may then be missing, for the hook to say.
     pub fn record_left(&self, lines: &[String]) -> Vec<String> {
         self.unwritten.quit();
+        self.unwritten.hook();
         // Tried again and again: a task holds this lock for a moment. Where the panicking thread
         // holds it itself (a panic inside `open_row`) no try gets it: those rows still close,
         // below, with `lines`, but without their notes (the drain, the update's summary) and

@@ -142,8 +142,8 @@ async fn a_result_that_fails_to_be_written_during_the_quit_is_said() {
     assert_eq!(report.len(), 1, "{report:?}");
     assert!(
         report[0].starts_with(
-            "action log: the update of luna may show as \"interrupted\" in the history, its \
-             result was not written (the log could not be written: "
+            "action log: the update of luna may stay in the history as \"interrupted\" without \
+             its details (the log could not be written: "
         ) && report[0].contains("disk is full"),
         "{report:?}"
     );
@@ -356,14 +356,22 @@ async fn a_loop_panic_returns_what_may_be_missing() {
     let_go(held);
 }
 
+/// With a row held by the shell: the hook sends to it without the record's lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_loop_panic_that_holds_the_record_does_not_hang() {
     let shell = bare_shell();
+    shell.set_log_grace(Duration::from_millis(200));
+    shell.open_row(1, "luna", None);
     let record = shell.unwritten.hold();
 
-    let lines = shell.record_left(&[]);
+    // On a thread of its own, so that a hang fails the test instead of stopping it.
+    let (said, lines) = std::sync::mpsc::channel();
+    let hook = Arc::clone(&shell);
+    std::thread::spawn(move || said.send(hook.record_left(&[])));
+    let lines = lines.recv_timeout(Duration::from_secs(30));
 
     drop(record);
+    let lines = lines.expect("the hook returns");
     assert_eq!(
         lines,
         ["action log: the history may miss entries (which ones could not be read)"]
@@ -378,7 +386,202 @@ async fn deployed(
     before: impl FnOnce(&std::path::Path),
 ) -> Arc<Shell> {
     let shell = history_over(dir, "exit 1", nix);
-    let db = dir.join("state/log.sqlite");
+    finished_deploy(&shell).await;
+    before(&dir.join("state/log.sqlite"));
+    note_made(&shell);
+    shell
+}
+
+/// Every `UPDATE` of `column` to a value fails as on a full disk.
+fn fill_the_disk_for(db: &std::path::Path, column: &str) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER disk_full BEFORE UPDATE OF {column} ON actions \
+             WHEN NEW.{column} IS NOT NULL \
+             BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;"
+        ))
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_deploy_made_is_said_when_the_log_does_not_take_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut held = None;
+    let shell = deployed(dir.path(), "exit 1", |db| {
+        held = Some(hold(&common_params(db)));
+    })
+    .await;
+    shell.set_log_grace(REAP_GRACE);
+    shell.shutdown().await;
+    assert_eq!(
+        shell.exit_report(),
+        [
+            "action log: the history may lack what the update of luna made \
+          (the log did not answer in time)"
+        ]
+    );
+    let_go(held.unwrap());
+}
+
+/// A write that fails during the quit: of what the deploy made, then of its size.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_write_of_what_a_deploy_made_or_of_its_size_is_said() {
+    let nix = format!("printf '{MADE}\\t1000\\n'");
+    for (column, lacks) in [
+        ("system_path", "what"),
+        ("closure_bytes", "the size of what"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = history_over(dir.path(), "exit 1", &nix);
+        finished_deploy(&shell).await;
+        fill_the_disk_for(&dir.path().join("state/log.sqlite"), column);
+        shell.send(Event::Terminate);
+        note_made(&shell);
+        // Before the quit, which would stop the question about the size.
+        until("the failure", || shell.warning().is_some()).await;
+        shell.shutdown().await;
+
+        let report = shell.exit_report();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(
+            report[0].starts_with(&format!(
+                "action log: the history may lack {lacks} the update of luna made \
+                 (the log could not be written: "
+            )) && report[0].contains("disk is full"),
+            "{report:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_size_that_the_log_does_not_take_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let (asked, go) = (dir.path().join("asked"), dir.path().join("go"));
+    let nix = format!(
+        ": > '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; printf '{MADE}\\t1000\\n'",
+        asked.display(),
+        go.display()
+    );
+    let shell = deployed(dir.path(), &nix, |_| {}).await;
+    until("the size to be asked for", || asked.exists()).await;
+    let held = hold(&common_params(&dir.path().join("state/log.sqlite")));
+    std::fs::write(&go, "").unwrap();
+    until("the size to be noted", || shell.unwritten.sizes() == 1).await;
+    shell.set_log_grace(REAP_GRACE);
+
+    shell.shutdown().await;
+
+    assert_eq!(
+        shell.exit_report(),
+        [
+            "action log: the history may lack the size of what the update of luna made \
+          (the log did not answer in time)"
+        ]
+    );
+    let_go(held);
+}
+
+/// `nix` has not said how big it is and the log is fine: nothing to say, on a quit or a panic.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_size_not_known_yet_is_not_said() {
+    for panic in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let nix = format!(": > '{}'; exec sleep 300", asked.display());
+        let shell = deployed(dir.path(), &nix, |_| {}).await;
+        until("the size to be asked for", || asked.exists()).await;
+
+        if panic {
+            assert_eq!(shell.record_left(&[]), Vec::<String>::new());
+        }
+        shell.shutdown().await;
+        assert_eq!(shell.exit_report(), Vec::<String>::new(), "panic: {panic}");
+    }
+}
+
+/// The action is still running when the quit gives up on it: the log is not to blame.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_that_had_not_ended_is_said_as_that() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, _) = product_wait(dir.path()).await;
+    let running = shell.log_row(reboot_row("luna"), None);
+    until("the row", || shell.unwritten.open_rows() == 1).await;
+
+    shell.shutdown().await;
+
+    assert_eq!(
+        shell.exit_report(),
+        [
+            "action log: the reboot of luna may show as \"interrupted\" in the history (the \
+             action had not ended when auspex left)"
+        ]
+    );
+    drop(running);
+}
+
+/// The hook closes the row as interrupted, and the log does not take that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_the_hook_closes_and_cannot_write_may_lack_its_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, params) = product_wait(dir.path()).await;
+    let running = shell.log_row(reboot_row("luna"), None);
+    until("the row", || shell.unwritten.open_rows() == 1).await;
+    let held = hold(&params);
+    shell.set_log_grace(Duration::from_millis(200));
+
+    assert_eq!(
+        shell.record_left(&[]),
+        [
+            "action log: the reboot of luna may stay in the history as \"interrupted\" without \
+             its details (the log did not answer in time)"
+        ]
+    );
+    drop(running);
+    let_go(held);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_fails_while_the_hook_waits_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, params) = product_wait(dir.path()).await;
+    let running = shell.log_row(reboot_row("luna"), None);
+    until("the row", || shell.unwritten.open_rows() == 1).await;
+    fill_the_disk(&params, "UPDATE");
+
+    let lines = shell.record_left(&[]);
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("disk is full"), "{lines:?}");
+    drop(running);
+}
+
+/// A `y` to another question is not a quit: what fails after it was warned about on screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_y_that_is_not_the_quits_does_not_start_the_quit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, params) = product_wait(dir.path()).await;
+    fill_the_disk(&params, "INSERT");
+    // Act mode is the config's to allow.
+    shell.send(Event::Start(crate::demo::config()));
+    shell.send(Event::ToggleAct);
+    assert_eq!(shell.view().confirm.map(|c| c.kind), Some(ConfirmKind::Act));
+    shell.send(Event::ConfirmAnswer(true));
+
+    succeeded(&shell, "luna");
+    until("the warning", || shell.warning().is_some()).await;
+    shell.shutdown().await;
+
+    assert_eq!(shell.exit_report(), Vec::<String>::new());
+}
+
+/// A deploy's row, written and finished.
+#[cfg(unix)]
+async fn finished_deploy(shell: &Arc<Shell>) {
     let row = shell.log_row(
         NewAction {
             kind: LoggedKind::Deploy,
@@ -394,52 +597,17 @@ async fn deployed(
         shell.at_the_log.load(Ordering::SeqCst) == 0
     })
     .await;
-    before(&db);
+}
+
+/// The machine says what it runs, after that deploy.
+#[cfg(unix)]
+fn note_made(shell: &Arc<Shell>) {
     shell.record_deployed(DeployedNote {
         action: RequestId(7),
         machine: "luna".to_owned(),
         system: auspex_domain::observe::StorePath::new(MADE).unwrap(),
         revision: None,
     });
-    shell
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn what_a_deploy_made_and_its_size_are_said_when_missing() {
-    // The log is held after the result: what was made does not land.
-    let dir = tempfile::tempdir().unwrap();
-    let mut held = None;
-    let shell = deployed(dir.path(), "exit 1", |db| {
-        let params = common_params(db);
-        held = Some(hold(&params));
-    })
-    .await;
-    shell.set_log_grace(REAP_GRACE);
-    shell.shutdown().await;
-    assert_eq!(
-        shell.exit_report(),
-        [
-            "action log: the history may lack what the update of luna made \
-          (the log did not answer in time)"
-        ]
-    );
-    let_go(held.unwrap());
-
-    // What was made lands, and `nix` never says how big it is.
-    let dir = tempfile::tempdir().unwrap();
-    let asked = dir.path().join("asked");
-    let nix = format!(": > '{}'; exec sleep 300", asked.display());
-    let shell = deployed(dir.path(), &nix, |_| {}).await;
-    until("the size to be asked for", || asked.exists()).await;
-    shell.shutdown().await;
-    assert_eq!(
-        shell.exit_report(),
-        [
-            "action log: the history may lack the size of what the update of luna made \
-          (auspex quit before the size was known)"
-        ]
-    );
 }
 
 fn common_params(db: &std::path::Path) -> OpenParams {
