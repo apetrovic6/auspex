@@ -167,7 +167,7 @@ pub struct Hooks {
 }
 
 /// Keeps the last resort's lines somewhere that outlives the terminal.
-type Record = Arc<dyn Fn(&[String]) + Send + Sync>;
+type Record = Arc<dyn Fn(&[String]) -> Vec<String> + Send + Sync>;
 
 /// A panic hook, as `std::panic::set_hook` takes it, shared.
 pub type Previous = Arc<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
@@ -215,8 +215,9 @@ impl Hooks {
     }
 
     /// `record` is given, on a loop-thread panic, the lines naming the nodes auspex still has
-    /// cordoned (none, often), before they are said: the terminal may take nothing.
-    pub fn on_left(&self, record: impl Fn(&[String]) + Send + Sync + 'static) {
+    /// cordoned (none, often), before they are said: the terminal may take nothing. What it returns
+    /// is said after them.
+    pub fn on_left(&self, record: impl Fn(&[String]) -> Vec<String> + Send + Sync + 'static) {
         if let Ok(mut current) = self.on_left.lock() {
             *current = Some(Arc::new(record));
         }
@@ -284,10 +285,9 @@ impl Hooks {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            if let Some(record) = record {
-                record(&left);
-            }
-            for line in left {
+            let also = record.map_or_else(Vec::new, |record| record(&left));
+            // The cordoned nodes first: they matter more.
+            for line in left.into_iter().chain(also) {
                 self.terminal.say(&line);
             }
             return;

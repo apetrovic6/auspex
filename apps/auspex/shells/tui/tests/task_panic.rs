@@ -1246,3 +1246,148 @@ async fn a_loop_thread_panic_closes_a_row_with_nothing_cordoned() {
     drop(installed);
     w.shell.terminate().await;
 }
+
+/// A roll whose rows cannot be written: another connection holds the log. Returns what lets go.
+async fn roll_over_a_held_log(
+    w: &World,
+    fleet: &std::path::Path,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let db = w.path("state").join("log.sqlite");
+    let params = common::log_params(db.clone(), fleet.to_path_buf());
+    common::made_log(params.clone()).await;
+    common::use_log(&w.shell, params);
+    common::hold_write_lock(&db)
+}
+
+/// AUS-62. A panic in a task ends the run through `wind_down`, whose lines say what the
+/// history may miss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_panic_says_what_the_history_may_miss() {
+    let Some(t) = tools(&["sleep", "cat", "date"]) else {
+        return;
+    };
+    let w = world_with(
+        &t,
+        &Opts {
+            no_nodes: true,
+            slow_clan: 600,
+            ..Opts::default()
+        },
+    );
+    let fleet = tempdir();
+    let (release, holder) = roll_over_a_held_log(&w, fleet.path()).await;
+    w.shell.set_log_grace(auspex_tui::shell::REAP_GRACE);
+    let installed = install(&w.shell).await;
+    start_roll(&w).await;
+    until(&w.shell, "clan to start for luna", |_| {
+        w.clan_started_for("luna")
+    })
+    .await;
+
+    let task = tokio::spawn(async { panic!("boom") });
+    assert!(task.await.unwrap_err().is_panic());
+    let (_, lines) = wind_down(
+        &w.shell,
+        &installed.hooks,
+        leaving(true),
+        std::future::pending(),
+    )
+    .await;
+    drop(installed);
+
+    let last = lines.last().cloned().unwrap_or_default();
+    assert!(
+        last.starts_with("action log: the update")
+            && last.contains("luna")
+            && last.contains("may be missing"),
+        "{lines:#?}"
+    );
+    release.send(()).unwrap();
+    holder.join().unwrap();
+}
+
+/// AUS-62. A panic on the loop thread has the hook say it, after the cordoned nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_thread_panic_says_what_the_history_may_miss_after_the_nodes() {
+    let Some(t) = tools(&["sleep", "cat", "date"]) else {
+        return;
+    };
+    let w = world_with(
+        &t,
+        &Opts {
+            quick_drain: true,
+            slow_clan: 600,
+            ..Opts::default()
+        },
+    );
+    let fleet = tempdir();
+    let (release, holder) = roll_over_a_held_log(&w, fleet.path()).await;
+    w.shell.set_log_grace(Duration::from_millis(200));
+    let installed = install(&w.shell).await;
+    let shell = Arc::clone(&w.shell);
+    installed
+        .hooks
+        .on_left(move |lines| shell.record_left(lines));
+    start_roll(&w).await;
+    until(&w.shell, "clan to start for luna", |_| {
+        w.clan_started_for("luna")
+    })
+    .await;
+
+    assert!(std::panic::catch_unwind(|| panic!("on the loop")).is_err());
+
+    let said = installed.calls.said();
+    let node = said.iter().position(|l| l.contains("uncordon luna"));
+    let log = said.iter().position(|l| l.starts_with("action log: "));
+    assert!(node.is_some() && log.is_some() && node < log, "{said:#?}");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    drop(installed);
+    w.shell.terminate().await;
+}
+
+/// AUS-62. `q` and `y` while a roll runs: a row that fails while the run is being stopped is
+/// said after the exit, not only in a status bar that is about to go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_that_fails_after_the_y_to_quit_is_said() {
+    let Some(t) = tools(&["sleep", "cat", "date"]) else {
+        return;
+    };
+    let w = world_with(
+        &t,
+        &Opts {
+            no_nodes: true,
+            // One row: a second machine's, failing later, would hide a `y` that was not seen.
+            alone: true,
+            slow_clan: 600,
+            ..Opts::default()
+        },
+    );
+    let fleet = tempdir();
+    let db = w.path("state").join("log.sqlite");
+    let params = common::log_params(db.clone(), fleet.path().to_path_buf());
+    common::made_log(params.clone()).await;
+    common::use_log(&w.shell, params);
+    common::fill_the_disk(&db, "UPDATE");
+    start_roll(&w).await;
+    until(&w.shell, "clan to start for luna", |_| {
+        w.clan_started_for("luna") && common::stored(&db) > 0
+    })
+    .await;
+
+    w.shell.send(Event::Quit);
+    w.shell.send(Event::ConfirmAnswer(true));
+    until(&w.shell, "the failure to be warned about", |v| {
+        v.quit && w.shell.warning().is_some()
+    })
+    .await;
+    w.shell.terminate().await;
+
+    let report = w.shell.exit_report();
+    assert!(
+        report
+            .iter()
+            .any(|l| l.starts_with("action log: ") && l.contains("disk is full")),
+        "{report:#?}"
+    );
+}
